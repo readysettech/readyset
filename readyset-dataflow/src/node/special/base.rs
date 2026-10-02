@@ -5,7 +5,7 @@ use std::convert::TryFrom;
 use dataflow_state::{MaterializedNodeState, PointKey, SnapshotMode};
 use itertools::Itertools;
 use readyset_client::{Modification, Operation, TableOperation};
-use readyset_data::{DfValue, DfValueKind};
+use readyset_data::{DfValue, DfValueKind, rows_identical};
 use readyset_errors::ReadySetResult;
 use readyset_sql::ast::Relation;
 use readyset_util::Indices;
@@ -386,9 +386,13 @@ impl Base {
             }
 
             // Finished processing operations for this key
-            if stored_value != value {
-                // If the stored value and the new computed value differ we need to update the
-                // stored value
+            let unchanged = match (stored_value.as_deref(), value.as_deref()) {
+                (Some(a), Some(b)) => rows_identical(a, b),
+                (a, b) => a.is_none() && b.is_none(),
+            };
+            if !unchanged {
+                // If the stored and new rows are not identical, replace the stored row. Rows that
+                // are only equal, such as collation-equal text, are different rows.
                 if let Some(row) = stored_value {
                     // First delete the existing value, if any
                     touched_keys.insert(key, TouchedKey::Deleted); // We don't remove here so we know not to look in db
@@ -701,6 +705,7 @@ impl FailedOpLogger {
 #[cfg(test)]
 mod tests {
     use dataflow_state::PersistenceType;
+    use readyset_data::Collation;
 
     use super::*;
 
@@ -897,6 +902,98 @@ mod tests {
                     set_snapshot_mode: None,
                 }
             )
+        }
+
+        /// Runs `update` against a keyed base holding `stored` under key column 0 and returns the
+        /// emitted records.
+        fn update_keyed_row(stored: Vec<DfValue>, update: Vec<Modification>) -> Vec<Record> {
+            let mut b = Base::new().with_primary_key([0]);
+            let ni = LocalNodeIndex::make(0u32);
+            let mut state = MaterializedNodeState::Persistent(
+                PersistentState::new(
+                    String::from("update_keyed_row"),
+                    None,
+                    Vec::<Box<[usize]>>::new(),
+                    &PersistenceParameters::default(),
+                    PersistenceType::BaseTable,
+                    None,
+                )
+                .unwrap(),
+            );
+            state.add_index(Index::hash_map(vec![0]), None);
+            let mut recs = vec![Record::Positive(stored.clone())].into();
+            state.process_records(&mut recs, None, None).unwrap();
+            let mut state_map = NodeMap::new();
+            state_map.insert(ni, state);
+            let table = Relation::new(None, "test".into());
+            let columns = [
+                Column::new("a".into(), DfType::Int),
+                Column::new("b".into(), DfType::Unknown),
+            ];
+            let ops = vec![TableOperation::Update {
+                key: vec![stored[0].clone()],
+                update,
+            }];
+            let write = b
+                .process_ops(
+                    ni,
+                    &columns,
+                    ops,
+                    &state_map,
+                    SnapshotMode::SnapshotModeDisabled,
+                    table,
+                )
+                .unwrap();
+            write.records.into_iter().collect()
+        }
+
+        /// Asserts that `got` holds `want`'s records in order, each with an identical row: `==`
+        /// on a record compares its row by SQL equality.
+        fn assert_identical(got: &[Record], want: &[Record]) {
+            assert!(
+                got.len() == want.len()
+                    && got.iter().zip(want).all(|(g, w)| {
+                        g.is_positive() == w.is_positive() && rows_identical(g.row(), w.row())
+                    }),
+                "got {got:?}, want {want:?}"
+            );
+        }
+
+        #[test]
+        fn update_to_collation_equal_text_is_emitted() {
+            let text = |s| DfValue::from_str_and_collation(s, Collation::Utf8Ci);
+            let (old, new) = (vec![1.into(), text("abc")], vec![1.into(), text("ABC")]);
+            let update = vec![Modification::None, Modification::Set(text("ABC"))];
+            assert_identical(
+                &update_keyed_row(old.clone(), update),
+                &[Record::Negative(old), Record::Positive(new)],
+            );
+        }
+
+        #[test]
+        fn update_to_scale_different_numeric_is_emitted() {
+            // 1.00 and 1.0: equal numbers in different representations.
+            let dec = |literal: &str| {
+                DfValue::from(literal.parse::<readyset_decimal::Decimal>().unwrap())
+            };
+            let replacement = dec("1.0");
+            let (old, new) = (
+                vec![1.into(), dec("1.00")],
+                vec![1.into(), replacement.clone()],
+            );
+            let update = vec![Modification::None, Modification::Set(replacement)];
+            let got = update_keyed_row(old.clone(), update);
+            assert_identical(&got, &[Record::Negative(old), Record::Positive(new)]);
+        }
+
+        #[test]
+        fn update_to_identical_value_is_not_emitted() {
+            let text = |s| DfValue::from_str_and_collation(s, Collation::Utf8Ci);
+            let update = vec![Modification::None, Modification::Set(text("abc"))];
+            assert_eq!(
+                update_keyed_row(vec![1.into(), text("abc")], update),
+                vec![]
+            );
         }
 
         #[test]

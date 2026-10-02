@@ -1,0 +1,36 @@
+# A keyed base must publish representation-only changes to a plain cache.
+
+statement ok
+CREATE TABLE base_identity (id INT PRIMARY KEY, v NUMERIC);
+
+statement ok
+INSERT INTO base_identity VALUES (1, 1.0);
+
+onlyif readyset
+statement ok
+CREATE CACHE FROM SELECT id, v FROM base_identity WHERE id = 1;
+
+query IT
+SELECT id, v FROM base_identity WHERE id = 1
+----
+1
+1.0
+
+statement ok
+UPDATE base_identity SET v = 1.00 WHERE id = 1;
+
+query IT
+SELECT id, v FROM base_identity WHERE id = 1
+----
+1
+1.00
+
+# An identical update preserves the value and its multiplicity.
+statement ok
+UPDATE base_identity SET v = 1.00 WHERE id = 1;
+
+query IT
+SELECT id, v FROM base_identity WHERE id = 1
+----
+1
+1.00

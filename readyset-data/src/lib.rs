@@ -189,6 +189,11 @@ pub enum DfValue {
     //   - Bump `PERSISTENT_STATE_VERSION` in `dataflow-state/src/persistent_state/format_version.rs`
 }
 
+/// Returns true if two rows hold identical values ([`DfValue::is_identical`]) in every column.
+pub fn rows_identical(a: &[DfValue], b: &[DfValue]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.is_identical(y))
+}
+
 impl SizeOf for DfValue {
     fn deep_size_of(&self) -> usize {
         let inner = match self {
@@ -346,6 +351,51 @@ impl DfValue {
             DfValue::Text(t) => Some(t.collation_key()),
             DfValue::TinyText(t) => Some(t.collation_key()),
             _ => None,
+        }
+    }
+
+    /// Returns true if `self` and `other` are the same value in the same representation.
+    ///
+    /// Unlike `==`, values of different kinds ([`DfValue::identity_kind`]) are never identical, so
+    /// the integer `1` and the numeric `1` are not; text compares by bytes and collation rather
+    /// than by collation order, so `'abc'` and `'ABC'` under a case-insensitive collation are not
+    /// identical; and numerics compare with their scale, so `1.0` and `1.00` are not identical.
+    /// Arrays compare elementwise the same way.
+    pub fn is_identical(&self, other: &DfValue) -> bool {
+        if self.identity_kind() != other.identity_kind() {
+            return false;
+        }
+        match (self, other) {
+            (Self::Array(a), Self::Array(b)) => {
+                a == b && a.values().zip(b.values()).all(|(x, y)| x.is_identical(y))
+            }
+            (Self::Numeric(a), Self::Numeric(b)) => match (a.as_ref(), b.as_ref()) {
+                (Decimal::Number(x), Decimal::Number(y)) => {
+                    x == y && x.fractional_digit_count() == y.fractional_digit_count()
+                }
+                (x, y) => x == y,
+            },
+            _ => match (self.collation(), other.collation()) {
+                (Some(ca), Some(cb)) => {
+                    ca == cb && <&str>::try_from(self).ok() == <&str>::try_from(other).ok()
+                }
+                _ => self == other,
+            },
+        }
+    }
+
+    /// The kind of value that identity tells apart: values of two kinds are never identical. The
+    /// variants of one kind (text inline or on the heap, a float of either width, a signed or an
+    /// unsigned integer) can hold one value.
+    fn identity_kind(&self) -> u8 {
+        match self {
+            Self::Float(_) | Self::Double(_) => 1,
+            Self::Numeric(_) => 2,
+            Self::Text(_) | Self::TinyText(_) => 3,
+            Self::Array(_) => 4,
+            Self::None => 5,
+            Self::Default => 6,
+            _ => 0,
         }
     }
 
@@ -2624,6 +2674,51 @@ mod tests {
     use test_utils::tags;
 
     use super::*;
+
+    #[test]
+    fn is_identical_distinguishes_collation_equal_text() {
+        let ci = |s| DfValue::from_str_and_collation(s, Collation::Utf8Ci);
+        assert_eq!(ci("abc"), ci("ABC"));
+        assert!(!ci("abc").is_identical(&ci("ABC")));
+        assert!(ci("abc").is_identical(&ci("abc")));
+        let long = "x".repeat(64);
+        assert!(!DfValue::from_str_and_collation(&long, Collation::Utf8Ci)
+            .is_identical(&DfValue::from_str_and_collation(&long, Collation::Utf8)));
+        let arr = |s| DfValue::from(vec![ci(s)]);
+        assert!(!arr("abc").is_identical(&arr("ABC")));
+        assert!(arr("abc").is_identical(&arr("abc")));
+        assert!(DfValue::Int(1).is_identical(&DfValue::Int(1)));
+        assert!(!DfValue::Int(1).is_identical(&DfValue::Int(2)));
+    }
+
+    /// Values of different kinds are never identical, even where SQL compares them equal, while
+    /// one kind's variants can hold the same value.
+    #[test]
+    fn is_identical_requires_the_same_kind() {
+        let one = DfValue::from(Decimal::new(1, 0));
+        for (a, b) in [(DfValue::Int(1), one.clone()), (DfValue::Double(1.0), one)] {
+            assert_eq!(a, b);
+            assert!(!a.is_identical(&b), "{a:?} {b:?}");
+            assert!(!b.is_identical(&a), "{b:?} {a:?}");
+        }
+        assert!(!DfValue::None.is_identical(&DfValue::Default));
+        for (a, b) in [
+            (DfValue::Int(1), DfValue::UnsignedInt(1)),
+            (DfValue::Float(1.5), DfValue::Double(1.5)),
+            (DfValue::None, DfValue::None),
+        ] {
+            assert!(a.is_identical(&b), "{a:?} {b:?}");
+        }
+    }
+
+    #[test]
+    fn is_identical_distinguishes_numeric_scale() {
+        let dec = |mantissa, scale| DfValue::from(Decimal::new(mantissa, scale));
+        assert_eq!(dec(10, 1), dec(100, 2));
+        assert!(!dec(10, 1).is_identical(&dec(100, 2)));
+        assert!(dec(10, 1).is_identical(&dec(10, 1)));
+        assert!(!dec(10, 1).is_identical(&dec(20, 1)));
+    }
 
     #[test]
     fn test_size_and_alignment() {
