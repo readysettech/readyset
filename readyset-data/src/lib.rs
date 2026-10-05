@@ -2,7 +2,7 @@ use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::convert::{TryFrom, TryInto};
 use std::error::Error;
-use std::hash::{Hash, Hasher};
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::mem::{size_of, size_of_val};
 use std::ops::{Add, Div, Mul, Rem, Sub};
 use std::str::FromStr;
@@ -120,6 +120,15 @@ impl Ord for PassThrough {
 pub enum PassThroughFormat {
     Binary,
     Text,
+}
+
+/// Returns a 64-bit hash of a row, consistent with [`rows_identical`].
+pub fn hash_row_identical(row: &[DfValue]) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    for value in row {
+        value.hash_identical(&mut hasher);
+    }
+    hasher.finish()
 }
 
 /// The main type used for user data throughout the codebase.
@@ -395,7 +404,40 @@ impl DfValue {
             Self::Array(_) => 4,
             Self::None => 5,
             Self::Default => 6,
-            _ => 0,
+            Self::Max => 7,
+            Self::TimestampTz(_) => 8,
+            Self::Time(_) => 9,
+            Self::ByteArray(_) => 10,
+            Self::BitVector(_) => 11,
+            Self::PassThrough(_) => 12,
+            Self::Int(_) | Self::UnsignedInt(_) => 0,
+        }
+    }
+
+    /// Hashes a value consistently with [`DfValue::is_identical`].
+    /// Equal values with different identities feed different inputs to the hasher. The resulting
+    /// 64-bit hashes can still collide.
+    pub fn hash_identical<H: Hasher>(&self, state: &mut H) {
+        self.identity_kind().hash(state);
+        match self {
+            Self::Int(n) => i128::from(*n).hash(state),
+            Self::UnsignedInt(n) => i128::from(*n).hash(state),
+            Self::Array(a) => a.hash_identical(state),
+            Self::Numeric(d) => {
+                std::mem::discriminant(d.as_ref()).hash(state);
+                if let Decimal::Number(x) = d.as_ref() {
+                    let (digits, scale) = x.as_bigint_and_scale();
+                    digits.hash(state);
+                    scale.hash(state);
+                }
+            }
+            _ => match (self.collation(), <&str>::try_from(self)) {
+                (Some(collation), Ok(s)) => {
+                    (collation as u8).hash(state);
+                    s.hash(state);
+                }
+                _ => self.hash(state),
+            },
         }
     }
 
@@ -2665,8 +2707,6 @@ impl Arbitrary for DfValue {
 
 #[cfg(test)]
 mod tests {
-    use std::hash::DefaultHasher;
-
     use chrono::TimeZone;
     use proptest::prelude::*;
     use readyset_util::{eq_laws, hash_laws, ord_laws};
@@ -2709,6 +2749,80 @@ mod tests {
         ] {
             assert!(a.is_identical(&b), "{a:?} {b:?}");
         }
+    }
+
+    /// A NULL counts in a row's identity hash wherever it stands: `(1, NULL)` and `(NULL, 1)` are
+    /// different rows, and so are `(NULL)` and `(DEFAULT)`, and `(NULL, 1)` and `(1)`.
+    #[test]
+    fn hash_row_identical_tells_null_positions_apart() {
+        let one = || DfValue::Int(1);
+        for (a, b) in [
+            (vec![one(), DfValue::None], vec![DfValue::None, one()]),
+            (vec![DfValue::None], vec![DfValue::Default]),
+            (vec![DfValue::None, one()], vec![one()]),
+        ] {
+            assert!(!rows_identical(&a, &b), "{a:?} {b:?}");
+            assert_ne!(
+                hash_row_identical(&a),
+                hash_row_identical(&b),
+                "{a:?} {b:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn hash_identical_follows_is_identical() {
+        let h = |v: &DfValue| {
+            let mut hasher = DefaultHasher::new();
+            v.hash_identical(&mut hasher);
+            hasher.finish()
+        };
+        let ci = |s| DfValue::from_str_and_collation(s, Collation::Utf8AiCi);
+        let dec = |mantissa, scale| DfValue::from(Decimal::new(mantissa, scale));
+        let arr = |s| DfValue::from(vec![ci(s)]);
+        for (a, b) in [
+            (ci("abc"), ci("ABC")),
+            (dec(10, 1), dec(100, 2)),
+            (arr("abc"), arr("ABC")),
+        ] {
+            assert_eq!(a, b);
+            assert_ne!(h(&a), h(&b), "{a:?} {b:?}");
+            assert_eq!(h(&a), h(&a.clone()), "{a:?}");
+        }
+        assert_eq!(h(&DfValue::Int(7)), h(&DfValue::Int(7)));
+    }
+
+    #[test]
+    fn hash_identical_distinguishes_integer_sign_and_max() {
+        let h = |v: DfValue| {
+            let mut hasher = DefaultHasher::new();
+            v.hash_identical(&mut hasher);
+            hasher.finish()
+        };
+        assert_ne!(h(DfValue::Int(-1)), h(DfValue::UnsignedInt(u64::MAX)));
+        assert_ne!(h(DfValue::Int(1)), h(DfValue::Max));
+        assert_eq!(h(DfValue::Int(1)), h(DfValue::UnsignedInt(1)));
+    }
+
+    #[test]
+    fn hash_identical_distinguishes_numeric_arrays_beyond_float_range() {
+        let h = |v: &DfValue| {
+            let mut hasher = DefaultHasher::new();
+            v.hash_identical(&mut hasher);
+            hasher.finish()
+        };
+        let array = |mantissa| DfValue::from(vec![DfValue::from(Decimal::new(mantissa, -400))]);
+        let (a, b) = (array(1), array(2));
+        assert!(!a.is_identical(&b));
+        assert_ne!(h(&a), h(&b));
+    }
+
+    #[test]
+    fn hash_row_identical_distinguishes_large_decimals() {
+        let [a, b] = [9_007_199_254_740_992, 9_007_199_254_740_993]
+            .map(|value| [DfValue::from(Decimal::new(value, 0))]);
+        assert!(!rows_identical(&a, &b));
+        assert_ne!(hash_row_identical(&a), hash_row_identical(&b));
     }
 
     #[test]

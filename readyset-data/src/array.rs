@@ -2,6 +2,7 @@ use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::HashSet;
 use std::fmt::{self, Display};
+use std::hash::{Hash, Hasher};
 
 use fallible_iterator::FallibleIterator;
 use ndarray::{ArrayBase, ArrayD, ArrayViewD, Data, IxDyn, RawData};
@@ -105,6 +106,14 @@ impl Array {
     /// dimension first.
     pub fn values(&self) -> impl Iterator<Item = &DfValue> + '_ {
         self.contents.iter()
+    }
+
+    pub(crate) fn hash_identical<H: Hasher>(&self, state: &mut H) {
+        self.lower_bounds.hash(state);
+        self.contents.shape().hash(state);
+        for value in self.values() {
+            value.hash_identical(state);
+        }
     }
 
     /// Returns an iterator over mutable references to all the values in the array, iterating the

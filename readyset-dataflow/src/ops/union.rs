@@ -4,10 +4,9 @@ use std::convert::{TryFrom, TryInto};
 
 use itertools::Itertools;
 use readyset_client::{KeyComparison, ReplayKeys};
-use readyset_data::Bound;
+use readyset_data::{Bound, hash_row_identical};
 use readyset_errors::{ReadySetResult, invariant};
 use readyset_util::Indices;
-use readyset_util::hash::hash;
 use readyset_util::intervals::{cmp_endbound, cmp_startbound};
 use readyset_util::ranges::RangeBounds;
 use serde::{Deserialize, Serialize};
@@ -97,7 +96,9 @@ impl BagUnionState {
     /// Process a single record through the bag union state, and return whether that record should
     /// be emitted
     fn process(&mut self, from_side: Side, record: &Record) -> bool {
-        let row_hash = hash(record.row());
+        // Rows are counted by identity, not equality: an update between collation-equal or
+        // differently scaled values must not cancel against its own pre-image.
+        let row_hash = hash_row_identical(record.row());
         match self.state.entry(row_hash) {
             hash_map::Entry::Occupied(mut entry) => {
                 // If we already have state for this row, just update the size accordingly

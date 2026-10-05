@@ -1,0 +1,28 @@
+# An OR of filters lowers to a bag union of the filtered rows. An update to a numeric that is equal
+# to the old one but written with another scale reaches both branches, and the union must pass the
+# new scale on rather than count it against the old value.
+
+statement ok
+CREATE TABLE nt (id INT PRIMARY KEY, v NUMERIC, n INT);
+
+statement ok
+INSERT INTO nt VALUES (1, 1.0, 5), (2, 2.0, 5);
+
+query IT rowsort
+SELECT id, v FROM nt WHERE n < 10 OR n > 2
+----
+1
+1.0
+2
+2.0
+
+statement ok
+UPDATE nt SET v = 1.00 WHERE id = 1;
+
+query IT rowsort
+SELECT id, v FROM nt WHERE n < 10 OR n > 2
+----
+1
+1.00
+2
+2.0
