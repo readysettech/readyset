@@ -692,8 +692,9 @@ impl Generator {
             let full_name = composed_names.join("+");
 
             match resolver::try_resolve(&recipe, &mut self.state, entropy) {
-                Ok(output) => {
+                Ok(mut output) => {
                     let dialect = self.state.dialect();
+                    crate::recase::vary_mysql_identifier_case(&mut output.query, dialect, entropy);
                     return Ok(QueryOutput::from_resolver(output, full_name, dialect));
                 }
                 Err(e) => {
@@ -863,9 +864,14 @@ impl Generator {
                 entropy,
                 recipe.name,
             ) {
-                Ok(output) => {
+                Ok(mut output) => {
                     if output.ddl.is_empty() {
                         let dialect = self.state.dialect();
+                        crate::recase::vary_mysql_identifier_case(
+                            &mut output.query,
+                            dialect,
+                            entropy,
+                        );
                         return Ok(QueryOutput::from_resolver(output, pattern_name, dialect));
                     }
                     // Resolution produced DDL -- pattern needs new tables/columns.
@@ -1890,6 +1896,76 @@ mod tests {
                 assert!(attempted.is_empty());
             }
             other => panic!("expected NoCompatiblePattern, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn identifier_case_varies_only_in_mysql_queries_with_ddl() {
+        check_generated_identifier_case(Generator::generate_with_ddl);
+    }
+
+    #[test]
+    fn identifier_case_varies_only_in_mysql_queries_for_existing_schema() {
+        check_generated_identifier_case(Generator::generate_for_existing_schema);
+    }
+
+    fn check_generated_identifier_case(
+        generate: fn(&mut Generator, &mut Entropy<'_>) -> Result<QueryOutput, GenerateError>,
+    ) {
+        use readyset_sql::analysis::visit::{self, Visitor};
+        use readyset_sql::ast::{Column, SelectSpecification, TableExpr};
+        use std::convert::Infallible;
+
+        #[derive(Default)]
+        struct RecasedNames {
+            column: bool,
+            alias: bool,
+        }
+
+        impl<'ast> Visitor<'ast> for RecasedNames {
+            type Error = Infallible;
+
+            fn visit_column(&mut self, column: &'ast Column) -> Result<(), Self::Error> {
+                self.column |= column.name.bytes().any(|b| b.is_ascii_uppercase());
+                Ok(())
+            }
+
+            fn visit_table_expr(&mut self, table: &'ast TableExpr) -> Result<(), Self::Error> {
+                if let Some(alias) = &table.alias {
+                    self.alias |= alias.bytes().any(|b| b.is_ascii_uppercase());
+                }
+                visit::walk_table_expr(self, table)
+            }
+        }
+
+        for dialect in [Dialect::PostgreSQL, Dialect::MySQL] {
+            let mut generator = Generator::new(dialect, GeneratorConfig::default());
+            let mut rng = SmallRng::seed_from_u64(3);
+            let mut entropy = Entropy::new(&mut rng);
+            for _ in 0..32 {
+                generator
+                    .generate_with_ddl(&mut entropy)
+                    .expect("seed schema");
+            }
+            let mut names = RecasedNames::default();
+            let mut generated = 0;
+            for output in (0..96).filter_map(|_| generate(&mut generator, &mut entropy).ok()) {
+                generated += 1;
+                match &output.query {
+                    SelectSpecification::Simple(stmt) => names.visit_select_statement(stmt),
+                    SelectSpecification::Compound(stmt) => {
+                        names.visit_compound_select_statement(stmt)
+                    }
+                }
+                .expect("infallible visitor");
+            }
+            assert!(generated > 0, "{dialect:?} generated no queries");
+            let expected = dialect == Dialect::MySQL;
+            assert_eq!(
+                (names.column, names.alias),
+                (expected, expected),
+                "{dialect:?} column and table alias case variation"
+            );
         }
     }
 

@@ -10,6 +10,7 @@ pub mod constraint;
 pub mod entropy;
 pub mod generator;
 pub mod pattern;
+mod recase;
 pub mod registry;
 pub mod resolver;
 pub mod state;

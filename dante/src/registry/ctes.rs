@@ -363,12 +363,7 @@ mod tests {
                         alias,
                     } = f
                     {
-                        cols.insert(
-                            alias
-                                .as_ref()
-                                .map(|a| a.to_string())
-                                .unwrap_or_else(|| c.name.to_string()),
-                        );
+                        cols.insert(alias.as_ref().unwrap_or(&c.name).to_ascii_lowercase());
                     }
                 }
                 cte_projections.insert(cte.name.to_string(), cols);
@@ -393,7 +388,7 @@ mod tests {
                     Column(c) => {
                         if let Some(table) = &c.table
                             && let Some(allowed) = cte_projections.get(&table.name.to_string())
-                            && !allowed.contains(&c.name.to_string())
+                            && !allowed.contains(&c.name.to_ascii_lowercase())
                         {
                             bad.push((table.name.to_string(), c.name.to_string()));
                         }
