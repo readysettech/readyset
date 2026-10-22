@@ -302,6 +302,8 @@ impl ConstraintRegistry {
             .filter(|(i, p)| {
                 !excluded.contains(i)
                     && filter.matches(&p.tags, p.min_depth)
+                    && (filter.only_patterns.is_empty()
+                        || filter.only_patterns.iter().any(|n| n == p.name))
                     && p.dialect_support.supports(dialect)
                     && filter
                         .dialect_support
@@ -1500,6 +1502,28 @@ mod tests {
     // Pin the tag universe. If this test fails, update the expected set below
     // and the taxonomy doc in
     // aidoc/projects/sql-generator-rewrite/design/tag-taxonomy.md.
+    #[test]
+    fn pick_random_pins_the_primary_to_the_named_patterns() {
+        let reg = ConstraintRegistry::default_registry();
+        let mut rng = SmallRng::seed_from_u64(7);
+        let mut entropy = Entropy::new(&mut rng);
+        let filter = SelectionFilter {
+            only_patterns: vec!["inner_join_using".to_owned(), "cross_join".to_owned()],
+            ..Default::default()
+        };
+        let mut seen = std::collections::BTreeSet::new();
+        for _ in 0..100 {
+            let p = reg
+                .pick_random(&mut entropy, &filter, Dialect::MySQL)
+                .expect("a pinned pattern is registered");
+            seen.insert(p.name);
+        }
+        assert_eq!(
+            seen,
+            ["inner_join_using", "cross_join"].into_iter().collect()
+        );
+    }
+
     #[test]
     fn tag_universe_is_pinned() {
         let reg = ConstraintRegistry::default_registry();

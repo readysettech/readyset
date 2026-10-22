@@ -41,6 +41,9 @@ pub struct SelectionFilter {
     pub required_tags: Vec<&'static str>,
     /// Tags that must NOT be present on the pattern.
     pub excluded_tags: Vec<&'static str>,
+    /// When non-empty, the names a primary pattern must be one of. Composition partners are
+    /// drawn without it.
+    pub only_patterns: Vec<String>,
     /// Maximum allowed `min_depth` for a pattern. `None` means unlimited.
     pub max_depth: Option<usize>,
     /// If set, only patterns whose `dialect_support` exactly matches this
