@@ -96,6 +96,8 @@ pub enum RefuseReason {
     RlsTableInOwnerContext(Oid),
     #[error("query calls volatile function {0}")]
     VolatileFunction(String),
+    #[error("query calls stable function {0}")]
+    StableFunction(String),
 }
 
 impl RefuseReason {
@@ -109,6 +111,7 @@ impl RefuseReason {
             Self::PartitionedTable(_) => "partitioned_table",
             Self::RlsTableInOwnerContext(_) => "rls_table_in_owner_context",
             Self::VolatileFunction(_) => "volatile_function",
+            Self::StableFunction(_) => "stable_function",
         }
     }
 
@@ -121,6 +124,7 @@ impl RefuseReason {
             Self::PartitionedTable(oid) => format!("table_oid={oid}"),
             Self::RlsTableInOwnerContext(oid) => format!("table_oid={oid}"),
             Self::VolatileFunction(name) => format!("function={name}"),
+            Self::StableFunction(name) => format!("function={name}"),
             Self::PolicyTooDynamic(detail) => format!("detail={detail}"),
         };
         format!("rls_uncacheable[code={}, {}]", self.code(), detail)
@@ -152,6 +156,7 @@ mod tests {
             RefuseReason::PartitionedTable(2).code(),
             RefuseReason::RlsTableInOwnerContext(3).code(),
             RefuseReason::VolatileFunction("h".into()).code(),
+            RefuseReason::StableFunction("i".into()).code(),
         ];
         let mut sorted = codes.to_vec();
         sorted.sort_unstable();

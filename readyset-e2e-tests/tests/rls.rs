@@ -3050,7 +3050,7 @@ async fn run_rls_enabled_beneath_view_function(proto: Protocol) {
     let upstream = run_upstream(
         &test_name,
         &[
-            "CREATE FUNCTION api.doc_owners() RETURNS SETOF text STABLE LANGUAGE sql \
+            "CREATE FUNCTION api.doc_owners() RETURNS SETOF text IMMUTABLE LANGUAGE sql \
              BEGIN ATOMIC SELECT owner_id FROM api.docs; END",
             "CREATE VIEW api.owners_v WITH (security_invoker = true) AS \
              SELECT 0 AS id, o AS owner_id FROM api.doc_owners() o",
@@ -3126,7 +3126,7 @@ async fn run_function_redefined_beneath_view(proto: Protocol) {
     let upstream = run_upstream(
         &test_name,
         &[
-            "CREATE FUNCTION api.owners() RETURNS SETOF text STABLE LANGUAGE sql \
+            "CREATE FUNCTION api.owners() RETURNS SETOF text IMMUTABLE LANGUAGE sql \
              BEGIN ATOMIC SELECT owner_id FROM api.projects; END",
             "CREATE VIEW api.owners_v WITH (security_invoker = true) AS \
              SELECT 0 AS id, o AS owner_id FROM api.owners() o",
@@ -3158,7 +3158,7 @@ async fn run_function_redefined_beneath_view(proto: Protocol) {
 
     upstream
         .simple_query(
-            "CREATE OR REPLACE FUNCTION api.owners() RETURNS SETOF text STABLE LANGUAGE sql \
+            "CREATE OR REPLACE FUNCTION api.owners() RETURNS SETOF text IMMUTABLE LANGUAGE sql \
              BEGIN ATOMIC SELECT owner_id FROM api.todos; END",
         )
         .await
@@ -3286,9 +3286,9 @@ async fn run_security_definer_function_beneath_view(proto: Protocol) {
     run_upstream(
         &test_name,
         &[
-            "CREATE FUNCTION api.doc_owners() RETURNS SETOF text STABLE SECURITY DEFINER \
+            "CREATE FUNCTION api.doc_owners() RETURNS SETOF text IMMUTABLE SECURITY DEFINER \
              LANGUAGE sql BEGIN ATOMIC SELECT owner_id FROM api.docs; END",
-            "CREATE FUNCTION api.todo_owners() RETURNS SETOF text STABLE SECURITY DEFINER \
+            "CREATE FUNCTION api.todo_owners() RETURNS SETOF text IMMUTABLE SECURITY DEFINER \
              LANGUAGE sql BEGIN ATOMIC SELECT owner_id FROM api.todos; END",
             "CREATE VIEW api.doc_owners_v AS \
              SELECT 0 AS id, o AS owner_id FROM api.doc_owners() o",
@@ -3355,6 +3355,110 @@ async fn pg_rls_shallow_cache_security_definer_function_beneath_view_simple() {
 #[upstream(postgres, 15)]
 async fn pg_rls_shallow_cache_security_definer_function_beneath_view_extended() {
     run_security_definer_function_beneath_view(Protocol::Extended).await;
+}
+
+/// A view over a STABLE function is refused and served upstream, whatever its body: one with a
+/// string body that reads a table, and a SQL-standard one that reads session state. Both return
+/// per-tenant rows, so a plain cache would leak them.
+/// `security_invoker` requires Postgres 15.
+async fn run_stable_functions_beneath_view(proto: Protocol) {
+    init_test_logging();
+
+    let test_name = derive_test_name();
+    PostgreSQLAdapter::recreate_database(&test_name).await;
+    setup_todos_upstream(&test_name).await;
+    run_upstream(
+        &test_name,
+        &[
+            "CREATE FUNCTION api.todo_owners() RETURNS SETOF text STABLE LANGUAGE sql AS \
+             $$ SELECT owner_id FROM api.todos $$",
+            "CREATE FUNCTION api.claim_sub() RETURNS text STABLE LANGUAGE sql \
+             RETURN current_setting('request.jwt.claims', true)::json ->> 'sub'",
+            "CREATE VIEW api.todo_owners_v WITH (security_invoker = true) AS \
+             SELECT 0 AS id, o AS owner_id FROM api.todo_owners() o",
+            "CREATE VIEW api.my_docs WITH (security_invoker = true) AS \
+             SELECT id, owner_id, body FROM api.docs WHERE owner_id = api.claim_sub()",
+            "GRANT SELECT ON api.todo_owners_v, api.my_docs TO PUBLIC",
+        ],
+    )
+    .await;
+
+    let (rs, _handle, shutdown_tx) = connect_rls(&test_name).await;
+    rs.simple_query("SET ROLE authenticated")
+        .await
+        .expect("set role");
+    set_sub_claim(&rs, proto, "bob").await;
+    for view in ["api.todo_owners_v", "api.my_docs"] {
+        let query = format!("SELECT * FROM {view}");
+        assert_cache_refused(&rs, proto, &query, "stable_function", &["bob"]).await;
+    }
+
+    shutdown_tx.shutdown().await;
+}
+
+#[test]
+#[tags(serial)]
+#[upstream(postgres, 15)]
+async fn pg_rls_shallow_cache_stable_functions_beneath_view_simple() {
+    run_stable_functions_beneath_view(Protocol::Simple).await;
+}
+
+#[test]
+#[tags(serial)]
+#[upstream(postgres, 15)]
+async fn pg_rls_shallow_cache_stable_functions_beneath_view_extended() {
+    run_stable_functions_beneath_view(Protocol::Extended).await;
+}
+
+/// An IMMUTABLE function is trusted to read neither tables nor session state, so a view over a
+/// plain table that calls one stays cacheable as plain even though Postgres records nothing its
+/// body reads. `security_invoker` requires Postgres 15.
+async fn run_immutable_function_beneath_view(proto: Protocol) {
+    init_test_logging();
+
+    let test_name = derive_test_name();
+    PostgreSQLAdapter::recreate_database(&test_name).await;
+    setup_todos_upstream(&test_name).await;
+    run_upstream(
+        &test_name,
+        &[
+            "CREATE FUNCTION api.shout(text) RETURNS text IMMUTABLE LANGUAGE sql AS \
+             $$ SELECT upper($1) $$",
+            "CREATE VIEW api.shout_v WITH (security_invoker = true) AS \
+             SELECT id, owner_id, api.shout(body) AS body FROM api.docs",
+            "GRANT SELECT ON api.shout_v TO PUBLIC",
+        ],
+    )
+    .await;
+
+    let (rs, _handle, shutdown_tx) = connect_rls(&test_name).await;
+    let view = "SELECT * FROM api.shout_v";
+    rs.simple_query("SET ROLE authenticated")
+        .await
+        .expect("set role");
+    set_sub_claim(&rs, proto, "bob").await;
+    rs.simple_query(&format!("CREATE SHALLOW CACHE POLICY TTL 300 SECONDS FROM {view}"))
+        .await
+        .expect("create cache");
+    assert_owner_ids_cached(&rs, proto, view, &["alice", "bob"], "bob reads every row").await;
+    set_sub_claim(&rs, proto, "alice").await;
+    assert_owner_ids_cached(&rs, proto, view, &["alice", "bob"], "alice reads every row").await;
+
+    shutdown_tx.shutdown().await;
+}
+
+#[test]
+#[tags(serial)]
+#[upstream(postgres, 15)]
+async fn pg_rls_shallow_cache_immutable_function_beneath_view_simple() {
+    run_immutable_function_beneath_view(Protocol::Simple).await;
+}
+
+#[test]
+#[tags(serial)]
+#[upstream(postgres, 15)]
+async fn pg_rls_shallow_cache_immutable_function_beneath_view_extended() {
+    run_immutable_function_beneath_view(Protocol::Extended).await;
 }
 
 /// Toggling `security_invoker` on a view over an RLS-active table must be observed. Turning it off

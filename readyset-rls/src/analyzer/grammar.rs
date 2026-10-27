@@ -155,6 +155,15 @@ pub fn analyze(
                     return deps;
                 }
 
+                // A STABLE function may read session state through built-in calls, which Postgres
+                // never records as dependencies.
+                if func.provolatile == b's' {
+                    deps.cacheability = Cacheability::Refuse(RefuseReason::StableFunction(
+                        format!("{}.{}", func.schema, func.name),
+                    ));
+                    return deps;
+                }
+
                 let owner = obj.2;
 
                 work.extend(
@@ -912,9 +921,10 @@ mod tests {
         assert!(!analyze(&r, &[531], r.generation()).same_dependencies(&before));
     }
 
-    fn stable_func(
+    fn func(
         r: &Arc<PolicyRegistry>,
         oid: Oid,
+        provolatile: u8,
         security_definer: bool,
         deps: Vec<(OidKind, Oid)>,
     ) {
@@ -923,11 +933,49 @@ mod tests {
             FuncInfo {
                 schema: "public".into(),
                 name: format!("f{oid}"),
-                provolatile: b's',
+                provolatile,
                 security_definer,
                 deps,
             },
         );
+    }
+
+    /// An IMMUTABLE function is trusted to read neither tables nor session state, even when it
+    /// records no dependencies.
+    #[test]
+    fn immutable_function_is_accepted() {
+        let r = registry();
+        plain_table(&r, 620);
+        func(&r, 621, b'i', false, vec![]);
+        view_over(&r, 622, 620, true);
+        r.set_view_underlying(622, vec![(OidKind::Rel, 620), (OidKind::Func, 621)]);
+        let deps = analyze(&r, &[622], r.generation());
+        assert_eq!(deps.cacheability, Cacheability::Cacheable);
+        assert!(deps.rls_active_for_tables.is_empty());
+        assert_eq!(deps.visited_functions.as_slice(), &[621]);
+    }
+
+    /// A STABLE function may read session state through built-in calls, so a view over it is
+    /// refused whatever its body, directly or behind an IMMUTABLE function: one that records no
+    /// dependencies, and one that reads only a plain table.
+    #[test]
+    fn stable_function_is_refused() {
+        let r = registry();
+        plain_table(&r, 610);
+        func(&r, 612, b'i', false, vec![(OidKind::Func, 611)]);
+        view_over(&r, 613, 610, true);
+        for body in [vec![], vec![(OidKind::Rel, 610)]] {
+            func(&r, 611, b's', false, body);
+            for called in [611, 612] {
+                r.set_view_underlying(613, vec![(OidKind::Rel, 610), (OidKind::Func, called)]);
+                let deps = analyze(&r, &[613], r.generation());
+                assert_eq!(
+                    deps.cacheability,
+                    Cacheability::Refuse(RefuseReason::StableFunction("public.f611".into()))
+                );
+                assert!(deps.visited_functions.contains(&611));
+            }
+        }
     }
 
     /// A function called from a view without `security_invoker` still runs as the caller, so an
@@ -936,7 +984,7 @@ mod tests {
     fn view_without_security_invoker_over_invoker_function_is_scoped() {
         let r = registry();
         policy_table(&r, 650, "user_id = (SELECT auth.uid())");
-        stable_func(&r, 651, false, vec![(OidKind::Rel, 650)]);
+        func(&r, 651, b'i', false, vec![(OidKind::Rel, 650)]);
         view_over(&r, 652, 650, false);
         r.set_view_underlying(652, vec![(OidKind::Func, 651)]);
         let deps = analyze(&r, &[652], r.generation());
@@ -963,7 +1011,7 @@ mod tests {
     fn security_definer_function_reading_rls_table_refuses() {
         let r = registry();
         policy_table(&r, 660, "user_id = (SELECT auth.uid())");
-        stable_func(&r, 661, true, vec![(OidKind::Rel, 660)]);
+        func(&r, 661, b'i', true, vec![(OidKind::Rel, 660)]);
         view_over(&r, 662, 660, true);
         r.set_view_underlying(662, vec![(OidKind::Func, 661)]);
         let deps = analyze(&r, &[662], r.generation());
@@ -979,8 +1027,8 @@ mod tests {
     fn invoker_function_beneath_security_definer_function_refuses() {
         let r = registry();
         policy_table(&r, 690, "user_id = (SELECT auth.uid())");
-        stable_func(&r, 691, false, vec![(OidKind::Rel, 690)]);
-        stable_func(&r, 692, true, vec![(OidKind::Func, 691)]);
+        func(&r, 691, b'i', false, vec![(OidKind::Rel, 690)]);
+        func(&r, 692, b'i', true, vec![(OidKind::Func, 691)]);
         view_over(&r, 693, 690, true);
         r.set_view_underlying(693, vec![(OidKind::Func, 692)]);
         let deps = analyze(&r, &[693], r.generation());
