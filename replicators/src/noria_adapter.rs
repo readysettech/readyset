@@ -6,6 +6,7 @@ use std::{iter, mem};
 
 use async_trait::async_trait;
 use deadpool_postgres::{Manager, ManagerConfig, Pool, RecyclingMethod};
+use futures::stream::{self, StreamExt, TryStreamExt};
 use futures::FutureExt;
 use metrics::{counter, histogram};
 use mysql::prelude::Queryable;
@@ -56,6 +57,9 @@ use tokio_util::sync::CancellationToken;
 const WAIT_BEFORE_RESNAPSHOT: Duration = Duration::from_secs(3);
 
 const RESNAPSHOT_SLOT: &str = "resnapshot";
+
+/// How many tables have their replication offset set at the same time.
+const OFFSET_UPDATE_CONCURRENCY: usize = 64;
 
 #[derive(Debug)]
 pub(crate) enum ReplicationAction {
@@ -1279,11 +1283,21 @@ impl<'a> NoriaAdapter<'a> {
             .cloned()
             .collect::<Vec<_>>();
 
-        for table in tables {
-            if let Some(table) = self.mutator_for_table(&table).await? {
-                table.set_replication_offset(pos.clone()).await?;
-            }
+        // Open a mutator for each of them first, so that all can be borrowed at once.
+        for table in &tables {
+            self.mutator_for_table(table).await?;
         }
+        let tables: HashSet<&Relation> = tables.iter().collect();
+        let updates = self
+            .mutator_map
+            .iter_mut()
+            .filter(|(table, _)| tables.contains(table))
+            .filter_map(|(_, mutator)| mutator.as_mut())
+            .map(|mutator| mutator.set_replication_offset(pos.clone()));
+        stream::iter(updates)
+            .map(Ok)
+            .try_for_each_concurrent(OFFSET_UPDATE_CONCURRENCY, |update| update)
+            .await?;
 
         self.replication_offsets.advance_offset(pos.clone())?;
 

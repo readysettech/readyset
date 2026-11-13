@@ -195,6 +195,11 @@ pub struct PostgresWalConnector {
     /// The time at which we last sent a status update to the upstream database reporting our
     /// current WAL position
     time_last_position_reported: Instant,
+    /// When a flush last carried a log position, for the caller to record the replication offset
+    /// of the schema and of the tables the flush left alone. `None` until the first one.
+    time_last_log_position: Option<Instant>,
+    /// Whether committed transactions were flushed since then without a log position.
+    log_position_owed: bool,
     /// Whether we are currently in the middle of processing a transaction
     in_transaction: bool,
     /// A handle to the controller
@@ -320,6 +325,8 @@ impl PostgresWalConnector {
             time_last_position_reported: Instant::now()
                 - status_update_interval
                 - Duration::from_secs(1),
+            time_last_log_position: None,
+            log_position_owed: false,
             // We'll never start replicating in the middle of a transaction, since Postgres's
             // logical replication protocol only streams whole transactions to us at a time. This
             // means we know that when we first initiate a replication connection to the upstream
@@ -457,12 +464,22 @@ impl PostgresWalConnector {
             .accumulate_row(relation, ops.into_iter().map(|op| (op, event_pos.clone())))
     }
 
-    /// Drain pending row actions and append a
-    /// [`ReplicationAction::LogPosition`] marker so the caller can
-    /// persist the replication offset alongside the flushed rows.
-    fn flush_pending_actions_with_log_position(&mut self) -> Vec<ReplicationAction> {
+    /// Drain pending row actions. A [`ReplicationAction::LogPosition`] goes with them, for the
+    /// caller to persist the replication offset, when `force_log_position` is set and otherwise
+    /// once per status update interval, which is as often as a restart or the upstream's WAL
+    /// retention needs it.
+    fn flush_pending_actions(&mut self, force_log_position: bool) -> Vec<ReplicationAction> {
         let mut actions = self.group_commit.flush();
-        actions.push(ReplicationAction::LogPosition);
+        let due = self
+            .time_last_log_position
+            .is_none_or(|at| at.elapsed() > self.status_update_interval);
+        if force_log_position || due {
+            actions.push(ReplicationAction::LogPosition);
+            self.time_last_log_position = Some(Instant::now());
+            self.log_position_owed = false;
+        } else {
+            self.log_position_owed = true;
+        }
         actions
     }
 
@@ -912,6 +929,13 @@ fn should_deadline_flush(
     deadline_expired && pending_row_count > 0 && !in_transaction
 }
 
+/// How long to wait for the next event while nothing is pending: the status update interval, so
+/// that an idle stream reports the log position it owes, kept between one second and 30. The
+/// lower bound lets a stream idle under an interval of zero.
+fn idle_read_timeout(status_update_interval: Duration) -> Duration {
+    status_update_interval.clamp(Duration::from_secs(1), Duration::from_secs(30))
+}
+
 #[async_trait]
 impl Connector for PostgresWalConnector {
     /// Process WAL events and batch them into actions.
@@ -949,7 +973,7 @@ impl Connector for PostgresWalConnector {
                         self.group_commit.pending_row_count,
                         self.in_transaction,
                     ) {
-                        let actions = self.flush_pending_actions_with_log_position();
+                        let actions = self.flush_pending_actions(false);
                         return Ok((actions, cur_pos.into()));
                     }
                     // While a later transaction is open we defer the flush, so
@@ -962,7 +986,7 @@ impl Connector for PostgresWalConnector {
                         remaining
                     }
                 }
-                None => Duration::from_secs(30),
+                None => idle_read_timeout(self.status_update_interval),
             };
 
             // Send a status update to the upstream database if the interval
@@ -1008,7 +1032,16 @@ impl Connector for PostgresWalConnector {
                             self.group_commit.pending_row_count,
                             self.in_transaction,
                         ) {
-                            let actions = self.flush_pending_actions_with_log_position();
+                            let actions = self.flush_pending_actions(false);
+                            return Ok((actions, cur_pos.into()));
+                        }
+                        // The stream went idle after a flush that carried no log position.
+                        // Report it now, so that idle tables do not stay behind.
+                        if self.log_position_owed
+                            && !self.in_transaction
+                            && self.group_commit.pending_row_count == 0
+                        {
+                            let actions = self.flush_pending_actions(true);
                             return Ok((actions, cur_pos.into()));
                         }
                         continue;
@@ -1032,7 +1065,7 @@ impl Connector for PostgresWalConnector {
             if event.is_err() && self.group_commit.pending_row_count > 0 {
                 self.peek = Some(event);
                 self.peek_cur_pos = Some(cur_pos);
-                let actions = self.flush_pending_actions_with_log_position();
+                let actions = self.flush_pending_actions(true);
                 return Ok((actions, cur_pos.into()));
             }
 
@@ -1136,7 +1169,8 @@ impl Connector for PostgresWalConnector {
                     // During catchup (until is Some), flush on every commit
                     // to stop precisely at the target position.
                     if until.is_some() || self.group_commit.should_flush() {
-                        let actions = self.flush_pending_actions_with_log_position();
+                        let last = matches!(until, Some(until) if &ReplicationOffset::from(cur_pos) >= until);
+                        let actions = self.flush_pending_actions(last);
                         return Ok((actions, cur_pos.into()));
                     }
 
@@ -1316,6 +1350,15 @@ mod tests {
 
     fn lsn(n: i64) -> Lsn {
         Lsn::from(n)
+    }
+
+    #[test]
+    fn idle_read_timeout_follows_the_status_update_interval() {
+        let secs = Duration::from_secs;
+        assert_eq!(idle_read_timeout(secs(10)), secs(10));
+        assert_eq!(idle_read_timeout(secs(60)), secs(30));
+        // An interval of zero still has an idle stream wait.
+        assert_eq!(idle_read_timeout(Duration::ZERO), secs(1));
     }
 
     fn offset_at(commit: i64, lsn: i64) -> ReplicationOffset {

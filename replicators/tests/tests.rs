@@ -6719,6 +6719,180 @@ async fn pgsql_group_commit_coalesces_transactions() {
     shutdown_tx.shutdown().await;
 }
 
+/// A write to one table also advances the replication offset recorded for the tables it leaves
+/// alone, so that every table restarts from a recent position.
+#[tokio::test(flavor = "multi_thread")]
+#[tags(serial, slow)]
+#[upstream(postgres)]
+async fn pgsql_write_advances_offset_of_idle_tables() {
+    async fn offset_of(
+        ctx: &TestHandle,
+        table: &Relation,
+    ) -> replication_offset::ReplicationOffset {
+        let offsets = ctx
+            .controller()
+            .await
+            .replication_offsets(None)
+            .await
+            .unwrap();
+        offsets.tables.get(table).unwrap().clone().unwrap()
+    }
+
+    readyset_tracing::init_test_logging();
+    let url = pgsql_url();
+    let mut client = DbConnection::connect(&url).await.unwrap();
+    client
+        .query(
+            "DROP TABLE IF EXISTS offset_hot CASCADE;
+             DROP TABLE IF EXISTS offset_idle CASCADE;
+             CREATE TABLE offset_hot (id INT PRIMARY KEY);
+             CREATE TABLE offset_idle (id INT PRIMARY KEY);",
+        )
+        .await
+        .unwrap();
+    let (mut ctx, shutdown_tx) = TestHandle::start_noria(url.to_string(), None)
+        .await
+        .unwrap();
+    ctx.controller_rx
+        .as_mut()
+        .unwrap()
+        .snapshot_completed()
+        .await
+        .unwrap();
+
+    let idle = Relation::new(Some("public".into()), "offset_idle".into());
+    let before = offset_of(&ctx, &idle).await;
+    client
+        .query("INSERT INTO offset_hot VALUES (1)")
+        .await
+        .unwrap();
+    eventually!(attempts: 40, sleep: Duration::from_millis(250), {
+        offset_of(&ctx, &idle).await > before
+    });
+
+    client.stop().await;
+    ctx.stop().await;
+    shutdown_tx.shutdown().await;
+}
+
+async fn table_offset(ctx: &TestHandle, table: &str) -> replication_offset::ReplicationOffset {
+    let offsets = ctx
+        .controller()
+        .await
+        .replication_offsets(None)
+        .await
+        .unwrap();
+    let table = Relation::new(Some("public".into()), table.into());
+    offsets.tables.get(&table).unwrap().clone().unwrap()
+}
+
+/// Replicates the tables `offset_hot` and `offset_idle`, flushing each commit on its own, with a
+/// log position due every `status_update_interval_secs`.
+async fn replicate_hot_and_idle_tables(
+    status_update_interval_secs: u16,
+) -> (TestHandle, ShutdownSender, DbConnection) {
+    readyset_tracing::init_test_logging();
+    let url = pgsql_url();
+    let mut client = DbConnection::connect(&url).await.unwrap();
+    client
+        .query(
+            "DROP TABLE IF EXISTS offset_hot CASCADE;
+             DROP TABLE IF EXISTS offset_idle CASCADE;
+             CREATE TABLE offset_hot (id INT PRIMARY KEY);
+             CREATE TABLE offset_idle (id INT PRIMARY KEY);",
+        )
+        .await
+        .unwrap();
+    let config = Config {
+        status_update_interval_secs,
+        group_commit_max_trx: 1,
+        ..Default::default()
+    };
+    let (mut ctx, shutdown_tx) = TestHandle::start_noria(url, Some(config)).await.unwrap();
+    ctx.controller_rx
+        .as_mut()
+        .unwrap()
+        .snapshot_completed()
+        .await
+        .unwrap();
+    (ctx, shutdown_tx, client)
+}
+
+/// Inserts `id` into `offset_hot` and waits for Readyset to apply it.
+async fn write_to_hot_table(ctx: &TestHandle, client: &mut DbConnection, id: i32) {
+    use replication_offset::postgres::{Lsn, PostgresPosition};
+
+    let DbConnection::PostgreSQL(pg, _) = &*client else {
+        unreachable!("connected to Postgres")
+    };
+    let wal_before: Lsn = pg
+        .query_one("SELECT pg_current_wal_lsn()::text", &[])
+        .await
+        .unwrap()
+        .get::<_, String>(0)
+        .parse()
+        .unwrap();
+    client
+        .query(&format!("INSERT INTO offset_hot VALUES ({id})"))
+        .await
+        .unwrap();
+    // The table is past the INSERT once its offset is of a commit logged after `wal_before`.
+    eventually!(attempts: 40, sleep: Duration::from_millis(250), {
+        let hot = table_offset(ctx, "offset_hot").await;
+        PostgresPosition::try_from(&hot).unwrap().commit_lsn.as_i64() > wal_before.as_i64()
+    });
+}
+
+/// Waits for `offset_idle` to be recorded at the replication offset of `offset_hot`, which is
+/// where a log position that came with the last write puts it.
+async fn idle_table_catches_up(ctx: &TestHandle) {
+    eventually!(attempts: 40, sleep: Duration::from_millis(250), {
+        table_offset(ctx, "offset_idle").await == table_offset(ctx, "offset_hot").await
+    });
+}
+
+/// A commit only carries a log position once per status update interval, so within the interval
+/// a write leaves the replication offset of an idle table alone.
+#[tokio::test(flavor = "multi_thread")]
+#[tags(serial, slow)]
+#[upstream(postgres)]
+async fn pgsql_idle_table_offset_waits_for_the_interval() {
+    let (ctx, shutdown_tx, mut client) = replicate_hot_and_idle_tables(60).await;
+
+    // The first commit carries a log position.
+    write_to_hot_table(&ctx, &mut client, 1).await;
+    idle_table_catches_up(&ctx).await;
+
+    let recorded = table_offset(&ctx, "offset_idle").await;
+    write_to_hot_table(&ctx, &mut client, 2).await;
+    // Long enough for a log position that came with the write to have been recorded.
+    sleep(Duration::from_millis(500)).await;
+    assert_eq!(table_offset(&ctx, "offset_idle").await, recorded);
+
+    client.stop().await;
+    ctx.stop().await;
+    shutdown_tx.shutdown().await;
+}
+
+/// A log position that a commit did not carry is reported once the stream goes idle, so an idle
+/// table does not stay behind.
+#[tokio::test(flavor = "multi_thread")]
+#[tags(serial, slow)]
+#[upstream(postgres)]
+async fn pgsql_idle_table_offset_follows_once_the_stream_is_idle() {
+    let (ctx, shutdown_tx, mut client) = replicate_hot_and_idle_tables(1).await;
+
+    write_to_hot_table(&ctx, &mut client, 1).await;
+    idle_table_catches_up(&ctx).await;
+
+    write_to_hot_table(&ctx, &mut client, 2).await;
+    idle_table_catches_up(&ctx).await;
+
+    client.stop().await;
+    ctx.stop().await;
+    shutdown_tx.shutdown().await;
+}
+
 /// Test that a single transaction is flushed after the group commit
 /// timeout expires, even if max_trx is not reached.
 #[tokio::test(flavor = "multi_thread")]
