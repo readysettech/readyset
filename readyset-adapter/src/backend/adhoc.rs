@@ -552,6 +552,8 @@ where
             Err(_) if state.proxy_state.in_transaction_or_implicit() => {
                 state.write_tracker.mark_write()
             }
+            // Outside a transaction too, a statement Readyset cannot parse may be a write.
+            Err(_) => state.write_tracker.mark_possible_write(),
             _ => {}
         }
 
@@ -749,8 +751,18 @@ where
                 .await
             }
             Ok(SqlQuery::Deallocate(stmt)) => Ok(Self::handle_deallocate_statement(stmt)),
-            Ok(_) if state.proxy_state.should_proxy() => {
-                Self::query_fallback(connectors.upstream.as_mut(), query, event, None).await
+            Ok(parsed_query) if state.proxy_state.should_proxy() => {
+                let result =
+                    Self::query_fallback(connectors.upstream.as_mut(), query, event, None).await;
+                // `ProxyAlways` stays as it is across a transaction, so the write tracker is
+                // what learns that one started.
+                if result.is_ok()
+                    && state.proxy_state.is_proxy_always()
+                    && matches!(parsed_query, SqlQuery::StartTransaction(_))
+                {
+                    state.write_tracker.on_start_transaction();
+                }
+                result
             }
             Ok(parsed_query) => {
                 let result = Self::query_adhoc_non_select(
@@ -834,6 +846,7 @@ where
             self.settings.dialect,
         );
 
+        Self::hold_committed_write(&mut self.state, result.is_ok()).await;
         result.map(|r| (r, self.state.proxy_state))
     }
 }

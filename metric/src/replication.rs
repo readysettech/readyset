@@ -65,6 +65,14 @@ pub const REPLICATOR_GROUP_COMMIT_TXNS: &str = "readyset_replicator.group_commit
 /// the first commit (leader) to the flush.
 pub const REPLICATOR_GROUP_COMMIT_DURATION: &str = "readyset_replicator.group_commit_duration_us";
 
+/// Histogram: Time in microseconds a committed write was held while the replicator applied it.
+/// Only recorded when `--wait-on-write-ms` is set.
+pub const WRITE_ACK_WAIT_DURATION: &str = "readyset_write_ack.wait_duration_us";
+
+/// Counter: Number of committed writes acknowledged without the replicator confirming that it
+/// applied them, because the wait reached `--wait-on-write-ms` or could not be made.
+pub const WRITE_ACK_UNCONFIRMED: &str = "readyset_write_ack.unconfirmed";
+
 /// Gauge: Replication lag between upstream and Readyset. Unit depends on mode: bytes for
 /// postgres/mysql_file, transactions for mysql_gtid.
 ///

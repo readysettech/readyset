@@ -27,6 +27,9 @@ pub const ADAPTER_SHALLOW_REFRESH_READ: &str = "ADAPTER_SHALLOW_REFRESH_READ";
 /// Key for shallow cache refresh send failure.
 pub const ADAPTER_SHALLOW_REFRESH_SEND_REQUEST: &str = "ADAPTER_SHALLOW_REFRESH_SEND_REQUEST";
 
+/// Key for failing to confirm a committed write with the replicator.
+pub const ADAPTER_WRITE_ACK: &str = "ADAPTER_WRITE_ACK";
+
 /// Key for a session failing to reach any upstream server.
 pub const ADAPTER_SESSION_UPSTREAM_CONNECT: &str = "ADAPTER_SESSION_UPSTREAM_CONNECT";
 

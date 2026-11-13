@@ -1,10 +1,13 @@
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::time::Duration;
 
 use lazy_static::lazy_static;
 use readyset_adapter::backend::noria_connector;
 use readyset_adapter::backend::noria_connector::QueryResult;
-use readyset_adapter::{QueryHandler, SetBehavior, parse_timezone};
+use readyset_adapter::{
+    QueryHandler, SetBehavior, WAIT_ON_WRITE_SETTING, WaitOnWrite, parse_timezone,
+};
 use readyset_client::schema::SelectSchema;
 use readyset_errors::ReadySetResult;
 use readyset_sql::DialectDisplay;
@@ -20,6 +23,30 @@ const CACHE_KEYED_VARIABLES: [&str; 3] = [
     "intervalstyle",
     "timezone_abbreviations",
 ];
+
+/// Settings Readyset keeps its own copy of outside the session context, and so reads back from
+/// upstream whenever the upstream may have changed them without a `SET`.
+const REREAD_SETTINGS: [&str; 2] = ["search_path", WAIT_ON_WRITE_SETTING];
+
+/// The change `value` makes to the write hold limit, or `None` when it is not a whole number of
+/// milliseconds.
+fn parse_wait_on_write(value: &SetPostgresParameterValue) -> Option<WaitOnWrite> {
+    let SetPostgresParameterValue::Value(PostgresParameterValue::Single(
+        PostgresParameterValueInner::Literal(literal),
+    )) = value
+    else {
+        return matches!(value, SetPostgresParameterValue::Default).then_some(WaitOnWrite::Default);
+    };
+    let millis = match literal {
+        Literal::Integer(millis) => u64::try_from(*millis).ok()?,
+        Literal::UnsignedInteger(millis) => *millis,
+        // Postgres reports a custom setting that was reset as an empty string.
+        Literal::String(text) if text.is_empty() => return Some(WaitOnWrite::Default),
+        Literal::String(text) => text.parse().ok()?,
+        _ => return None,
+    };
+    Some(WaitOnWrite::Limit(Duration::from_millis(millis)))
+}
 
 /// Parse PG's numeric `SET TimeZone = N` shorthand. PG documents this as
 /// "N hours behind UTC" — POSIX-style, sign-inverted relative to ISO 8601 —
@@ -463,6 +490,10 @@ impl QueryHandler for PostgreSqlQueryHandler {
 
                         behavior.set_search_path(search_path)
                     }
+                    WAIT_ON_WRITE_SETTING => match parse_wait_on_write(value) {
+                        Some(wait) => behavior.set_wait_on_write(wait),
+                        None => behavior.unsupported(true),
+                    },
                     p if CACHE_KEYED_VARIABLES.contains(&p) => {
                         // A LOCAL value reverts at COMMIT, but the recorded variable would
                         // outlive the transaction.
@@ -530,16 +561,18 @@ impl QueryHandler for PostgreSqlQueryHandler {
         match stmt {
             SetStatement::PostgresParameter(SetPostgresParameter { scope, name, .. })
                 if *scope == Some(PostgresParameterScope::Local)
-                    && name.eq_ignore_ascii_case("search_path") =>
+                    && REREAD_SETTINGS
+                        .iter()
+                        .any(|setting| name.eq_ignore_ascii_case(setting)) =>
             {
-                Some("search_path".to_owned())
+                Some(name.to_ascii_lowercase())
             }
             _ => None,
         }
     }
 
     fn settings_reset_by_reset_all() -> &'static [&'static str] {
-        &["search_path"]
+        &REREAD_SETTINGS
     }
 
     fn session_defaults(raw: &BTreeMap<String, String>) -> BTreeMap<String, Literal> {
@@ -568,7 +601,7 @@ impl QueryHandler for PostgreSqlQueryHandler {
 #[cfg(test)]
 mod tests {
     use readyset_sql::Dialect;
-    use readyset_sql_parsing::parse_query;
+    use readyset_sql_parsing::{ParsingPreset, parse_query, parse_query_with_config};
 
     use super::*;
 
@@ -589,6 +622,73 @@ mod tests {
     #[test]
     fn standard_conforming_strings_on_allowed() {
         is_proxy("SET standard_conforming_strings = on");
+    }
+
+    /// Parses a `SET` of a dotted setting name, which only sqlparser accepts.
+    fn parse_dotted_set(statement: &str) -> SetStatement {
+        let query =
+            parse_query_with_config(ParsingPreset::OnlySqlparser, Dialect::PostgreSQL, statement);
+        match query.unwrap() {
+            SqlQuery::Set(stmt) => stmt,
+            _ => panic!("Wrong query type"),
+        }
+    }
+
+    fn wait_on_write(statement: &str) -> SetBehavior {
+        PostgreSqlQueryHandler::handle_set_statement(&parse_dotted_set(statement))
+    }
+
+    #[test]
+    fn wait_on_write_takes_milliseconds() {
+        let limit = |millis| Some(WaitOnWrite::Limit(Duration::from_millis(millis)));
+        for (statement, expected) in [
+            ("SET readyset.wait_on_write_ms = 500", limit(500)),
+            ("SET readyset.wait_on_write_ms = '500'", limit(500)),
+            ("SET LOCAL readyset.wait_on_write_ms = 500", limit(500)),
+            ("SET readyset.wait_on_write_ms = 0", limit(0)),
+            (
+                "SET readyset.wait_on_write_ms TO DEFAULT",
+                Some(WaitOnWrite::Default),
+            ),
+            (
+                "SET readyset.wait_on_write_ms = ''",
+                Some(WaitOnWrite::Default),
+            ),
+        ] {
+            let behavior = wait_on_write(statement);
+            assert_eq!(behavior.set_wait_on_write, expected, "{statement}");
+            assert!(!behavior.unsupported, "{statement}");
+        }
+    }
+
+    #[test]
+    fn wait_on_write_rejects_other_values() {
+        for statement in [
+            "SET readyset.wait_on_write_ms = -1",
+            "SET readyset.wait_on_write_ms = 'soon'",
+            "SET readyset.wait_on_write_ms = 1.5",
+        ] {
+            let behavior = wait_on_write(statement);
+            assert_eq!(behavior.set_wait_on_write, None, "{statement}");
+            assert!(behavior.unsupported, "{statement}");
+        }
+    }
+
+    #[test]
+    fn wait_on_write_is_read_back_after_a_local_change_or_reset_all() {
+        let local = parse_dotted_set("SET LOCAL readyset.wait_on_write_ms = 500");
+        assert_eq!(
+            PostgreSqlQueryHandler::setting_reverted_at_transaction_end(&local).as_deref(),
+            Some(WAIT_ON_WRITE_SETTING)
+        );
+        let session = parse_dotted_set("SET readyset.wait_on_write_ms = 500");
+        assert_eq!(
+            PostgreSqlQueryHandler::setting_reverted_at_transaction_end(&session),
+            None
+        );
+        assert!(
+            PostgreSqlQueryHandler::settings_reset_by_reset_all().contains(&WAIT_ON_WRITE_SETTING)
+        );
     }
 
     fn reported(vars: &[(&str, &str)]) -> BTreeMap<String, Literal> {

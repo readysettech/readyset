@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::time::Duration;
 
 use chrono::FixedOffset;
 use readyset_data::TimestampTz;
@@ -118,6 +119,19 @@ pub enum UpstreamSetRewrite {
     Skip,
 }
 
+/// Name of the session setting that changes how long the session holds its committed writes
+/// for the replicator, in milliseconds.
+pub const WAIT_ON_WRITE_SETTING: &str = "readyset.wait_on_write_ms";
+
+/// A change to how long a session holds its committed writes for the replicator.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WaitOnWrite {
+    /// The limit the deployment was started with.
+    Default,
+    /// At most this long. Zero acknowledges writes at once.
+    Limit(Duration),
+}
+
 /// How we should be handling a SQL `SET` statement.
 #[must_use]
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -149,6 +163,9 @@ pub struct SetBehavior {
     /// `Some(tz)` means change to the given timezone.
     /// `None` means no change (this SET didn't touch time_zone).
     pub set_timezone: Option<SessionTimezone>,
+    /// This `SET` statement changes how long the session holds its committed writes for the
+    /// replicator.
+    pub set_wait_on_write: Option<WaitOnWrite>,
 }
 
 impl SetBehavior {
@@ -205,6 +222,11 @@ impl SetBehavior {
 
     pub fn set_timezone(mut self, tz: SessionTimezone) -> Self {
         self.set_timezone = Some(tz);
+        self
+    }
+
+    pub fn set_wait_on_write(mut self, wait: WaitOnWrite) -> Self {
+        self.set_wait_on_write = Some(wait);
         self
     }
 }
@@ -291,6 +313,7 @@ impl Default for SetBehavior {
             set_session_vars: Vec::new(),
             upstream_rewrite: UpstreamSetRewrite::default(),
             set_timezone: None,
+            set_wait_on_write: None,
         }
     }
 }

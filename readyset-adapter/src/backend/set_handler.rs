@@ -25,7 +25,7 @@ use tracing::{debug, error, trace, warn};
 use super::noria_connector::NoriaConnector;
 use super::routing::ProxyState;
 use super::{Backend, BackendConnectors, BackendSettings, BackendState, UnsupportedSetMode};
-use crate::query_handler::{SessionTimezone, SetBehavior, UpstreamSetRewrite};
+use crate::query_handler::{SessionTimezone, SetBehavior, UpstreamSetRewrite, WaitOnWrite};
 use crate::session_context::{SessionContext, SetSessionEffect};
 use crate::session_mutation::SessionMutationTemplate;
 use crate::{QueryHandler, UpstreamDatabase};
@@ -41,6 +41,7 @@ pub(super) struct PendingSetState {
     results_encoding: Option<Encoding>,
     client_encoding: Option<Encoding>,
     session_vars: Vec<(String, Option<Literal>)>,
+    wait_on_write: Option<WaitOnWrite>,
 }
 
 impl PendingSetState {
@@ -54,6 +55,7 @@ impl PendingSetState {
             set_client_encoding,
             set_session_vars,
             set_timezone,
+            set_wait_on_write,
             ..
         } = behavior;
         Self {
@@ -67,6 +69,7 @@ impl PendingSetState {
             results_encoding: set_results_encoding,
             client_encoding: set_client_encoding,
             session_vars: set_session_vars,
+            wait_on_write: set_wait_on_write,
         }
     }
 
@@ -291,6 +294,7 @@ where
         set: &SetStatement,
     ) {
         if let Some(enabled) = pending.autocommit {
+            state.write_tracker.on_set_autocommit(enabled);
             let prev = state.proxy_state;
             state.proxy_state.set_autocommit(enabled);
             if state.proxy_state != prev {
@@ -317,6 +321,15 @@ where
                     );
                     counter!(metric::SET_AUTOCOMMIT_ENABLED).increment(1);
                 }
+            }
+        }
+        if let Some(wait) = pending.wait_on_write {
+            state.wait_on_write = match wait {
+                WaitOnWrite::Default => settings.wait_on_write,
+                WaitOnWrite::Limit(limit) => Some(limit).filter(|limit| !limit.is_zero()),
+            };
+            if state.wait_on_write.is_none() {
+                state.write_tracker.forget_unconfirmed_write();
             }
         }
         pending.apply(noria);

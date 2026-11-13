@@ -58,7 +58,7 @@ use readyset_adapter::shallow_refresh_pool::ShallowRefreshPool;
 use readyset_adapter::views_synchronizer::ViewsSynchronizer;
 use readyset_adapter::{
     Backend, BackendBuilder, ConnectionInfo, DeploymentMode, QueryHandler, ReadySetStatusReporter,
-    UpstreamDatabase,
+    SharedWriteAcks, UpstreamDatabase,
 };
 use readyset_alloc::{StdThreadBuildWrapper, ThreadBuildWrapper};
 use readyset_alloc_metrics::report_allocator_metrics;
@@ -771,6 +771,18 @@ pub struct Options {
     /// Unset (the default) disables the window; a value of 0 also disables it.
     #[arg(long, env = "OPPORTUNISTIC_RYW_MS")]
     opportunistic_ryw_ms: Option<u64>,
+
+    /// Hold the reply to each committed write until Readyset has replicated that write, for at
+    /// most this many milliseconds. Once the reply arrives, Readyset's copy of the written
+    /// tables holds the write, and deep caches over them reflect it shortly after.
+    ///
+    /// A write whose wait reaches the limit is acknowledged anyway, since it has already
+    /// committed upstream. Requires a PostgreSQL upstream of version 14 or later.
+    ///
+    /// Unset (the default) acknowledges writes at once; a value of 0 does the same. A session
+    /// sets its own limit with `SET readyset.wait_on_write_ms`.
+    #[arg(long, env = "WAIT_ON_WRITE_MS")]
+    wait_on_write_ms: Option<u64>,
 
     /// Specifies the name for Readyset's virtual schema.
     ///
@@ -1654,6 +1666,7 @@ where
         let view_name_cache = SharedCache::new();
         let view_cache = SharedCache::new();
         let connections: Arc<SkipSet<ConnectionInfo>> = Arc::default();
+        let write_acks = SharedWriteAcks::default();
         let mut health_reporter = AdapterHealthReporter::new();
 
         let rs_connect = span!(Level::INFO, "Connecting to RS server");
@@ -2591,6 +2604,8 @@ where
                 .default_ttl_ms(options.default_ttl_ms)
                 .default_coalesce_ms(options.default_coalesce_ms)
                 .opportunistic_ryw_ms(options.opportunistic_ryw_ms)
+                .wait_on_write_ms(options.wait_on_write_ms)
+                .write_acks(write_acks.clone())
                 .query_max_failure_seconds(options.query_max_failure_seconds)
                 .telemetry_sender(telemetry_sender.clone())
                 .fallback_recovery_seconds(options.fallback_recovery_seconds)

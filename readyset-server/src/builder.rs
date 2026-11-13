@@ -237,6 +237,12 @@ impl Builder {
         self.config.replicator_config.replication_heartbeat = enabled;
     }
 
+    /// Set how long the replicator waits for more commits to apply in one batch.
+    pub fn set_group_commit_wait(&mut self, wait: Duration) {
+        self.config.replicator_config.group_commit_wait_us =
+            wait.as_micros().try_into().unwrap_or(u64::MAX);
+    }
+
     /// Set the replication lag polling interval in seconds.
     pub fn set_replication_lag_interval(&mut self, seconds: u16) {
         self.config.replicator_config.replication_lag_interval = seconds;

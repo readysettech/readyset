@@ -275,6 +275,7 @@ pub struct TestBuilder {
     require_gtid: bool,
     replication_lag_interval: Option<u16>,
     replication_heartbeat: bool,
+    group_commit_wait: Option<Duration>,
     auth_plugin: AuthPlugin,
     upstream_only_db: Option<String>,
     rls: bool,
@@ -320,6 +321,7 @@ impl TestBuilder {
             require_gtid: false,
             replication_lag_interval: None,
             replication_heartbeat: false,
+            group_commit_wait: None,
             auth_plugin: AuthPlugin::default(),
             upstream_only_db: None,
             rls: false,
@@ -541,6 +543,12 @@ impl TestBuilder {
         self
     }
 
+    /// Set how long the replicator waits for more commits to apply in one batch.
+    pub fn group_commit_wait(mut self, wait: Duration) -> Self {
+        self.group_commit_wait = Some(wait);
+        self
+    }
+
     /// Set the maximum extra upstream load adaptive shallow caches may add, as a
     /// percentage of their baseline refresh load. Mirrors the server's
     /// `--shallow-adaptive-max-extra-load-percent` flag.
@@ -710,6 +718,9 @@ impl TestBuilder {
             builder.set_replication_lag_interval(interval);
         }
         builder.set_replication_heartbeat(self.replication_heartbeat);
+        if let Some(wait) = self.group_commit_wait {
+            builder.set_group_commit_wait(wait);
+        }
 
         let (mut handle, shutdown_tx) = builder.start(authority.clone()).await.unwrap();
         if self.wait_for_backend {

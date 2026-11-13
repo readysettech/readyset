@@ -92,6 +92,7 @@ mod types_mysql;
 mod union_all_metadata;
 mod upstream_servers;
 mod use_db_prepared_mysql;
+mod wait_on_write;
 mod warnings_mysql;
 mod window_functions_mysql;
 mod zerofill_mysql;

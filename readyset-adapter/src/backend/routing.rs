@@ -6,6 +6,7 @@
 //! connector's rewrite parameters -- so the routing rules stay independent of the upstream
 //! database type.
 
+use std::mem;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -23,6 +24,7 @@ use schema_catalog::SchemaGeneration;
 use tracing::{trace, warn};
 
 use crate::query_status_cache::QueryStatusCache;
+use crate::write_ack::WriteAck;
 
 /// A state machine representing how statements are proxied upstream for a particular instance of a
 /// backend.
@@ -271,6 +273,18 @@ pub(super) struct SessionWriteTracker {
     opportunistic_ryw_deadline: Option<Instant>,
     /// Whether the session wrote since the last BEGIN, COMMIT or ROLLBACK.
     wrote_in_txn: bool,
+    /// Whether the session made a write that has not yet committed or rolled back.
+    unacked_write: bool,
+    /// Whether a write committed since [`Self::take_committed_write`] last ran.
+    committed_write: bool,
+    /// Whether a transaction that a BEGIN started is open. The tracker follows it because a
+    /// session in [`ProxyState::ProxyAlways`] stays there in and out of a transaction.
+    in_trx: bool,
+    /// Whether autocommit is off, so that every write waits for a COMMIT.
+    autocommit_off: bool,
+    /// Whether the latest held write was released before the replicator confirmed it. Every
+    /// read skips the caches until a later held write is confirmed.
+    unconfirmed_write: bool,
 }
 
 impl SessionWriteTracker {
@@ -282,6 +296,11 @@ impl SessionWriteTracker {
             last_write_at: None,
             opportunistic_ryw_deadline: None,
             wrote_in_txn: false,
+            unacked_write: false,
+            committed_write: false,
+            in_trx: false,
+            autocommit_off: false,
+            unconfirmed_write: false,
         }
     }
 
@@ -290,12 +309,20 @@ impl SessionWriteTracker {
         self.last_write_at = Some(now);
         self.opportunistic_ryw_deadline = self.opportunistic_ryw_window.map(|w| now + w);
         self.wrote_in_txn = true;
+        self.unacked_write = true;
+    }
+
+    /// Notes a statement Readyset could not parse, which may have written. Its commit is held
+    /// as a write's is, and reads keep their routing.
+    pub(super) fn mark_possible_write(&mut self) {
+        self.unacked_write = true;
     }
 
     pub(super) fn on_start_transaction(&mut self) {
         self.last_write_at = None;
         self.opportunistic_ryw_deadline = None;
         self.wrote_in_txn = false;
+        self.in_trx = true;
     }
 
     pub(super) fn on_commit(&mut self) {
@@ -305,12 +332,58 @@ impl SessionWriteTracker {
             self.opportunistic_ryw_deadline = self.opportunistic_ryw_window.map(|w| now + w);
         }
         self.wrote_in_txn = false;
+        self.committed_write |= mem::take(&mut self.unacked_write);
+        self.in_trx = false;
     }
 
     pub(super) fn on_rollback(&mut self) {
         self.last_write_at = None;
         self.opportunistic_ryw_deadline = None;
         self.wrote_in_txn = false;
+        self.unacked_write = false;
+        self.in_trx = false;
+    }
+
+    /// Records a `SET autocommit`. Turning autocommit back on commits the open transaction.
+    pub(super) fn on_set_autocommit(&mut self, on: bool) {
+        if on && self.autocommit_off {
+            self.in_trx = false;
+        }
+        self.autocommit_off = !on;
+    }
+
+    /// The session was reset, which rolled back its open transaction and turned autocommit on.
+    pub(super) fn on_session_reset(&mut self) {
+        self.unacked_write = false;
+        self.in_trx = false;
+        self.autocommit_off = false;
+    }
+
+    /// Returns `true` once for each commit that carried a write: an explicit COMMIT, or the end
+    /// of a statement that wrote outside any transaction. Call it after every statement.
+    pub(super) fn take_committed_write(&mut self, proxy_state: ProxyState) -> bool {
+        // A transaction is open when `proxy_state` says so or the tracker saw it start.
+        let in_trx = self.in_trx || self.autocommit_off || proxy_state.in_transaction_or_implicit();
+        if !in_trx {
+            self.committed_write |= mem::take(&mut self.unacked_write);
+        }
+        mem::take(&mut self.committed_write)
+    }
+
+    /// Records how a held write was answered. A confirmed write also confirms every write the
+    /// session committed before it.
+    pub(super) fn on_write_ack(&mut self, ack: WriteAck) {
+        match ack {
+            WriteAck::Applied => self.unconfirmed_write = false,
+            WriteAck::Unconfirmed => self.unconfirmed_write = true,
+            WriteAck::NotHeld => {}
+        }
+    }
+
+    /// Lets reads use the caches again after an unconfirmed write. A session that stops holding
+    /// its writes no longer asks to read them.
+    pub(super) fn forget_unconfirmed_write(&mut self) {
+        self.unconfirmed_write = false;
     }
 
     /// Returns `true` when a write has been observed since the current transaction began.
@@ -482,6 +555,13 @@ impl<'session> SelectRouter<'session> {
         record_skip: bool,
         query_id: impl FnOnce() -> String,
     ) -> Option<&'static str> {
+        // The caches may lack a write the session was told had committed.
+        if write_tracker.unconfirmed_write {
+            if record_skip {
+                record_skip_cache(query_id(), cache_type, "unconfirmed_write");
+            }
+            return Some("unconfirmed_write");
+        }
         let had_write_in_txn = write_tracker.had_write_in_txn(proxy_state);
         let opportunistic_ryw_active = write_tracker.opportunistic_ryw_active();
         if !proxy_state.should_skip_cache_for(
@@ -643,6 +723,47 @@ mod tests {
     /// The verdict tracks [`ProxyState::should_skip_cache_for`], the reason tracks
     /// [`ProxyState::skip_reason_for`], and `query_id` is built only when there is a bypassed
     /// cache to report.
+    /// After an unconfirmed write every read skips the caches, under any policy, until a later
+    /// write is confirmed.
+    #[test]
+    fn unconfirmed_write_skips_the_caches_until_a_write_is_confirmed() {
+        let mut tracker = SessionWriteTracker::new(None);
+        let skip = |tracker: &mut SessionWriteTracker, state| {
+            SelectRouter::cache_skip_reason(
+                state,
+                tracker,
+                TrxCachePolicy::Always,
+                "deep",
+                true,
+                || "q1".to_string(),
+            )
+        };
+
+        tracker.on_write_ack(WriteAck::Unconfirmed);
+        assert_eq!(
+            skip(&mut tracker, ProxyState::Fallback),
+            Some("unconfirmed_write")
+        );
+        tracker.on_start_transaction();
+        assert_eq!(
+            skip(&mut tracker, ProxyState::InTransaction),
+            Some("unconfirmed_write")
+        );
+        tracker.on_rollback();
+        tracker.on_write_ack(WriteAck::NotHeld);
+        assert_eq!(
+            skip(&mut tracker, ProxyState::Fallback),
+            Some("unconfirmed_write")
+        );
+
+        tracker.on_write_ack(WriteAck::Applied);
+        assert_eq!(skip(&mut tracker, ProxyState::Fallback), None);
+
+        tracker.on_write_ack(WriteAck::Unconfirmed);
+        tracker.forget_unconfirmed_write();
+        assert_eq!(skip(&mut tracker, ProxyState::Fallback), None);
+    }
+
     #[test]
     fn cache_skip_reason_reports_the_skip_decision() {
         let mut tracker = SessionWriteTracker::new(None);
@@ -833,6 +954,110 @@ mod tests {
         assert!(!tracker.had_write_in_txn(ProxyState::Fallback));
         assert!(!tracker.had_write_in_txn(ProxyState::ProxyAlways));
         assert!(!tracker.had_write_in_txn(ProxyState::Never));
+    }
+
+    #[test]
+    fn take_committed_write_reports_each_commit_once() {
+        // Outside a transaction a write commits with its statement.
+        let mut tracker = SessionWriteTracker::default();
+        assert!(!tracker.take_committed_write(ProxyState::Fallback));
+        tracker.mark_write();
+        assert!(tracker.take_committed_write(ProxyState::Fallback));
+        assert!(!tracker.take_committed_write(ProxyState::Fallback));
+
+        // Inside a transaction a write waits for COMMIT.
+        tracker.on_start_transaction();
+        tracker.mark_write();
+        assert!(!tracker.take_committed_write(ProxyState::InTransaction));
+        tracker.on_commit();
+        assert!(tracker.take_committed_write(ProxyState::Fallback));
+        assert!(!tracker.take_committed_write(ProxyState::Fallback));
+
+        // COMMIT AND CHAIN reports the commit although a new transaction is open.
+        tracker.on_start_transaction();
+        tracker.mark_write();
+        tracker.on_commit();
+        tracker.on_start_transaction();
+        assert!(tracker.take_committed_write(ProxyState::InTransaction));
+    }
+
+    #[test]
+    fn take_committed_write_ignores_commits_without_a_write() {
+        let mut tracker = SessionWriteTracker::default();
+        tracker.on_start_transaction();
+        tracker.on_commit();
+        assert!(!tracker.take_committed_write(ProxyState::Fallback));
+
+        // A rolled-back write never commits.
+        tracker.on_start_transaction();
+        tracker.mark_write();
+        tracker.on_rollback();
+        assert!(!tracker.take_committed_write(ProxyState::Fallback));
+    }
+
+    #[test]
+    fn possible_write_is_held_and_leaves_reads_alone() {
+        let mut tracker = SessionWriteTracker::new(Some(Duration::from_secs(60)));
+        tracker.mark_possible_write();
+        assert!(!tracker.opportunistic_ryw_active());
+        assert!(tracker.take_committed_write(ProxyState::Fallback));
+
+        // Inside a transaction it waits for COMMIT, and a rollback drops it.
+        tracker.on_start_transaction();
+        tracker.mark_possible_write();
+        assert!(!tracker.had_write_in_txn(ProxyState::InTransaction));
+        assert!(!tracker.take_committed_write(ProxyState::InTransaction));
+        tracker.on_commit();
+        assert!(tracker.take_committed_write(ProxyState::Fallback));
+        tracker.on_start_transaction();
+        tracker.mark_possible_write();
+        tracker.on_rollback();
+        assert!(!tracker.take_committed_write(ProxyState::Fallback));
+    }
+
+    /// A session that proxies every statement stays in `ProxyAlways` across its transactions.
+    #[test]
+    fn take_committed_write_follows_the_transactions_of_a_proxy_always_session() {
+        let state = ProxyState::ProxyAlways;
+        let mut tracker = SessionWriteTracker::default();
+
+        // A write after BEGIN waits for COMMIT.
+        tracker.on_start_transaction();
+        tracker.mark_write();
+        assert!(!tracker.take_committed_write(state));
+        tracker.on_commit();
+        assert!(tracker.take_committed_write(state));
+
+        // With autocommit off, each write waits for the next COMMIT.
+        tracker.on_set_autocommit(false);
+        for _ in 0..2 {
+            tracker.mark_write();
+            assert!(!tracker.take_committed_write(state));
+            tracker.on_commit();
+            assert!(tracker.take_committed_write(state));
+        }
+
+        // Turning autocommit back on commits the open transaction.
+        tracker.on_start_transaction();
+        tracker.mark_write();
+        tracker.on_set_autocommit(true);
+        assert!(tracker.take_committed_write(state));
+        tracker.mark_write();
+        assert!(tracker.take_committed_write(state));
+    }
+
+    #[test]
+    fn session_reset_ends_the_open_transaction() {
+        let state = ProxyState::ProxyAlways;
+        let mut tracker = SessionWriteTracker::default();
+        tracker.on_set_autocommit(false);
+        tracker.on_start_transaction();
+        tracker.mark_write();
+        tracker.on_session_reset();
+        // The write was rolled back, and the next one commits with its statement.
+        assert!(!tracker.take_committed_write(state));
+        tracker.mark_write();
+        assert!(tracker.take_committed_write(state));
     }
 
     #[test]

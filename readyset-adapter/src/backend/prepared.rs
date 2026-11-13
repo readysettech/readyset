@@ -136,6 +136,8 @@ where
     execution_info: Option<ExecutionInfo>,
     /// If query was successfully parsed, will store the parsed query
     parsed_query: Option<Arc<SqlQuery>>,
+    /// Whether Readyset could not parse the statement, which may then be a write
+    unparsed: bool,
     /// For a `SET`, the changes each execute makes to Readyset's copy of the session state once
     /// upstream accepts it
     set_state: Option<PendingSetState>,
@@ -878,13 +880,8 @@ where
                 ))
             }
             Err(_) => {
-                let mode = if self.state.proxy_state == ProxyState::Never {
-                    PrepareMeta::FailedToParse
-                } else {
-                    PrepareMeta::Proxy
-                };
-                debug!(query = %Sensitive(&query), plan = ?mode, "Readyset failed to parse query");
-                mode
+                debug!(query = %Sensitive(&query), "Readyset failed to parse query");
+                PrepareMeta::FailedToParse
             }
         };
         Ok((meta, is_skip_cache))
@@ -969,6 +966,7 @@ where
         is_skip_cache: bool,
         prepare_proxy_reason: Option<&'static str>,
     ) -> PreparedStatement<DB> {
+        let unparsed = matches!(prepare_meta, PrepareMeta::FailedToParse);
         match prepare_meta {
             PrepareMeta::Write { stmt }
             | PrepareMeta::Transaction { stmt }
@@ -978,6 +976,7 @@ where
                 migration_state: MigrationState::Successful(CacheType::Deep),
                 execution_info: None,
                 parsed_query: Some(Arc::new(stmt)),
+                unparsed,
                 set_state: None,
                 view_request: None,
                 shallow: None,
@@ -996,6 +995,7 @@ where
                 migration_state: MigrationState::Successful(CacheType::Deep),
                 execution_info: None,
                 parsed_query: Some(Arc::new(SqlQuery::Set(stmt))),
+                unparsed,
                 set_state: Some(set_state),
                 view_request: None,
                 shallow: None,
@@ -1021,6 +1021,7 @@ where
                 migration_state,
                 execution_info: None,
                 parsed_query: Some(Arc::new(SqlQuery::Select(stmt))),
+                unparsed,
                 set_state: None,
                 view_request: Some(view_request),
                 shallow: None,
@@ -1042,6 +1043,7 @@ where
                 migration_state: MigrationState::Successful(CacheType::Shallow),
                 execution_info: None,
                 parsed_query: None,
+                unparsed,
                 set_state: None,
                 view_request: None,
                 shallow: Some(stmt),
@@ -1061,6 +1063,7 @@ where
                 migration_state: MigrationState::Successful(CacheType::Deep),
                 execution_info: None,
                 parsed_query: None,
+                unparsed,
                 set_state: None,
                 view_request: None,
                 shallow: None,
@@ -1444,6 +1447,8 @@ where
             .is_some_and(SqlQuery::is_write)
         {
             self.state.write_tracker.mark_write();
+        } else if cached_statement.unparsed {
+            self.state.write_tracker.mark_possible_write();
         }
 
         let session_vars = Arc::clone(self.connectors.noria.session_vars());
@@ -1877,6 +1882,7 @@ where
             prepare_proxy_reason,
         );
 
+        Self::hold_committed_write(&mut self.state, result.is_ok()).await;
         let proxy_state = self.state.proxy_state;
         result.map(|r| (r, proxy_state))
     }

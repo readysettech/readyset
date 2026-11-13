@@ -204,6 +204,7 @@ use crate::ROUTING_CHECK_INTERVAL;
 use crate::shallow_refresh_pool::ShallowRefreshPool;
 pub use crate::shallow_refresh_pool::ShallowRefreshRequest;
 use crate::upstream_servers::{self, PickedServer};
+use crate::write_ack::{SharedWriteAcks, WriteAcks};
 
 /// Information about an active connection
 #[derive(Debug, Clone, Eq, PartialEq, Hash, PartialOrd, Ord)]
@@ -474,6 +475,12 @@ pub struct BackendBuilder {
     /// caught up), so subsequent reads can flip back to a stale result.
     /// `None` (the default) disables the window.
     opportunistic_ryw_ms: Option<u64>,
+    /// How long a session holds a committed write while the replicator applies it, unless the
+    /// session sets its own limit. `None` (the default) acknowledges writes at once.
+    wait_on_write: Option<Duration>,
+    /// The write acknowledgement task, started by the first session that holds a write and
+    /// shared by every session whose builder holds the same [`SharedWriteAcks`].
+    write_acks: Arc<OnceLock<WriteAcks>>,
     upstream_config: Option<Arc<RwLock<UpstreamConfig>>>,
     upstream_registry: Option<Arc<SharedUpstreamRegistry>>,
     readyset_schema: Option<Arc<ReadysetSchema>>,
@@ -511,6 +518,8 @@ impl Default for BackendBuilder {
             default_ttl_ms: 10_000,
             default_coalesce_ms: 5_000,
             opportunistic_ryw_ms: None,
+            wait_on_write: None,
+            write_acks: Arc::default(),
             upstream_config: None,
             upstream_registry: None,
             readyset_schema: None,
@@ -585,6 +594,8 @@ impl BackendBuilder {
                 write_tracker: SessionWriteTracker::new(
                     self.opportunistic_ryw_ms.map(Duration::from_millis),
                 ),
+                wait_on_write: self.wait_on_write,
+                write_acks: self.write_acks,
                 transaction_settings: TransactionSettings::default(),
                 last_query: None,
                 pending_proxy_reason: None,
@@ -636,6 +647,7 @@ impl BackendBuilder {
                 cache_mode: self.cache_mode,
                 default_ttl_ms: self.default_ttl_ms,
                 default_coalesce_ms: self.default_coalesce_ms,
+                wait_on_write: self.wait_on_write,
                 allow_cache_ddl: self.allow_cache_ddl,
                 admin: self.admin,
                 storage_dir: self.storage_dir.clone(),
@@ -827,6 +839,22 @@ impl BackendBuilder {
     /// (the default) disables the feature. A `Some(0)` is treated the same as `None`.
     pub fn opportunistic_ryw_ms(mut self, opportunistic_ryw_ms: Option<u64>) -> Self {
         self.opportunistic_ryw_ms = opportunistic_ryw_ms.filter(|&ms| ms > 0);
+        self
+    }
+
+    /// Hold each committed write until the replicator has applied it, for at most this many
+    /// milliseconds. `None` (the default) and `Some(0)` acknowledge writes at once.
+    pub fn wait_on_write_ms(mut self, wait_on_write_ms: Option<u64>) -> Self {
+        self.wait_on_write = wait_on_write_ms
+            .filter(|&ms| ms > 0)
+            .map(Duration::from_millis);
+        self
+    }
+
+    /// Share the write acknowledgement task with every other session given a clone of
+    /// `write_acks`.
+    pub fn write_acks(mut self, write_acks: SharedWriteAcks) -> Self {
+        self.write_acks = write_acks.0;
         self
     }
 
@@ -1052,6 +1080,11 @@ where
     /// Tracks when the last write on this session happened, driving
     /// [`TrxCachePolicy::UntilWrite`] (in-txn) and read-your-own-writes (cross-txn).
     write_tracker: SessionWriteTracker,
+    /// How long this session holds a committed write while the replicator applies it. `None`
+    /// acknowledges writes at once.
+    wait_on_write: Option<Duration>,
+    /// The write acknowledgement task shared by all sessions, once one of them has started it.
+    write_acks: Arc<OnceLock<WriteAcks>>,
     /// Session settings the open transaction changed, and the ones to read back from upstream
     /// after a rollback.
     transaction_settings: TransactionSettings,
@@ -1627,6 +1660,9 @@ struct BackendSettings {
     default_ttl_ms: u64,
     /// Specifies the default coalesce interval for shallow caches when none is specified.
     default_coalesce_ms: u64,
+    /// How long a session holds a committed write for the replicator when it has not set its own
+    /// limit.
+    wait_on_write: Option<Duration>,
     /// Whether or not to allow cache ddl statements to be executed. If false, cache ddl statements
     /// received will instead return an error prompting the user to use Readyset cloud to manage
     /// their caches.
@@ -2052,6 +2088,7 @@ where
         if let Some(upstream) = &mut self.connectors.upstream {
             upstream.reset().await?;
             self.state.proxy_state = ProxyState::Fallback;
+            self.state.write_tracker.on_session_reset();
             self.seed_session_vars();
             Ok(())
         } else {
@@ -2281,6 +2318,7 @@ where
 
         if let Some(upstream) = &mut self.connectors.upstream {
             upstream.change_user(user, password, database).await?;
+            self.state.write_tracker.on_session_reset();
         }
         if !database.is_empty() {
             self.connectors
@@ -2681,6 +2719,29 @@ where
     /// covers explicit transactions (used by the PostgreSQL path).
     pub fn in_transaction_or_implicit(&self) -> bool {
         self.state.proxy_state.in_transaction_or_implicit()
+    }
+
+    /// Holds a write that has just committed until the replicator has applied it, when the
+    /// session is configured to. Runs after every statement; `succeeded` is whether that
+    /// statement did.
+    async fn hold_committed_write(state: &mut BackendState<DB>, succeeded: bool) {
+        let committed = state.write_tracker.take_committed_write(state.proxy_state);
+        if !(committed && succeeded) {
+            return;
+        }
+        let (Some(limit), Some(upstream_config)) = (state.wait_on_write, &state.upstream_config)
+        else {
+            return;
+        };
+        let write_acks = state.write_acks.get_or_init(|| {
+            WriteAcks::spawn::<DB>(
+                Arc::clone(upstream_config),
+                state.upstream_registry.clone(),
+                Arc::clone(&state.authority),
+            )
+        });
+        let ack = write_acks.wait_applied(limit).await;
+        state.write_tracker.on_write_ack(ack);
     }
 
     async fn rewrite_context(

@@ -27,6 +27,7 @@ pub use upstream_servers_vrel::AdapterUpstreamServers;
 mod users_vrel;
 mod utils;
 pub mod views_synchronizer;
+mod write_ack;
 
 use std::fmt::{Display, Formatter, Result};
 use std::str::FromStr;
@@ -40,13 +41,15 @@ pub use crate::backend::{
     recreate_shallow_caches,
 };
 pub use crate::query_handler::{
-    QueryHandler, SessionTimezone, SetBehavior, UpstreamSetRewrite, parse_timezone,
+    QueryHandler, SessionTimezone, SetBehavior, UpstreamSetRewrite, WAIT_ON_WRITE_SETTING,
+    WaitOnWrite, parse_timezone,
 };
 pub use crate::status_reporter::{ReadySetStatus, ReadySetStatusReporter};
 pub use crate::upstream_database::{
     UpstreamConfig, UpstreamDatabase, UpstreamDestination, UpstreamPrepare,
 };
 pub use crate::views_synchronizer::ViewsSynchronizer;
+pub use crate::write_ack::SharedWriteAcks;
 
 /// How often each connection checks the shared config for upstream changes.
 pub(crate) const ROUTING_CHECK_INTERVAL: Duration = Duration::from_secs(1);
