@@ -5,6 +5,7 @@ pub(crate) mod postgres_connector;
 pub mod replication_lag_reporter;
 pub(crate) mod row_diagnostics;
 pub mod table_filter;
+pub mod write_watermark;
 
 use std::time::{Duration, Instant};
 

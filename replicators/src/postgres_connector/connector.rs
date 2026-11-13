@@ -483,6 +483,11 @@ impl PostgresWalConnector {
         actions
     }
 
+    /// Whether the transaction that just committed carried a write marker.
+    fn committed_write_marker(&self) -> bool {
+        (self.reader.as_ref()).is_some_and(WalReader::has_committed_marker)
+    }
+
     /// Requests the server to identify itself. Server replies with a result set of a single row,
     /// containing four fields:
     ///
@@ -1116,6 +1121,17 @@ impl Connector for PostgresWalConnector {
                     ));
                 }
 
+                WalEvent::WriteMarker { lsn } => {
+                    // A marker vouches for every commit before it, so pending rows go out
+                    // first; the marker is stashed in peek and surfaced on the next call.
+                    if self.group_commit.pending_row_count > 0 {
+                        self.peek = Some(Ok(WalEvent::WriteMarker { lsn }));
+                        let actions = self.flush_pending_actions(false);
+                        return Ok((actions, cur_pos.into()));
+                    }
+                    return Ok((vec![ReplicationAction::WriteMarker { lsn }], cur_pos.into()));
+                }
+
                 WalEvent::WantsKeepaliveResponse { end } => {
                     // Status updates are best-effort here too — see the
                     // timer-driven path above for the rationale.
@@ -1181,8 +1197,16 @@ impl Connector for PostgresWalConnector {
                         "group commit: coalescing COMMIT"
                     );
                     if self.group_commit.pending_row_count == 0 {
-                        // Empty transaction — just report position.
-                        return Ok((vec![ReplicationAction::LogPosition], cur_pos.into()));
+                        // An empty transaction just reports its position. That of a write
+                        // marker reports it as often as a transaction with rows does.
+                        let actions = if self.committed_write_marker() {
+                            self.flush_pending_actions(false)
+                        } else {
+                            vec![ReplicationAction::LogPosition]
+                        };
+                        if !actions.is_empty() {
+                            return Ok((actions, cur_pos.into()));
+                        }
                     }
                 }
 

@@ -43,6 +43,7 @@ use readyset_sql::ast::{
 use readyset_sql::{Dialect, DialectDisplay};
 use readyset_util::SizeOf;
 use readyset_util::hash::hash;
+use replication_offset::postgres::{Lsn, WRITE_MARKER_PREFIX};
 
 use crate::Error;
 use crate::resultset::{Resultset, copy_simple_query_message, postgres_metadata};
@@ -51,6 +52,29 @@ use crate::resultset::{Resultset, copy_simple_query_message, postgres_metadata};
 /// during connection phase if the version for the upstream server is too low.
 const MIN_UPSTREAM_MAJOR_VERSION: u16 = 13;
 const MIN_UPSTREAM_MINOR_VERSION: u16 = 0;
+
+/// The first major version whose logical replication stream carries logical decoding messages.
+const MIN_WRITE_MARKER_MAJOR_VERSION: u16 = 14;
+/// The first major version that can flush a logical decoding message as it emits it.
+const MIN_FLUSHED_MESSAGE_MAJOR_VERSION: u16 = 17;
+
+/// The statement that emits a write marker on an upstream of major version `major`, or `None`
+/// when that version's replication stream does not carry such markers.
+fn write_marker_query(major: u16) -> Option<String> {
+    if major < MIN_WRITE_MARKER_MAJOR_VERSION {
+        return None;
+    }
+    // An unflushed marker stays out of the replication stream until the next WAL flush. Before
+    // the flush argument exists, a transactional marker gets its flush from a local commit.
+    Some(if major >= MIN_FLUSHED_MESSAGE_MAJOR_VERSION {
+        format!("SELECT pg_logical_emit_message(false, '{WRITE_MARKER_PREFIX}', '', true)")
+    } else {
+        format!(
+            "SET synchronous_commit = local; \
+             SELECT pg_logical_emit_message(true, '{WRITE_MARKER_PREFIX}', '')"
+        )
+    })
+}
 
 /// Session variables whose starting values the upstream reports when a connection opens, and
 /// that change cached results.
@@ -135,6 +159,8 @@ pub struct PostgreSqlUpstream {
 
     /// ReadySet-wrapped Postgresql version string, to return to clients
     version: String,
+    /// The statement that emits a write marker, on an upstream that supports them
+    write_marker_query: Option<String>,
     /// The starting values of session variables that the upstream reported when the connection
     /// opened, by lowercased name.
     reported_session_variables: BTreeMap<String, String>,
@@ -531,6 +557,7 @@ impl UpstreamDatabase for PostgreSqlUpstream {
             }));
         }
         let version = format!("{version} Readyset");
+        let write_marker_query = write_marker_query(major);
         let reported_session_variables = REPORTED_SESSION_VARIABLES
             .iter()
             .filter_map(|&name| {
@@ -549,6 +576,7 @@ impl UpstreamDatabase for PostgreSqlUpstream {
             statement_id_counter: 0,
             user,
             version,
+            write_marker_query,
             reported_session_variables,
         })
     }
@@ -953,6 +981,23 @@ impl UpstreamDatabase for PostgreSqlUpstream {
         ))
     }
 
+    async fn emit_write_marker(&mut self) -> Result<Option<Lsn>, Error> {
+        let Some(query) = &self.write_marker_query else {
+            return Ok(None);
+        };
+        let lsn = self
+            .client
+            .simple_query(query)
+            .await?
+            .iter()
+            .find_map(|message| match message {
+                SimpleQueryMessage::Row(row) => row.get(0).map(Lsn::from_str),
+                _ => None,
+            })
+            .ok_or_else(|| internal_err!("Upstream returned no LSN for a write marker"))??;
+        Ok(Some(lsn))
+    }
+
     /// Handle rolling back the ongoing transaction for this connection to the upstream db.
     async fn rollback<'a>(
         &'a mut self,
@@ -1141,6 +1186,22 @@ impl Drop for PostgreSqlUpstream {
 mod tests {
     use super::*;
     use tokio_postgres::CommandCompleteContents;
+
+    #[test]
+    fn write_marker_query_follows_the_upstream_version() {
+        assert_eq!(write_marker_query(13), None);
+        assert_eq!(
+            write_marker_query(14).as_deref(),
+            Some(
+                "SET synchronous_commit = local; \
+                 SELECT pg_logical_emit_message(true, 'readyset_rw', '')"
+            )
+        );
+        assert_eq!(
+            write_marker_query(17).as_deref(),
+            Some("SELECT pg_logical_emit_message(false, 'readyset_rw', '', true)")
+        );
+    }
 
     #[test]
     fn cache_entry_content_hash() {

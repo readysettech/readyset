@@ -17,6 +17,7 @@ use readyset_errors::{
 };
 use readyset_sql::ast::{NonReplicatedRelation, Relation, SqlIdentifier};
 use readyset_sql_passes::adapter_rewrites::AdapterRewriteParams;
+use replication_offset::postgres::Lsn;
 use replication_offset::ReplicationOffsets;
 use reqwest::StatusCode;
 use schema_catalog::SchemaCatalog;
@@ -51,6 +52,8 @@ const EXTEND_RECIPE_POLL_INTERVAL: Duration = Duration::from_secs(1);
 // where compactions finish just after we poll.
 const WAIT_FOR_ALL_TABLES_TO_COMPACT_MIN_POLL_INTERVAL: Duration = Duration::from_millis(25);
 const WAIT_FOR_ALL_TABLES_TO_COMPACT_MAX_POLL_INTERVAL: Duration = Duration::from_secs(5);
+/// Time a `wait_for_write` request is given on top of the wait it asks for.
+const WRITE_WAIT_RPC_MARGIN: Duration = Duration::from_secs(1);
 
 /// Describes a running controller instance.
 ///
@@ -603,6 +606,18 @@ impl ReadySetHandle {
         /// Start replication on `channel`, or on all channels if `channel` is `None`
         start_replication(channel: Option<String>) -> ()
     );
+
+    /// Waits until the replicator has applied the write marker at `lsn`, for at most `timeout`.
+    /// Returns whether it was applied.
+    pub fn wait_for_write(
+        &mut self,
+        lsn: Lsn,
+        timeout: Duration,
+    ) -> impl Future<Output = ReadySetResult<bool>> + '_ {
+        // The controller answers within `timeout`; the margin leaves room for the round trip.
+        let request_timeout = timeout.saturating_add(WRITE_WAIT_RPC_MARGIN);
+        self.rpc("wait_for_write", (lsn, timeout), Some(request_timeout))
+    }
 
     simple_request!(
         /// Set the replication position for the tables of `channel`, or of the only channel if

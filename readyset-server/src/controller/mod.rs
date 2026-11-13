@@ -34,7 +34,9 @@ use readyset_util::redacted::RedactedString;
 use readyset_util::retry_with_exponential_backoff;
 use readyset_util::select;
 use readyset_util::shutdown::ShutdownReceiver;
+use replication_offset::postgres::Lsn;
 use replication_offset::ReplicationOffset;
+use replicators::write_watermark::WriteWatermark;
 use replicators::ControllerMessage;
 use table_status::TableStatusState;
 use tokio::sync::mpsc::{self, Receiver, Sender, UnboundedReceiver, UnboundedSender};
@@ -494,6 +496,9 @@ pub struct Controller {
     events_handle: EventsHandle,
     /// Handle used to receive a shutdown signal
     shutdown_rx: ShutdownReceiver,
+    /// Advanced by the replicator of whichever `Leader` this controller runs, and waited on by
+    /// requests without the Leader lock.
+    write_watermark: WriteWatermark,
 }
 
 impl Controller {
@@ -575,6 +580,7 @@ impl Controller {
             table_status_tx,
             events_handle,
             shutdown_rx,
+            write_watermark: WriteWatermark::default(),
         }
     }
 
@@ -720,6 +726,7 @@ impl Controller {
                     self.table_statuses.clone(),
                     self.table_status_tx.clone(),
                     self.events_handle.clone(),
+                    self.write_watermark.clone(),
                 );
                 self.leader_ready.store(false, Ordering::Release);
                 self.snapshots_pending = leader.replicated_catalogs().collect();
@@ -845,6 +852,7 @@ impl Controller {
                             self.authority.clone(),
                             self.inner.clone(),
                             self.adapter_controller_channel.sender(),
+                            self.write_watermark.clone(),
                             leader_ready,
                             maintenance_mode,
                         ));
@@ -2154,11 +2162,21 @@ async fn send_admin_command(
     Ok(bincode::serialize(&())?)
 }
 
+/// Waits for the replicator to apply the write marker named in `body`, a serialized
+/// `(Lsn, Duration)` of the marker and the longest time to wait. Answers whether it was applied.
+async fn wait_for_write(body: &Bytes, write_watermark: &WriteWatermark) -> ReadySetResult<Vec<u8>> {
+    let (lsn, timeout): (Lsn, Duration) = bincode::deserialize(body)?;
+    Ok(bincode::serialize(
+        &write_watermark.wait_for(lsn, timeout).await,
+    )?)
+}
+
 async fn handle_controller_request(
     req: ControllerRequest,
     authority: Arc<Authority>,
     leader_handle: Arc<LeaderHandle>,
     command_tx: UnboundedSender<AdminCommand>,
+    write_watermark: WriteWatermark,
     leader_ready: bool,
     maintenance_mode: bool,
 ) {
@@ -2179,6 +2197,15 @@ async fn handle_controller_request(
             handle_failover_request(&method, &path, &body, &command_tx).await
         {
             Ok(result)
+        } else if (&method, path.as_str()) == (&Method::POST, "/wait_for_write") {
+            // Check leadership under the Leader read lock, then release it: the wait can last as
+            // long as the caller's timeout.
+            let is_leader = leader_handle.read().await.is_some();
+            if is_leader {
+                Ok(wait_for_write(&body, &write_watermark).await)
+            } else {
+                Err(ReadySetError::NotLeader)
+            }
         } else {
             let guard = leader_handle.read().await;
             if let Some(ref ci) = *guard {
@@ -2244,11 +2271,12 @@ mod tests {
     use readyset_sql_parsing::parse_create_table;
     use readyset_sql_parsing::parse_select;
     use readyset_util::eventually;
-    use replication_offset::postgres::PostgresPosition;
+    use replication_offset::postgres::{Lsn, PostgresPosition};
     use replication_offset::ReplicationOffset;
+    use replicators::write_watermark::WriteWatermark;
     use replicators::MySqlPosition;
 
-    use super::schema_catalog_entry_changes;
+    use super::{schema_catalog_entry_changes, wait_for_write};
     use crate::integration_utils::{get_persistence_params, start_simple};
     use crate::Builder;
 
@@ -3389,5 +3417,33 @@ mod tests {
         assert_eq!(url_view.name.catalog, None);
         assert_eq!(db2_view.name.catalog, Some("db2".into()));
         assert_eq!(db2_view.definition, url_view.definition);
+    }
+
+    async fn marker_applied(write_watermark: &WriteWatermark, lsn: i64) -> bool {
+        let body = bincode::serialize(&(Lsn::from(lsn), Duration::from_millis(10)))
+            .unwrap()
+            .into();
+        let reply = wait_for_write(&body, write_watermark).await.unwrap();
+        bincode::deserialize(&reply).unwrap()
+    }
+
+    #[tokio::test]
+    async fn wait_for_write_answers_whether_the_marker_was_applied() {
+        let write_watermark = WriteWatermark::default();
+        write_watermark.advance(Lsn::from(10));
+        assert!(marker_applied(&write_watermark, 10).await);
+        assert!(!marker_applied(&write_watermark, 11).await);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn wait_for_write_rpc_gives_up_without_a_marker() {
+        let (mut noria, shutdown_tx) = start_simple("wait_for_write_rpc").await;
+        noria.backend_ready().await;
+        let applied = noria
+            .wait_for_write(Lsn::from(1), Duration::from_millis(10))
+            .await
+            .unwrap();
+        assert!(!applied);
+        shutdown_tx.shutdown().await;
     }
 }

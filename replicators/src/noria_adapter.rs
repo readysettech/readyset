@@ -35,6 +35,7 @@ use readyset_telemetry_reporter::{TelemetryBuilder, TelemetryEvent, TelemetrySen
 #[cfg(feature = "failure_injection")]
 use readyset_util::failpoints;
 use readyset_util::{retry_with_exponential_backoff, select};
+use replication_offset::postgres::Lsn;
 use replication_offset::{ReplicationOffset, ReplicationOffsets};
 
 use crate::db_util::{CreateSchema, DatabaseSchemas};
@@ -49,6 +50,7 @@ use crate::replication_lag_reporter::{
     MYSQL_HEARTBEAT_TABLE, PG_HEARTBEAT_SCHEMA, PG_HEARTBEAT_TABLE_NAME,
 };
 use crate::table_filter::TableFilter;
+use crate::write_watermark::WriteWatermark;
 use crate::{ControllerMessage, ReplicatorMessage};
 use tokio_util::sync::CancellationToken;
 
@@ -81,6 +83,10 @@ pub(crate) enum ReplicationAction {
         changes: Vec<Change>,
     },
     LogPosition,
+    /// A write marker was reached; every action before it has been returned.
+    WriteMarker {
+        lsn: Lsn,
+    },
     Empty,
 }
 
@@ -233,6 +239,8 @@ pub struct NoriaAdapter<'a> {
     heartbeat_instance_id: String,
     /// Cancellation token for the lag reporter background task.
     lag_reporter_cancel: CancellationToken,
+    /// Advanced each time a write marker is reached with everything before it applied.
+    write_watermark: WriteWatermark,
 }
 
 impl Drop for NoriaAdapter<'_> {
@@ -259,6 +267,7 @@ impl<'a> NoriaAdapter<'a> {
         parsing_preset: ParsingPreset,
         table_status_tx: UnboundedSender<(Relation, TableStatus)>,
         lag_status: SharedLagStatus,
+        write_watermark: WriteWatermark,
         stream_started: &AtomicBool,
         snapshot_permits: &Arc<Semaphore>,
     ) -> ReadySetResult<!> {
@@ -291,6 +300,7 @@ impl<'a> NoriaAdapter<'a> {
                         parsing_preset,
                         table_status_tx.clone(),
                         lag_status.clone(),
+                        write_watermark.clone(),
                         stream_started,
                     )
                     .await
@@ -346,6 +356,7 @@ impl<'a> NoriaAdapter<'a> {
                         table_status_tx.clone(),
                         lag_status.clone(),
                         snapshot_permits,
+                        write_watermark.clone(),
                     )
                     .await
                 }
@@ -418,6 +429,7 @@ impl<'a> NoriaAdapter<'a> {
         parsing_preset: ParsingPreset,
         table_status_tx: UnboundedSender<(Relation, TableStatus)>,
         lag_status: SharedLagStatus,
+        write_watermark: WriteWatermark,
         stream_started: &AtomicBool,
     ) -> ReadySetResult<!> {
         let server = format!(
@@ -686,6 +698,7 @@ impl<'a> NoriaAdapter<'a> {
             heartbeat_enabled: heartbeat,
             heartbeat_instance_id: instance_id,
             lag_reporter_cancel: cancel,
+            write_watermark,
         };
 
         let mut current_pos: ReplicationOffset = pos;
@@ -752,6 +765,7 @@ impl<'a> NoriaAdapter<'a> {
         table_status_tx: UnboundedSender<(Relation, TableStatus)>,
         lag_status: SharedLagStatus,
         snapshot_permits: &Arc<Semaphore>,
+        write_watermark: WriteWatermark,
     ) -> ReadySetResult<!> {
         set_failpoint_return_err!(failpoints::START_INNER_POSTGRES);
 
@@ -994,6 +1008,9 @@ impl<'a> NoriaAdapter<'a> {
             pgsql_opts.get_dbname().map(String::from),
         );
 
+        // A watermark left by an earlier stream may come from a different upstream.
+        write_watermark.reset();
+
         let mut adapter = NoriaAdapter {
             noria,
             catalog,
@@ -1009,6 +1026,7 @@ impl<'a> NoriaAdapter<'a> {
             heartbeat_enabled: config.replication_heartbeat,
             heartbeat_instance_id: instance_id,
             lag_reporter_cancel: cancel,
+            write_watermark,
         };
 
         // Seed the shared progress snapshot so the lag reporter can start reporting
@@ -1478,6 +1496,7 @@ impl<'a> NoriaAdapter<'a> {
                         had_real_table_action = true;
                     }
                 }
+                ReplicationAction::WriteMarker { .. } => actionables.push(action),
                 ReplicationAction::Empty => {}
             }
         }
@@ -1502,6 +1521,7 @@ impl<'a> NoriaAdapter<'a> {
                         self.handle_log_position(&pos).await?;
                     }
                 }
+                ReplicationAction::WriteMarker { lsn } => self.write_watermark.advance(lsn),
                 ReplicationAction::Empty => unreachable!("Should not have an empty action"),
             }
         }

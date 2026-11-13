@@ -46,6 +46,7 @@ use readyset_version::RELEASE_VERSION;
 use replication_offset::ReplicationOffset;
 use replicators::replication_lag_reporter::SharedLagStatus;
 use replicators::table_filter::TableFilter;
+use replicators::write_watermark::WriteWatermark;
 use replicators::{ControllerMessage, ReplicatorMessage};
 use reqwest::Url;
 use slotmap::{DefaultKey, Key, KeyData, SlotMap};
@@ -125,6 +126,8 @@ pub struct Leader {
     pub(super) cdc_server_list: Arc<RwLock<Option<UpstreamServers>>>,
     /// The permits to snapshot a table, which all replication tasks share.
     snapshot_permits: Arc<Semaphore>,
+    /// Advanced by the replicator as it applies the writes that writers wait for.
+    write_watermark: WriteWatermark,
 }
 
 /// A running replication task and the state it shares with the leader.
@@ -373,6 +376,7 @@ impl Leader {
         let snapshot_permits = self.snapshot_permits.clone();
         let lag_status = SharedLagStatus::default();
         let replication_lag_status = lag_status.clone();
+        let write_watermark = self.write_watermark.clone();
         *self
             .cdc_server_list
             .write()
@@ -488,6 +492,7 @@ impl Leader {
                         parsing_preset,
                         table_status_tx.clone(),
                         replication_lag_status.clone(),
+                        write_watermark.clone(),
                         &stream_started,
                         &snapshot_permits,
                     )
@@ -1411,6 +1416,7 @@ impl Leader {
         table_statuses: TableStatusState,
         table_status_tx: UnboundedSender<(Relation, TableStatus)>,
         events_handle: EventsHandle,
+        write_watermark: WriteWatermark,
     ) -> Self {
         let dataflow_state_handle = Arc::new(DfStateHandle::new(
             state.dataflow_state,
@@ -1437,6 +1443,7 @@ impl Leader {
             replication_channels: BTreeMap::new(),
             cdc_server_list: Arc::new(RwLock::new(None)),
             snapshot_permits: Arc::new(Semaphore::new(max_parallel_snapshot_tables)),
+            write_watermark,
         }
     }
 }

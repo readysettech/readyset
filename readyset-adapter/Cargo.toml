@@ -74,6 +74,7 @@ readyset-telemetry-reporter = { path = "../readyset-telemetry-reporter" }
 readyset-tracing = { path = "../readyset-tracing" }
 readyset-util = { path = "../readyset-util" }
 readyset-version = { path = "../readyset-version" }
+replication-offset = { path = "../replication-offset" }
 schema-catalog = { path = "../schema-catalog" }
 
 [dev-dependencies]

@@ -5,12 +5,13 @@ use std::sync::Arc;
 use chrono::NaiveDate;
 use postgres_types::private::BytesMut;
 use readyset_adapter::BackendBuilder;
+use readyset_adapter::UpstreamDatabase;
 use readyset_adapter::backend::{MigrationMode, UnsupportedSetMode};
 use readyset_adapter::query_status_cache::MigrationStyle;
 use readyset_client_metrics::QueryDestination;
 use readyset_client_test_helpers::TestShutdownSender;
 use readyset_client_test_helpers::psql_helpers::{PostgreSQLAdapter, connect, upstream_config};
-use readyset_client_test_helpers::{TestBuilder, sleep};
+use readyset_client_test_helpers::{Adapter, TestBuilder, sleep};
 use readyset_data::DfValue;
 use readyset_server::Handle;
 use readyset_util::eventually;
@@ -2754,4 +2755,17 @@ async fn rollback_to_savepoint_preserves_transaction() {
     assert_last_statement_matches!("t", "readyset", "", &client);
 
     shutdown_tx.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[tags(serial)]
+#[upstream(postgres, 15)]
+async fn write_markers_carry_increasing_lsns() {
+    let mut upstream =
+        PostgreSQLAdapter::make_upstream(PostgreSQLAdapter::upstream_url("postgres"))
+            .await
+            .unwrap();
+    let first = upstream.emit_write_marker().await.unwrap().unwrap();
+    let second = upstream.emit_write_marker().await.unwrap().unwrap();
+    assert!(second > first);
 }

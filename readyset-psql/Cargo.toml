@@ -60,6 +60,7 @@ readyset-shallow = { path = "../readyset-shallow" }
 readyset-sql = { path = "../readyset-sql" }
 readyset-sql-passes = { path = "../readyset-sql-passes" }
 readyset-util = { path = "../readyset-util" }
+replication-offset = { path = "../replication-offset" }
 
 [dev-dependencies]
 chrono = { workspace = true }

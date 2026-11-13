@@ -284,6 +284,7 @@ impl TestHandle {
                 parsing_preset,
                 tokio::sync::mpsc::unbounded_channel().0, // table_status_tx sink
                 Arc::new(RwLock::new(None)),
+                Default::default(),
                 &std::sync::atomic::AtomicBool::new(false),
                 &Arc::new(Semaphore::new(config.max_parallel_snapshot_tables())),
             )

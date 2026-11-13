@@ -16,6 +16,7 @@ use readyset_sql::ast::{
     CommitStatement, Literal, Relation, RollbackStatement, SetStatement, SqlIdentifier,
 };
 use readyset_util::SizeOf;
+use replication_offset::postgres::Lsn;
 
 use crate::shallow_key::ShallowKey;
 
@@ -327,6 +328,14 @@ pub trait UpstreamDatabase: Sized + Send {
     /// never do that.
     fn commit_rolled_back(_result: &Self::QueryResult<'_>) -> bool {
         false
+    }
+
+    /// Mark the current end of the upstream's change log, so that a replicator reaching the
+    /// marker has seen every commit that finished before this call. Return the marker's
+    /// position, or `None` on an upstream without such markers, as the default implementation
+    /// does.
+    async fn emit_write_marker(&mut self) -> Result<Option<Lsn>, Self::Error> {
+        Ok(None)
     }
 
     /// Return `SET` statements that give each setting in `names` the value it has on this

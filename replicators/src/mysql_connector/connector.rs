@@ -1359,7 +1359,9 @@ impl MySqlBinlogConnector {
                 }
             },
             ReplicationAction::Empty => {}
-            ReplicationAction::DdlChange { .. } | ReplicationAction::LogPosition => {
+            ReplicationAction::DdlChange { .. }
+            | ReplicationAction::LogPosition
+            | ReplicationAction::WriteMarker { .. } => {
                 warn!("Unexpected action in merge_table_actions: {:?}", action);
             }
         }

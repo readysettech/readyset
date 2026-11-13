@@ -34,7 +34,9 @@ use readyset_telemetry_reporter::{TelemetryEvent, TelemetryInitializer, Telemetr
 use readyset_util::failpoints;
 use readyset_util::shutdown::ShutdownSender;
 use readyset_util::{eventually, retry_with_exponential_backoff};
+use replication_offset::postgres::{Lsn, PostgresPosition, WRITE_MARKER_PREFIX};
 use replicators::table_filter::TableFilter;
+use replicators::write_watermark::WriteWatermark;
 use replicators::{
     replication_slot_name, ControllerMessage, ControllerMessageDiscriminants, NoriaAdapter,
     ReplicatorMessage,
@@ -210,6 +212,7 @@ struct TestHandle {
     replication_rt: Option<tokio::runtime::Runtime>,
     controller_rx: Option<TestChannel>,
     replicator_tx: Option<UnboundedSender<ReplicatorMessage>>,
+    write_watermark: WriteWatermark,
 }
 
 impl Drop for TestHandle {
@@ -409,6 +412,7 @@ impl TestHandle {
             replication_rt: None,
             controller_rx: None,
             replicator_tx: None,
+            write_watermark: WriteWatermark::default(),
         };
         handle.replicator_tx = Some(
             handle
@@ -531,6 +535,7 @@ impl TestHandle {
             ..config.unwrap_or_default()
         };
         let snapshot_permits = Arc::new(Semaphore::new(config.max_parallel_snapshot_tables()));
+        let write_watermark = self.write_watermark.clone();
         runtime.spawn(async move {
             let Err(error) = NoriaAdapter::start(
                 controller,
@@ -546,6 +551,7 @@ impl TestHandle {
                 parsing_preset,
                 tokio::sync::mpsc::unbounded_channel().0, // sink; we don't care
                 Arc::new(RwLock::new(None)),
+                write_watermark,
                 &std::sync::atomic::AtomicBool::new(false),
                 &snapshot_permits,
             )
@@ -7315,5 +7321,138 @@ async fn pgsql_group_commit_truncate_preserves_pending_position() {
          non-zero lsn from the last fully-processed COMMIT, got {a_pos:?}",
     );
 
+    shutdown_tx.shutdown().await;
+}
+
+/// A write marker's LSN is published only once the commits logged before it are applied, even
+/// when those commits are still waiting in the group commit window.
+#[tokio::test(flavor = "multi_thread")]
+#[tags(serial, slow)]
+#[upstream(postgres, 15)]
+async fn pgsql_write_marker_follows_pending_commits() {
+    write_marker_follows_pending_commits(false).await;
+}
+
+/// A transactional write marker is published once its own transaction commits.
+#[tokio::test(flavor = "multi_thread")]
+#[tags(serial, slow)]
+#[upstream(postgres, 15)]
+async fn pgsql_transactional_write_marker_follows_pending_commits() {
+    write_marker_follows_pending_commits(true).await;
+}
+
+/// The transaction of a transactional write marker carries a log position once per status update
+/// interval, so within the interval a marker leaves the replication offset of an idle table alone.
+#[tokio::test(flavor = "multi_thread")]
+#[tags(serial, slow)]
+#[upstream(postgres, 15)]
+async fn pgsql_transactional_write_marker_waits_for_the_interval() {
+    let (ctx, shutdown_tx, mut client) = replicate_hot_and_idle_tables(60).await;
+
+    // The first commit carries a log position.
+    write_to_hot_table(&ctx, &mut client, 1).await;
+    idle_table_catches_up(&ctx).await;
+
+    let recorded = table_offset(&ctx, "offset_idle").await;
+    let DbConnection::PostgreSQL(pg, _) = &client else {
+        unreachable!("connected to Postgres")
+    };
+    let marker_lsn: Lsn = pg
+        .query_one(
+            &format!("SELECT pg_logical_emit_message(true, '{WRITE_MARKER_PREFIX}', '')::text"),
+            &[],
+        )
+        .await
+        .unwrap()
+        .get::<_, String>(0)
+        .parse()
+        .unwrap();
+    assert!(
+        ctx.write_watermark
+            .wait_for(marker_lsn, Duration::from_secs(30))
+            .await
+    );
+    assert_eq!(table_offset(&ctx, "offset_idle").await, recorded);
+
+    client.stop().await;
+    ctx.stop().await;
+    shutdown_tx.shutdown().await;
+}
+
+async fn write_marker_follows_pending_commits(transactional: bool) {
+    async fn query_lsn(pg: &tokio_postgres::Client, expr: &str) -> Lsn {
+        let row = pg
+            .query_one(&format!("SELECT ({expr})::text"), &[])
+            .await
+            .unwrap();
+        row.get::<_, String>(0).parse().unwrap()
+    }
+
+    readyset_tracing::init_test_logging();
+    let url = pgsql_url();
+    let mut client = DbConnection::connect(&url).await.unwrap();
+    client
+        .query(
+            "DROP TABLE IF EXISTS write_marker_t CASCADE;
+             CREATE TABLE write_marker_t (id INT PRIMARY KEY, val INT);
+             INSERT INTO write_marker_t VALUES (1, 10);",
+        )
+        .await
+        .unwrap();
+
+    // A window far longer than the test keeps the INSERT below pending until the marker forces
+    // it out.
+    let config = Config {
+        group_commit_wait_us: 300_000_000,
+        ..Default::default()
+    };
+    let (mut ctx, shutdown_tx) = TestHandle::start_noria(url.to_string(), Some(config))
+        .await
+        .unwrap();
+    ctx.controller_rx
+        .as_mut()
+        .unwrap()
+        .snapshot_completed()
+        .await
+        .unwrap();
+
+    let DbConnection::PostgreSQL(pg, _) = &client else {
+        unreachable!("connected to Postgres")
+    };
+    let before_insert = query_lsn(pg, "pg_current_wal_lsn()").await;
+    pg.simple_query("INSERT INTO write_marker_t VALUES (2, 20)")
+        .await
+        .unwrap();
+    let marker_lsn = query_lsn(
+        pg,
+        &format!("pg_logical_emit_message({transactional}, '{WRITE_MARKER_PREFIX}', '')"),
+    )
+    .await;
+
+    assert!(
+        ctx.write_watermark
+            .wait_for(marker_lsn, Duration::from_secs(30))
+            .await
+    );
+    // The stream carries the marker at the LSN Postgres returned to the writer.
+    assert_eq!(ctx.write_watermark.current(), Some(marker_lsn));
+
+    let offsets = ctx
+        .controller()
+        .await
+        .replication_offsets(None)
+        .await
+        .unwrap();
+    let table = Relation::new(Some("public".into()), "write_marker_t".into());
+    let table_pos =
+        PostgresPosition::try_from(offsets.tables.get(&table).unwrap().as_ref().unwrap()).unwrap();
+    assert!(
+        table_pos.commit_lsn.as_i64() > before_insert.as_i64(),
+        "the INSERT must be applied before its marker is published; table is at {table_pos}, \
+         INSERT was logged after {before_insert}"
+    );
+
+    client.stop().await;
+    ctx.stop().await;
     shutdown_tx.shutdown().await;
 }
