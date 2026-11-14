@@ -311,6 +311,7 @@ impl QueryLogger {
             self.dialect.into(),
             schema_catalog,
             self.search_path.clone(),
+            None,
         )
     }
 }

@@ -68,8 +68,9 @@ pub struct SchemaCatalog {
     pub base_schemas: HashMap<Relation, CreateTableBody>,
     /// Views that have been declared but not yet compiled into the dataflow graph.
     pub uncompiled_views: HashMap<Relation, Vec<SqlIdentifier>>,
-    /// Custom types (enums, composite types, etc.), mapping schema names to a set of type names.
-    pub custom_types: HashMap<SqlIdentifier, HashSet<SqlIdentifier>>,
+    /// Custom types (enums, composite types, etc.), mapping a catalog and schema name to a set of
+    /// type names.
+    pub custom_types: HashMap<(Option<SqlIdentifier>, SqlIdentifier), HashSet<SqlIdentifier>>,
     /// Map from names of views and tables to (ordered) lists of column names.
     pub view_schemas: HashMap<Relation, Vec<SqlIdentifier>>,
     /// Set of relations that exist in the upstream database but are not being replicated and
@@ -423,10 +424,10 @@ mod tests {
     fn diff_custom_type_changed_returns_all() {
         let mut old = SchemaCatalog::new();
         old.custom_types
-            .insert("public".into(), HashSet::from(["my_enum".into()]));
+            .insert((None, "public".into()), HashSet::from(["my_enum".into()]));
         let mut new = SchemaCatalog::new();
         new.custom_types.insert(
-            "public".into(),
+            (None, "public".into()),
             HashSet::from(["my_enum".into(), "my_enum2".into()]),
         );
 

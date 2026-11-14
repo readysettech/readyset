@@ -13,18 +13,22 @@ pub struct RewriteContext {
     dialect: Dialect,
     schema_catalog: Arc<SchemaCatalog>,
     search_path: Vec<SqlIdentifier>,
+    catalog: Option<SqlIdentifier>,
 }
 
 impl RewriteContext {
+    /// Create a context that resolves tables and custom types in `catalog`.
     pub fn new(
         dialect: Dialect,
         schema_catalog: Arc<SchemaCatalog>,
         search_path: Vec<SqlIdentifier>,
+        catalog: Option<SqlIdentifier>,
     ) -> Self {
         Self {
             dialect,
             schema_catalog,
             search_path,
+            catalog,
         }
     }
 
@@ -65,6 +69,7 @@ impl RewriteContext {
             .iter()
             .any(|nr| {
                 nr.name.name == relation.name
+                    && nr.name.catalog == relation.catalog
                     && (nr.name.schema.is_none() || nr.name.schema == relation.schema)
             })
     }
@@ -93,7 +98,8 @@ impl ResolveSchemasContext for RewriteContext {
     }
 
     fn can_query_table(&self, schema: &SqlIdentifier, table: &SqlIdentifier) -> Option<CanQuery> {
-        let relation = Relation::new(Some(schema.clone()), table.clone());
+        let relation =
+            Relation::new(Some(schema.clone()), table.clone()).with_catalog(self.catalog.clone());
 
         if self.schema_catalog.view_schemas.contains_key(&relation)
             || self.schema_catalog.base_schemas.contains_key(&relation)
@@ -118,8 +124,12 @@ impl ResolveSchemasContext for RewriteContext {
     ) -> bool {
         self.schema_catalog
             .custom_types
-            .get(schema)
+            .get(&(self.catalog.clone(), schema.clone()))
             .is_some_and(|tys| tys.contains(custom_type))
+    }
+
+    fn catalog(&self) -> Option<&SqlIdentifier> {
+        self.catalog.as_ref()
     }
 }
 
@@ -182,6 +192,9 @@ impl ImpliedTablesContext for RewriteContext {
 mod tests {
     use std::collections::{HashMap, HashSet};
 
+    use readyset_sql_parsing::{ParsingPreset, parse_select_with_config};
+    use readyset_sql_passes::{ResolveSchemas, StarExpansion};
+
     use super::*;
 
     fn ctx_with(
@@ -196,7 +209,7 @@ mod tests {
             view_schemas,
             non_replicated_relations: HashSet::new(),
         };
-        RewriteContext::new(Dialect::DEFAULT_POSTGRESQL, Arc::new(catalog), vec![])
+        RewriteContext::new(Dialect::DEFAULT_POSTGRESQL, Arc::new(catalog), vec![], None)
     }
 
     /// Uncompiled views must be visible to `all_schemas` so column resolution
@@ -242,6 +255,79 @@ mod tests {
         assert_eq!(
             combined[&Relation::from("revenues")],
             vec![SqlIdentifier::from("compiled_col")]
+        );
+    }
+
+    /// Build a context in `catalog` over a schema catalog where the URL's database and `db2` both
+    /// have `public.t`, and only `db2` has the type `public.mood` and the non-replicated relation
+    /// `public.nr`.
+    fn two_database_ctx(catalog: Option<&str>) -> RewriteContext {
+        let db2 = Some(SqlIdentifier::from("db2"));
+        let t = Relation::new(Some("public".into()), "t".into());
+        let nr = Relation::new(Some("public".into()), "nr".into()).with_catalog(db2.clone());
+        let schema_catalog = SchemaCatalog {
+            generation: SchemaGeneration::INITIAL,
+            base_schemas: HashMap::new(),
+            uncompiled_views: HashMap::new(),
+            custom_types: HashMap::from([(
+                (db2.clone(), "public".into()),
+                HashSet::from(["mood".into()]),
+            )]),
+            view_schemas: HashMap::from([
+                (t.clone(), vec!["a".into()]),
+                (t.with_catalog(db2), vec!["b".into()]),
+            ]),
+            non_replicated_relations: HashSet::from([NonReplicatedRelation::new(nr)]),
+        };
+        RewriteContext::new(
+            Dialect::DEFAULT_POSTGRESQL,
+            Arc::new(schema_catalog),
+            vec!["public".into()],
+            catalog.map(Into::into),
+        )
+    }
+
+    #[test]
+    fn resolves_tables_in_catalog() {
+        for (catalog, column) in [(None, "a"), (Some("db2"), "b")] {
+            let ctx = two_database_ctx(catalog);
+            let mut q = parse_select_with_config(
+                ParsingPreset::OnlySqlparser,
+                readyset_sql::Dialect::PostgreSQL,
+                "SELECT * FROM t",
+            )
+            .expect("query parses");
+            q.resolve_schemas(&ctx).expect("schemas resolve");
+            let q = q.expand_stars(&ctx).expect("stars expand");
+
+            let expected = Relation::new(Some("public".into()), "t".into())
+                .with_catalog(catalog.map(Into::into));
+            assert_eq!(q.tables[0].inner.as_table(), Some(&expected));
+            let mut expected = parse_select_with_config(
+                ParsingPreset::OnlySqlparser,
+                readyset_sql::Dialect::PostgreSQL,
+                format!("SELECT public.t.{column} FROM public.t"),
+            )
+            .expect("expected query parses");
+            expected.resolve_schemas(&ctx).expect("schemas resolve");
+            assert_eq!(q.fields, expected.fields);
+        }
+    }
+
+    #[test]
+    fn finds_custom_types_in_catalog() {
+        let (public, mood) = ("public".into(), "mood".into());
+        assert!(!two_database_ctx(None).schema_contains_custom_type(&public, &mood));
+        assert!(two_database_ctx(Some("db2")).schema_contains_custom_type(&public, &mood));
+    }
+
+    #[test]
+    fn finds_non_replicated_relations_in_catalog() {
+        let (public, nr) = ("public".into(), "nr".into());
+        assert_eq!(two_database_ctx(None).can_query_table(&public, &nr), None);
+        assert_eq!(
+            two_database_ctx(Some("db2")).can_query_table(&public, &nr),
+            Some(CanQuery::No)
         );
     }
 

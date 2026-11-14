@@ -1612,6 +1612,7 @@ impl Controller {
                     ddl_req.dialect,
                     schema_catalog.clone(),
                     ddl_req.schema_search_path.clone(),
+                    None,
                 );
                 match Change::from_cache_ddl_request(
                     &ddl_req,

@@ -452,6 +452,7 @@ impl MigrationHandler {
             self.dialect,
             self.schema_catalog_handle.get_catalog().await?,
             search_path,
+            None,
         ))
     }
 }

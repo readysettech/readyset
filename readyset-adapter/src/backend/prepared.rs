@@ -1494,6 +1494,7 @@ where
                 self.settings.dialect.into(),
                 self.state.schema_handle.get_catalog_retrying().await?,
                 search_path,
+                noria.upstream_database().cloned(),
             );
 
             // A cache created with `LIMIT ?` serves a statement keeping its literal LIMIT too. It is

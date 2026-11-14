@@ -1697,14 +1697,14 @@ impl SqlIncorporator {
             .collect();
 
         // Custom types without a schema are filtered out here because the SchemaCatalog indexes
-        // custom types by schema. Schema-less types shouldn't occur in practice (they always come
-        // from DDL which sets the schema), but we silently skip them rather than failing.
-        let custom_types: HashMap<SqlIdentifier, HashSet<SqlIdentifier>> = self
+        // custom types by catalog and schema. Schema-less types shouldn't occur in practice (they
+        // always come from DDL which sets the schema), but we silently skip them.
+        let custom_types = self
             .custom_types
             .keys()
-            .filter_map(|t| Some((t.schema.as_ref()?, &t.name)))
-            .fold(HashMap::new(), |mut acc, (schema, name)| {
-                acc.entry(schema.clone()).or_default().insert(name.clone());
+            .filter_map(|t| Some(((t.catalog.clone(), t.schema.clone()?), &t.name)))
+            .fold(HashMap::<_, HashSet<_>>::new(), |mut acc, (key, name)| {
+                acc.entry(key).or_default().insert(name.clone());
                 acc
             });
 

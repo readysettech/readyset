@@ -2791,6 +2791,7 @@ where
             settings.dialect.into(),
             state.schema_handle.get_catalog_retrying().await?,
             search_path.unwrap_or_else(|| connectors.noria.schema_search_path().to_vec()),
+            connectors.noria.upstream_database().cloned(),
         ))
     }
 }
@@ -3012,7 +3013,12 @@ fn recover_inline_literal_cache(
     catalog: &Arc<schema_catalog::SchemaCatalog>,
     req: &CacheDDLRequest,
 ) -> ReadySetResult<bool> {
-    let context = RewriteContext::new(req.dialect, catalog.clone(), req.schema_search_path.clone());
+    let context = RewriteContext::new(
+        req.dialect,
+        catalog.clone(),
+        req.schema_search_path.clone(),
+        None,
+    );
     let parsed = readyset_sql_parsing::parse_query_with_config(
         parsing_preset,
         req.dialect.into(),

@@ -756,6 +756,7 @@ mod tests {
                 ddl_req.dialect,
                 Arc::new(catalog),
                 ddl_req.schema_search_path.clone(),
+                None,
             );
             let change = Change::from_cache_ddl_request(
                 &ddl_req,

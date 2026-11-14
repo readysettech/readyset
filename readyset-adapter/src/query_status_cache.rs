@@ -2709,6 +2709,7 @@ mod tests {
             readyset_data::Dialect::DEFAULT_MYSQL,
             std::sync::Arc::new(catalog),
             vec![],
+            None,
         );
         let params = readyset_sql_passes::adapter_rewrites::AdapterRewriteParams {
             dialect: readyset_sql::Dialect::MySQL,

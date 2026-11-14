@@ -667,9 +667,14 @@ impl Serialize for QueryList {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use proptest::arbitrary::Arbitrary;
     use proptest::strategy::Strategy;
+    use readyset_data::Dialect;
+    use readyset_sql_passes::ResolveSchemas;
     use readyset_util::hash_laws;
+    use schema_catalog::{RewriteContext, SchemaCatalog};
 
     use super::*;
 
@@ -771,5 +776,36 @@ mod tests {
             let request = ViewCreateRequest::new(stmt, path);
             assert_eq!(QueryId::from(&request).to_string(), expected, "{sql}");
         }
+    }
+
+    /// The same statement resolved in two catalogs gets two `QueryId`s.
+    #[test]
+    fn deep_query_id_differs_by_catalog() {
+        let path: Vec<SqlIdentifier> = vec!["public".into()];
+        let schema_catalog = Arc::new(SchemaCatalog::new());
+        let [url_db, db2] = [None, Some("db2".into())].map(|catalog| {
+            let mut stmt = readyset_sql_parsing::parse_select(
+                readyset_sql::Dialect::PostgreSQL,
+                "SELECT a FROM public.t WHERE b = $1",
+            )
+            .unwrap();
+            stmt.resolve_schemas(RewriteContext::new(
+                Dialect::DEFAULT_POSTGRESQL,
+                schema_catalog.clone(),
+                path.clone(),
+                catalog,
+            ))
+            .unwrap();
+            stmt
+        });
+
+        assert_ne!(
+            QueryId::from_select(&url_db, &path),
+            QueryId::from_select(&db2, &path)
+        );
+        assert_ne!(
+            QueryId::from(&ViewCreateRequest::new(url_db, path.clone())),
+            QueryId::from(&ViewCreateRequest::new(db2, path))
+        );
     }
 }
