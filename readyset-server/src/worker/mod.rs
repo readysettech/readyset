@@ -27,13 +27,14 @@ use tracing::{debug, error, info, info_span, trace, warn, Instrument};
 use vec1::Vec1;
 
 use crate::worker::replica::WrappedDomainRequest;
-use dataflow::payload::{packets::Evict, Eviction};
+use dataflow::payload::packets::{Evict, WriteBarrier};
+use dataflow::payload::Eviction;
 use dataflow::{
     BarrierCredit, ChannelCoordinator, Domain, DomainBuilder, DomainRequest, Packet, Readers,
     StateSizes,
 };
 use readyset_alloc::StdThreadBuildWrapper;
-use readyset_client::internal::DomainIndex;
+use readyset_client::internal::{DomainIndex, LocalNodeIndex};
 use readyset_client::TableStatus;
 use readyset_errors::{internal_err, ReadySetError, ReadySetResult};
 use readyset_util::logging::{
@@ -75,6 +76,12 @@ pub enum WorkerRequest {
     SetMemoryLimit {
         period: Option<Duration>,
         limit: Option<usize>,
+        done_tx: oneshot::Sender<ReadySetResult<()>>,
+    },
+    /// Answers once every domain downstream of `nodes` has applied the updates those nodes had
+    /// sent out when the request arrived.
+    WriteBarrier {
+        nodes: Vec<(DomainIndex, LocalNodeIndex)>,
         done_tx: oneshot::Sender<ReadySetResult<()>>,
     },
 }
@@ -260,6 +267,12 @@ impl Worker {
             } => {
                 self.set_memory_limit_impl(period, limit);
                 let _ = done_tx.send(Ok(()));
+            }
+            WorkerRequest::WriteBarrier { nodes, done_tx } => {
+                let (coord, barriers) = (self.coord.clone(), self.barriers.clone());
+                tokio::spawn(async move {
+                    let _ = done_tx.send(report_err(write_barrier(&coord, &barriers, nodes).await));
+                });
             }
         }
     }
@@ -614,6 +627,39 @@ async fn evict_check(
 
     barrier.await?;
     Ok(())
+}
+
+/// Sends a write barrier below each of `nodes`, and waits for every domain downstream to return
+/// its credit.
+async fn write_barrier(
+    coord: &ChannelCoordinator,
+    bmgr: &BarrierManager,
+    nodes: Vec<(DomainIndex, LocalNodeIndex)>,
+) -> ReadySetResult<()> {
+    let mut barrier = bmgr.create(nodes.len()).await;
+    let mut unreachable = None;
+    for (domain, node) in nodes {
+        let credit = BarrierCredit {
+            id: barrier.id(),
+            credits: barrier.split(),
+        };
+        let pkt = Packet::WriteBarrier(WriteBarrier {
+            node,
+            barrier: Some(credit),
+        });
+        let sent = match coord.connect_to(&domain) {
+            Ok(mut tx) => tx.send(pkt).await.map_err(Into::into),
+            Err(e) => Err(e),
+        };
+        if let Err(e) = sent {
+            // The credit of a barrier that never left is returned here, so the others settle.
+            bmgr.add(credit).await;
+            unreachable = Some(e);
+        }
+    }
+
+    barrier.await?;
+    unreachable.map_or(Ok(()), Err)
 }
 
 /// Why eviction can't bring memory under the limit.

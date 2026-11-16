@@ -1,11 +1,20 @@
 //! Write markers let a writer learn when the replicator has applied its commit. The writer emits
 //! a logical decoding message right after committing; the replicator meets that message in the
-//! WAL stream after the commit, and publishes its LSN once everything before it is applied.
+//! WAL stream after the commit, and publishes its LSN once everything before it is applied and
+//! has reached the caches.
 
+use std::collections::HashSet;
+use std::sync::Arc;
 use std::time::Duration;
 
+use parking_lot::Mutex;
+use readyset_client::ReadySetHandle;
+use readyset_sql::ast::Relation;
+use readyset_util::logging::{rate_limit, REPLICATOR_WRITE_BARRIER};
 use replication_offset::postgres::Lsn;
-use tokio::sync::watch;
+use tokio::sync::{watch, Notify};
+use tokio::task::JoinHandle;
+use tracing::warn;
 
 /// The LSN of the latest write marker whose preceding commits the replicator has applied. Shared
 /// between the replicator, which advances it, and the tasks that wait on it.
@@ -51,6 +60,74 @@ impl WriteWatermark {
         )
         .await
         .is_ok_and(|reached| reached.is_ok())
+    }
+}
+
+/// Publishes the write markers the replicator reaches. Applying a commit updates the base
+/// tables, and the caches over them follow a moment later, so a marker is published only after a
+/// write barrier over the tables written before it. Markers reached while a barrier is running
+/// share the next one.
+#[derive(Debug)]
+pub(crate) struct WriteWatermarkPublisher {
+    reached: Arc<Reached>,
+    task: JoinHandle<()>,
+}
+
+#[derive(Debug, Default)]
+struct Reached {
+    /// The latest marker waiting for a barrier, and the tables written before it. The lock is a
+    /// leaf, and is released before any `.await`.
+    pending: Mutex<(Option<Lsn>, HashSet<Relation>)>,
+    changed: Notify,
+}
+
+impl WriteWatermarkPublisher {
+    pub(crate) fn new(noria: ReadySetHandle, watermark: WriteWatermark) -> Self {
+        let reached = Arc::<Reached>::default();
+        let task = tokio::spawn(publish(noria, watermark, Arc::clone(&reached)));
+        Self { reached, task }
+    }
+
+    /// Queues the marker at `lsn`, reached with every commit before it applied. `tables` are the
+    /// tables written since the marker before it.
+    pub(crate) fn reached(&self, lsn: Lsn, tables: impl IntoIterator<Item = Relation>) {
+        {
+            let mut pending = self.reached.pending.lock();
+            pending.0 = pending.0.max(Some(lsn));
+            pending.1.extend(tables);
+        }
+        self.reached.changed.notify_one();
+    }
+}
+
+impl Drop for WriteWatermarkPublisher {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+async fn publish(mut noria: ReadySetHandle, watermark: WriteWatermark, reached: Arc<Reached>) {
+    // The tables of a failed barrier stay here, so the next barrier covers them again.
+    let mut tables = HashSet::new();
+    loop {
+        reached.changed.notified().await;
+        let lsn = {
+            let mut pending = reached.pending.lock();
+            tables.extend(pending.1.drain());
+            pending.0.take()
+        };
+        let Some(lsn) = lsn else { continue };
+        match noria.write_barrier(tables.iter().cloned().collect()).await {
+            Ok(()) => {
+                tables.clear();
+                watermark.advance(lsn);
+            }
+            Err(error) => rate_limit(
+                true,
+                REPLICATOR_WRITE_BARRIER,
+                || warn!(%error, "Write barrier failed, the write marker stays unpublished"),
+            ),
+        }
     }
 }
 

@@ -7324,6 +7324,19 @@ async fn pgsql_group_commit_truncate_preserves_pending_position() {
     shutdown_tx.shutdown().await;
 }
 
+async fn query_lsn(pg: &tokio_postgres::Client, expr: &str) -> Lsn {
+    let row = pg
+        .query_one(&format!("SELECT ({expr})::text"), &[])
+        .await
+        .unwrap();
+    row.get::<_, String>(0).parse().unwrap()
+}
+
+async fn emit_write_marker(pg: &tokio_postgres::Client, transactional: bool) -> Lsn {
+    let emit = format!("pg_logical_emit_message({transactional}, '{WRITE_MARKER_PREFIX}', '')");
+    query_lsn(pg, &emit).await
+}
+
 /// A write marker's LSN is published only once the commits logged before it are applied, even
 /// when those commits are still waiting in the group commit window.
 #[tokio::test(flavor = "multi_thread")]
@@ -7357,16 +7370,7 @@ async fn pgsql_transactional_write_marker_waits_for_the_interval() {
     let DbConnection::PostgreSQL(pg, _) = &client else {
         unreachable!("connected to Postgres")
     };
-    let marker_lsn: Lsn = pg
-        .query_one(
-            &format!("SELECT pg_logical_emit_message(true, '{WRITE_MARKER_PREFIX}', '')::text"),
-            &[],
-        )
-        .await
-        .unwrap()
-        .get::<_, String>(0)
-        .parse()
-        .unwrap();
+    let marker_lsn = emit_write_marker(pg, true).await;
     assert!(
         ctx.write_watermark
             .wait_for(marker_lsn, Duration::from_secs(30))
@@ -7380,14 +7384,6 @@ async fn pgsql_transactional_write_marker_waits_for_the_interval() {
 }
 
 async fn write_marker_follows_pending_commits(transactional: bool) {
-    async fn query_lsn(pg: &tokio_postgres::Client, expr: &str) -> Lsn {
-        let row = pg
-            .query_one(&format!("SELECT ({expr})::text"), &[])
-            .await
-            .unwrap();
-        row.get::<_, String>(0).parse().unwrap()
-    }
-
     readyset_tracing::init_test_logging();
     let url = pgsql_url();
     let mut client = DbConnection::connect(&url).await.unwrap();
@@ -7423,11 +7419,7 @@ async fn write_marker_follows_pending_commits(transactional: bool) {
     pg.simple_query("INSERT INTO write_marker_t VALUES (2, 20)")
         .await
         .unwrap();
-    let marker_lsn = query_lsn(
-        pg,
-        &format!("pg_logical_emit_message({transactional}, '{WRITE_MARKER_PREFIX}', '')"),
-    )
-    .await;
+    let marker_lsn = emit_write_marker(pg, transactional).await;
 
     assert!(
         ctx.write_watermark
@@ -7451,6 +7443,77 @@ async fn write_marker_follows_pending_commits(transactional: bool) {
         "the INSERT must be applied before its marker is published; table is at {table_pos}, \
          INSERT was logged after {before_insert}"
     );
+
+    client.stop().await;
+    ctx.stop().await;
+    shutdown_tx.shutdown().await;
+}
+
+/// A write marker is published once the caches over the written table hold the write, even when
+/// the write takes long to reach them.
+#[cfg(feature = "failure_injection")]
+#[tokio::test(flavor = "multi_thread")]
+#[tags(serial, slow)]
+#[upstream(postgres, 15)]
+async fn pgsql_write_marker_waits_for_caches() {
+    readyset_tracing::init_test_logging();
+    let url = pgsql_url();
+    let mut client = DbConnection::connect(&url).await.unwrap();
+    client
+        .query(
+            "DROP TABLE IF EXISTS marker_cache_t CASCADE;
+             CREATE TABLE marker_cache_t (id INT PRIMARY KEY, val INT);
+             INSERT INTO marker_cache_t VALUES (1, 10);",
+        )
+        .await
+        .unwrap();
+
+    let (mut ctx, shutdown_tx) = TestHandle::start_noria(url.to_string(), None)
+        .await
+        .unwrap();
+    ctx.controller_rx
+        .as_mut()
+        .unwrap()
+        .snapshot_completed()
+        .await
+        .unwrap();
+
+    let cache = "CREATE CACHE marker_cache_q FROM SELECT id FROM public.marker_cache_t";
+    let mut controller = ctx.controller().await;
+    controller
+        .extend_recipe(ChangeList::from_strings(vec![cache], Dialect::DEFAULT_POSTGRESQL).unwrap())
+        .await
+        .unwrap();
+    let mut getter = controller
+        .view("marker_cache_q")
+        .await
+        .unwrap()
+        .into_reader_handle()
+        .unwrap();
+
+    let DbConnection::PostgreSQL(pg, _) = &client else {
+        unreachable!("connected to Postgres")
+    };
+    // The delay outlasts the time an idle Postgres takes to flush a marker to the stream.
+    fail::cfg(failpoints::READER_HANDLE_PACKET, "sleep(500)").unwrap();
+    for id in 2..=4 {
+        pg.simple_query(&format!("INSERT INTO marker_cache_t VALUES ({id}, 0)"))
+            .await
+            .unwrap();
+        let marker_lsn = emit_write_marker(pg, false).await;
+        assert!(
+            ctx.write_watermark
+                .wait_for(marker_lsn, Duration::from_secs(30))
+                .await
+        );
+        let rows = getter
+            .lookup(&[0.into()], Dialect::DEFAULT_POSTGRESQL)
+            .await
+            .unwrap()
+            .into_vec();
+        assert_eq!(rows.len(), id, "the cache is behind its write marker");
+    }
+    fail::cfg(failpoints::READER_HANDLE_PACKET, "off").unwrap();
 
     client.stop().await;
     ctx.stop().await;

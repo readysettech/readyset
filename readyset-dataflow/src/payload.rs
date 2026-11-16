@@ -526,6 +526,15 @@ pub mod packets {
         }
     }
 
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct WriteBarrier {
+        /// The node whose updates the barrier follows.
+        pub node: LocalNodeIndex,
+        /// If `Some`, the receiving domain must either propagate this credit further
+        /// downstream or return it to the worker's `BarrierManager`.
+        pub barrier: Option<BarrierCredit>,
+    }
+
     #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
     pub struct Timestamp {
         pub link: Option<Link>,
@@ -617,6 +626,10 @@ pub enum Packet {
 
     /// Interdomain Upward request that the source of a key start a downward eviction.
     RequestEviction(RequestEviction),
+
+    /// Follows the updates of a node downstream. Once its credit is returned, every domain below
+    /// the node has applied the updates sent before it.
+    WriteBarrier(WriteBarrier),
 
     /// A packet used solely to drive the event loop forward.
     Spin,
@@ -715,6 +728,7 @@ impl fmt::Display for Packet {
             Packet::Evict(_) => write!(f, "Evict"),
             Packet::RequestEvictionFromReader(_) => write!(f, "RequestEvictionFromReader"),
             Packet::RequestEviction(_) => write!(f, "RequestEviction"),
+            Packet::WriteBarrier(_) => write!(f, "WriteBarrier"),
         }
     }
 }
@@ -746,6 +760,7 @@ impl fmt::Debug for Packet {
             Packet::Evict(_) => write!(f, "Evict"),
             Packet::RequestEvictionFromReader(_) => write!(f, "RequestEvictionFromReader"),
             Packet::RequestEviction(_) => write!(f, "RequestEviction"),
+            Packet::WriteBarrier(x) => write!(f, "WriteBarrier(node={})", x.node),
         }
     }
 }

@@ -620,6 +620,12 @@ impl ReadySetHandle {
     }
 
     simple_request!(
+        /// Waits until every cache over `tables` has applied the writes those tables have
+        /// acknowledged.
+        write_barrier(tables: Vec<Relation>) -> ()
+    );
+
+    simple_request!(
         /// Set the replication position for the tables of `channel`, or of the only channel if
         /// `channel` is `None`
         set_replication_position(position: String, channel: Option<String>,) -> ()

@@ -14,6 +14,7 @@
 
 use std::cell;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::future::Future;
 use std::net::SocketAddr;
 use std::ops::Deref;
 use std::path::Path;
@@ -592,6 +593,42 @@ impl DfState {
             (_, None) => Ok(None),
             (Some(p), Some(r)) => Ok(Some(ViewSchema::new(r, p))),
         }
+    }
+
+    /// Starts a write barrier below the base node of each of `tables`. The returned future
+    /// borrows nothing from the dataflow state, and resolves once every domain downstream has
+    /// applied the updates the tables had sent out.
+    pub(super) fn write_barrier(
+        &self,
+        tables: &[Relation],
+    ) -> ReadySetResult<impl Future<Output = ReadySetResult<()>>> {
+        let mut nodes: HashMap<&WorkerIdentifier, Vec<_>> = HashMap::new();
+        for table in tables {
+            // A table dropped since it was written has nothing downstream left to wait for.
+            let Some(node) = (self.recipe.node_addr_for(table).ok())
+                .and_then(|ni| self.ingredients.node_weight(ni))
+                .filter(|node| node.is_base() && !node.is_dropped())
+            else {
+                continue;
+            };
+            let domain = node.domain();
+            let worker = (self.domains.get(&domain))
+                .and_then(|dh| dh.worker())
+                .ok_or_else(|| ReadySetError::DomainNotFound {
+                    domain_index: domain.index(),
+                })?;
+            (nodes.entry(worker).or_default()).push((domain, node.local_addr()));
+        }
+
+        let barriers = nodes
+            .into_iter()
+            .map(|(uri, nodes)| {
+                let worker = (self.workers.get(uri).cloned())
+                    .ok_or_else(|| ReadySetError::WorkerFailed { uri: uri.clone() })?;
+                Ok(async move { worker.write_barrier(nodes).await })
+            })
+            .collect::<ReadySetResult<Vec<_>>>()?;
+        Ok(futures::future::try_join_all(barriers).map_ok(|_| ()))
     }
 
     /// Obtain a TableBuilder that can be used to construct a Table to perform writes and deletes

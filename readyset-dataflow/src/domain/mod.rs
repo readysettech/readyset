@@ -3109,9 +3109,36 @@ impl Domain {
             Packet::RequestEviction(pkt) => {
                 self.handle_request_eviction(executor, pkt)?;
             }
+            Packet::WriteBarrier(pkt) => self.handle_write_barrier(executor, pkt)?,
         }
 
         Ok(())
+    }
+
+    /// Passes a write barrier on to every domain fed by its node. Updates leave this domain
+    /// through the same egresses, in order, so each of those domains has applied them by the time
+    /// the barrier reaches it.
+    fn handle_write_barrier(
+        &mut self,
+        ex: &mut dyn Executor,
+        pkt: WriteBarrier,
+    ) -> ReadySetResult<()> {
+        let barrier = pkt.barrier.map(|c| Barrier::new(ex, c));
+
+        let mut seen = HashSet::new();
+        let mut pending = vec![pkt.node];
+        while let Some(node) = pending.pop() {
+            let Some(n) = self.nodes.get(node).filter(|_| seen.insert(node)) else {
+                continue;
+            };
+            let n = n.borrow();
+            if let Some(egress) = n.as_egress() {
+                egress.send_write_barrier(ex);
+            }
+            pending.extend_from_slice(n.children());
+        }
+
+        barrier.map_or(Ok(()), |b| b.flush(ex))
     }
 
     /// Timed purges happen when [`FrontierStrategy`] is not None, in which case all keys
@@ -5327,6 +5354,7 @@ impl Barrier {
             Packet::Evict(ref mut e) => &mut e.barrier,
             Packet::RequestEvictionFromReader(ref mut e) => &mut e.barrier,
             Packet::RequestEviction(ref mut e) => &mut e.barrier,
+            Packet::WriteBarrier(ref mut b) => &mut b.barrier,
             ref pkt => {
                 warn!("unexpected packet type during eviction: {:?}", pkt);
                 ex.barrier_credit(BarrierCredit {
@@ -5348,6 +5376,7 @@ impl Barrier {
 #[cfg(test)]
 mod test {
     use super::*;
+    use crate::node::special::Egress;
 
     const BID: u128 = 666;
     const CREDITS: u128 = 0x40000000000000000000000000000000;
@@ -5428,6 +5457,40 @@ mod test {
             }
             out.send(fake_addr(), Packet::Spin);
         });
+    }
+
+    #[test]
+    fn write_barrier_credit_is_split_among_egress_targets() {
+        let targets = [(1, 3), (2, 4), (2, 5)]
+            .map(|(domain, node)| (DomainIndex::new(domain), LocalNodeIndex::make(node)));
+        let mut egress = Egress::default();
+        for (i, (domain, node)) in targets.into_iter().enumerate() {
+            egress.add_tx(EgressTx::new(NodeIndex::new(i), node, domain, 0));
+        }
+
+        let mut out = Outboxes::new();
+        let b = Barrier::new(&mut out, fake_credit());
+        egress.send_write_barrier(&mut out);
+        b.flush(&mut out).unwrap();
+
+        let mut reached = Vec::new();
+        let mut total = 0;
+        for (domain, pkts) in out.take_messages() {
+            for pkt in pkts {
+                let Packet::WriteBarrier(WriteBarrier { node, barrier }) = pkt else {
+                    panic!("unexpected packet {pkt:?}");
+                };
+                let credit = barrier.expect("downstream packet must carry a credit");
+                assert_eq!(credit.id, BID);
+                total += credit.credits;
+                reached.push((domain, node));
+            }
+        }
+        reached.sort();
+
+        assert_eq!(reached, targets);
+        assert_eq!(total, CREDITS);
+        assert_eq!(out.take_barrier_credits(), vec![]);
     }
 
     fn relation(schema: Option<&str>, name: &str) -> Relation {

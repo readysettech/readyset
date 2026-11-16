@@ -50,7 +50,7 @@ use crate::replication_lag_reporter::{
     MYSQL_HEARTBEAT_TABLE, PG_HEARTBEAT_SCHEMA, PG_HEARTBEAT_TABLE_NAME,
 };
 use crate::table_filter::TableFilter;
-use crate::write_watermark::WriteWatermark;
+use crate::write_watermark::{WriteWatermark, WriteWatermarkPublisher};
 use crate::{ControllerMessage, ReplicatorMessage};
 use tokio_util::sync::CancellationToken;
 
@@ -239,8 +239,10 @@ pub struct NoriaAdapter<'a> {
     heartbeat_instance_id: String,
     /// Cancellation token for the lag reporter background task.
     lag_reporter_cancel: CancellationToken,
-    /// Advanced each time a write marker is reached with everything before it applied.
-    write_watermark: WriteWatermark,
+    /// Told of each write position reached with everything before it applied.
+    write_watermark: WriteWatermarkPublisher,
+    /// The tables written since the last write position reached.
+    written_tables: HashSet<Relation>,
 }
 
 impl Drop for NoriaAdapter<'_> {
@@ -698,7 +700,8 @@ impl<'a> NoriaAdapter<'a> {
             heartbeat_enabled: heartbeat,
             heartbeat_instance_id: instance_id,
             lag_reporter_cancel: cancel,
-            write_watermark,
+            write_watermark: WriteWatermarkPublisher::new(noria.clone(), write_watermark),
+            written_tables: HashSet::new(),
         };
 
         let mut current_pos: ReplicationOffset = pos;
@@ -1010,6 +1013,7 @@ impl<'a> NoriaAdapter<'a> {
 
         // A watermark left by an earlier stream may come from a different upstream.
         write_watermark.reset();
+        let write_watermark = WriteWatermarkPublisher::new(noria.clone(), write_watermark);
 
         let mut adapter = NoriaAdapter {
             noria,
@@ -1027,6 +1031,7 @@ impl<'a> NoriaAdapter<'a> {
             heartbeat_instance_id: instance_id,
             lag_reporter_cancel: cancel,
             write_watermark,
+            written_tables: HashSet::new(),
         };
 
         // Seed the shared progress snapshot so the lag reporter can start reporting
@@ -1514,6 +1519,9 @@ impl<'a> NoriaAdapter<'a> {
                     self.handle_ddl_change(schema, changes, &pos).await?
                 }
                 ReplicationAction::TableAction { table, actions } => {
+                    if !self.written_tables.contains(&table) {
+                        self.written_tables.insert(table.clone());
+                    }
                     self.handle_table_actions(table, actions, &pos).await?
                 }
                 ReplicationAction::LogPosition => {
@@ -1521,7 +1529,9 @@ impl<'a> NoriaAdapter<'a> {
                         self.handle_log_position(&pos).await?;
                     }
                 }
-                ReplicationAction::WriteMarker { lsn } => self.write_watermark.advance(lsn),
+                ReplicationAction::WriteMarker { lsn } => {
+                    (self.write_watermark).reached(lsn, self.written_tables.drain())
+                }
                 ReplicationAction::Empty => unreachable!("Should not have an empty action"),
             }
         }

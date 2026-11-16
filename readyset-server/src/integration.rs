@@ -11538,3 +11538,92 @@ async fn schema_catalog() {
 
     shutdown_tx.shutdown().await;
 }
+
+#[cfg(feature = "failure_injection")]
+#[tokio::test(flavor = "multi_thread")]
+async fn write_barrier_waits_for_caches() {
+    use readyset_util::failpoints::READER_HANDLE_PACKET;
+
+    let (mut g, shutdown_tx) = start_simple_unsharded("write_barrier_waits_for_caches").await;
+    let sql = vec![
+        "CREATE TABLE Car (id int, brand varchar(255), PRIMARY KEY(id))",
+        "CREATE CACHE CountCars FROM SELECT COUNT(*) FROM Car WHERE brand = ?",
+    ];
+    eventually! {
+        g.extend_recipe(ChangeList::from_strings(sql.clone(), Dialect::DEFAULT_MYSQL).unwrap())
+            .await
+            .is_ok()
+    };
+
+    let mut cars = g.table("Car").await.unwrap();
+    let mut counts = g
+        .view("CountCars")
+        .await
+        .unwrap()
+        .into_reader_handle()
+        .unwrap();
+    let brand: DfValue = TinyText::try_new("Volvo", Collation::Utf8AiCi)
+        .unwrap()
+        .into();
+
+    // Each write reaches the cache well after the table has acknowledged it. The first read
+    // fills the cache entry, so every later write has to arrive through dataflow.
+    fail::cfg(READER_HANDLE_PACKET, "sleep(20)").unwrap();
+    for id in 1..=20 {
+        cars.insert(vec![id.into(), brand.clone()]).await.unwrap();
+        g.write_barrier(vec!["Car".into()]).await.unwrap();
+        let count = counts
+            .lookup(slice::from_ref(&brand), Dialect::DEFAULT_MYSQL)
+            .await
+            .unwrap()
+            .into_vec();
+        assert_eq!(count, vec![vec![DfValue::from(id)]]);
+    }
+    fail::cfg(READER_HANDLE_PACKET, "off").unwrap();
+
+    // Nothing reads a table that is unknown, so there is nothing to wait for.
+    g.write_barrier(vec!["Boat".into()]).await.unwrap();
+
+    shutdown_tx.shutdown().await;
+}
+
+/// A write barrier waits without holding the Leader, so a request that needs the Leader to itself
+/// runs while one waits.
+#[cfg(feature = "failure_injection")]
+#[tokio::test(flavor = "multi_thread")]
+async fn leader_is_free_while_a_write_barrier_waits() {
+    use readyset_util::failpoints::READER_HANDLE_PACKET;
+
+    let (mut g, shutdown_tx) = start_simple_unsharded("leader_free_during_barrier").await;
+    let sql = vec![
+        "CREATE TABLE Car (id int, brand varchar(255), PRIMARY KEY(id))",
+        "CREATE CACHE CarsById FROM SELECT brand FROM Car WHERE id = ?",
+    ];
+    eventually! {
+        g.extend_recipe(ChangeList::from_strings(sql.clone(), Dialect::DEFAULT_MYSQL).unwrap())
+            .await
+            .is_ok()
+    };
+
+    // The cache takes seconds to apply the writes the barrier follows.
+    let mut cars = g.table("Car").await.unwrap();
+    fail::cfg(READER_HANDLE_PACKET, "sleep(200)").unwrap();
+    for id in 1..=20 {
+        cars.insert(vec![id.into(), "Volvo".into()]).await.unwrap();
+    }
+    let mut barrier_handle = (*g).clone();
+    let barrier =
+        tokio::spawn(async move { barrier_handle.write_barrier(vec!["Car".into()]).await });
+    // Gives the barrier time to reach the controller first.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    // A migration through the handle takes the Leader write lock. The barrier lasts seconds
+    // longer.
+    tokio::time::timeout(Duration::from_secs(2), g.migrate(|_| {}))
+        .await
+        .expect("the migration waited for the barrier");
+
+    fail::cfg(READER_HANDLE_PACKET, "off").unwrap();
+    barrier.await.unwrap().unwrap();
+    shutdown_tx.shutdown().await;
+}

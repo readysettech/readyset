@@ -20,7 +20,7 @@ use readyset_client::consensus::{
     GetLeaderResult, PersistedUpstreamServers, SchemaCatalogEntry, UpstreamServerStore,
     WorkerDescriptor, WorkerId,
 };
-use readyset_client::internal::DomainIndex;
+use readyset_client::internal::{DomainIndex, LocalNodeIndex};
 use readyset_client::recipe::changelist::Change;
 use readyset_client::recipe::ChangeList;
 use readyset_client::{ControllerConnectionPool, ControllerDescriptor, TableStatus};
@@ -253,6 +253,18 @@ impl Worker {
         done_rx
             .await
             .map_err(|_| internal_err!("worker dropped SetMemoryLimit done_tx"))?
+    }
+
+    pub async fn write_barrier(
+        &self,
+        nodes: Vec<(DomainIndex, LocalNodeIndex)>,
+    ) -> ReadySetResult<()> {
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+        self.send(WorkerRequest::WriteBarrier { nodes, done_tx })
+            .await?;
+        done_rx
+            .await
+            .map_err(|_| internal_err!("worker dropped WriteBarrier done_tx"))?
     }
 }
 
@@ -2171,6 +2183,26 @@ async fn wait_for_write(body: &Bytes, write_watermark: &WriteWatermark) -> Ready
     )?)
 }
 
+/// Waits until every cache over the tables named in `body`, a serialized `Vec<Relation>`, has
+/// applied the writes those tables have acknowledged. The Leader and the dataflow state are
+/// locked only while the barrier starts, so a slow domain holds up no migration.
+async fn write_barrier(
+    body: &Bytes,
+    leader_handle: &LeaderHandle,
+) -> Result<ReadySetResult<Vec<u8>>, ReadySetError> {
+    let tables: Vec<Relation> = match bincode::deserialize(body) {
+        Ok(tables) => tables,
+        Err(error) => return Ok(Err(error.into())),
+    };
+    let barrier = {
+        let leader = leader_handle.read().await;
+        let leader = leader.as_ref().ok_or(ReadySetError::NotLeader)?;
+        let barrier = (leader.dataflow_state_handle.read().await).write_barrier(&tables);
+        barrier
+    };
+    Ok(async { Ok(bincode::serialize(&barrier?.await?)?) }.await)
+}
+
 async fn handle_controller_request(
     req: ControllerRequest,
     authority: Arc<Authority>,
@@ -2206,6 +2238,8 @@ async fn handle_controller_request(
             } else {
                 Err(ReadySetError::NotLeader)
             }
+        } else if (&method, path.as_str()) == (&Method::POST, "/write_barrier") {
+            write_barrier(&body, &leader_handle).await
         } else {
             let guard = leader_handle.read().await;
             if let Some(ref ci) = *guard {

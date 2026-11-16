@@ -92,6 +92,18 @@ impl Egress {
         self.tags.insert(tag, dst);
     }
 
+    /// Sends a write barrier to every node this egress feeds.
+    pub fn send_write_barrier(&self, output: &mut dyn Executor) {
+        for tx in self.txs.values() {
+            let node = tx.local;
+            let barrier = WriteBarrier {
+                node,
+                barrier: None,
+            };
+            output.send(tx.domain_index, Packet::WriteBarrier(barrier));
+        }
+    }
+
     pub fn process(
         &mut self,
         message: &mut Option<Packet>,

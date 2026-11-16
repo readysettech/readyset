@@ -30,6 +30,9 @@ pub const ADAPTER_SHALLOW_REFRESH_SEND_REQUEST: &str = "ADAPTER_SHALLOW_REFRESH_
 /// Key for failing to confirm a committed write with the replicator.
 pub const ADAPTER_WRITE_ACK: &str = "ADAPTER_WRITE_ACK";
 
+/// Key for a write barrier failing ahead of a write marker.
+pub const REPLICATOR_WRITE_BARRIER: &str = "REPLICATOR_WRITE_BARRIER";
+
 /// Key for a session failing to reach any upstream server.
 pub const ADAPTER_SESSION_UPSTREAM_CONNECT: &str = "ADAPTER_SESSION_UPSTREAM_CONNECT";
 
