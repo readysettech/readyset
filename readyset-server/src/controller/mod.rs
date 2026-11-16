@@ -1604,6 +1604,12 @@ impl Controller {
             } else {
                 return Err(ReadySetError::NotLeader);
             };
+        let url_database: Option<SqlIdentifier> = self
+            .config
+            .replicator_config
+            .preferred_cdc_url()
+            .ok()
+            .and_then(|url| url.connection_db_name().map(Into::into));
 
         Ok(ddl_reqs
             .into_iter()
@@ -1613,7 +1619,8 @@ impl Controller {
                     schema_catalog.clone(),
                     ddl_req.schema_search_path.clone(),
                     None,
-                );
+                )
+                .with_url_database(url_database.clone());
                 match Change::from_cache_ddl_request(
                     &ddl_req,
                     adapter_rewrite_params,

@@ -1563,6 +1563,8 @@ pub struct InlineLiteralRecovery {
     pub schema_catalog: SchemaCatalogHandle,
     pub parsing_preset: ParsingPreset,
     pub rewrite_params: AdapterRewriteParams,
+    /// The name of the database in the upstream URL.
+    pub url_database: Option<SqlIdentifier>,
 }
 
 impl QscSchemaChangeAdapter {
@@ -1596,6 +1598,7 @@ impl QscSchemaChangeAdapter {
                 ddl_requests,
                 recovery.parsing_preset,
                 recovery.rewrite_params,
+                recovery.url_database,
             )
             .await
             {

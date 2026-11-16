@@ -81,7 +81,7 @@ use readyset_schema::ReadysetSchema;
 use readyset_server::worker::readers::{retry_misses, BlockingRead, ReadRequestHandler, Reply};
 use readyset_server::WorkerOptions;
 use readyset_shallow::CacheManager;
-use readyset_sql::ast::{Relation, ShallowCacheAllowlistKind};
+use readyset_sql::ast::{Relation, ShallowCacheAllowlistKind, SqlIdentifier};
 use readyset_sql_parsing::ParsingPreset;
 use readyset_sql_passes::adapter_rewrites::AdapterRewriteParams;
 use readyset_sql_passes::shallow::{
@@ -1812,6 +1812,10 @@ where
             .server_worker_options
             .parsing_preset
             .unwrap_or_else(ParsingPreset::for_prod);
+        let url_database: Option<SqlIdentifier> = upstream_config
+            .preferred_upstream_url()
+            .and_then(|url| url.connection_db_name())
+            .map(Into::into);
         let (schema_catalog_synchronizer, schema_catalog) =
             SchemaCatalogSynchronizer::new(rh.clone());
         let schema_catalog_synchronizer =
@@ -1821,6 +1825,7 @@ where
                         schema_catalog: schema_catalog.clone(),
                         parsing_preset,
                         rewrite_params: adapter_rewrite_params,
+                        url_database: url_database.clone(),
                     },
                 ),
             ));
@@ -2331,6 +2336,7 @@ where
                 cache_ddl_requests,
                 parsing_preset,
                 adapter_rewrite_params,
+                url_database,
             )) {
                 error!("Failed to recover inline-literal caches: {}", e);
             }

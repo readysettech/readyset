@@ -558,6 +558,15 @@ impl BackendBuilder {
             Some(config) => !config.read().await.upstream_db_url.is_empty(),
             None => false,
         };
+        let url_database = match &self.upstream_config {
+            Some(config) => config
+                .read()
+                .await
+                .preferred_upstream_url()
+                .and_then(|url| url.connection_db_name())
+                .map(Into::into),
+            None => None,
+        };
         let proxy_state = if upstream_configured && !self.admin {
             ProxyState::Fallback
         } else {
@@ -624,6 +633,7 @@ impl BackendBuilder {
                 shallow_refresh_pool,
                 db_version: self.db_version,
                 upstream_config: self.upstream_config,
+                url_database,
                 upstream_registry: self.upstream_registry,
                 picked_server: None,
                 last_routing_check: Instant::now(),
@@ -1147,6 +1157,8 @@ where
     db_version: Option<String>,
     /// Shared upstream config, updated by ALTER READYSET CHANGE UPSTREAM.
     upstream_config: Option<Arc<RwLock<UpstreamConfig>>>,
+    /// The name of the database in the upstream URL.
+    url_database: Option<SqlIdentifier>,
     /// Shared health and connection counts for the upstream server list.
     upstream_registry: Option<Arc<SharedUpstreamRegistry>>,
     /// The server this session's upstream connection was picked from.
@@ -2792,7 +2804,8 @@ where
             state.schema_handle.get_catalog_retrying().await?,
             search_path.unwrap_or_else(|| connectors.noria.schema_search_path().to_vec()),
             connectors.noria.upstream_database().cloned(),
-        ))
+        )
+        .with_url_database(state.url_database.clone()))
     }
 }
 
@@ -2956,6 +2969,7 @@ pub async fn recreate_inline_literal_caches(
     ddl_requests: Vec<CacheDDLRequest>,
     parsing_preset: ParsingPreset,
     rewrite_params: AdapterRewriteParams,
+    url_database: Option<SqlIdentifier>,
 ) -> ReadySetResult<()> {
     let (recovered, deferred) = match schema_handle.get_catalog_retrying().await {
         // Rewriting every persisted statement twice is heavy enough to keep off the reactor.
@@ -2968,6 +2982,7 @@ pub async fn recreate_inline_literal_caches(
                     parsing_preset,
                     rewrite_params,
                     &catalog,
+                    url_database.as_ref(),
                     &req,
                 ) {
                     Ok(true) => recovered += 1,
@@ -3012,6 +3027,7 @@ fn recover_inline_literal_cache(
     parsing_preset: ParsingPreset,
     rewrite_params: AdapterRewriteParams,
     catalog: &Arc<schema_catalog::SchemaCatalog>,
+    url_database: Option<&SqlIdentifier>,
     req: &CacheDDLRequest,
 ) -> ReadySetResult<bool> {
     let context = RewriteContext::new(
@@ -3019,7 +3035,8 @@ fn recover_inline_literal_cache(
         catalog.clone(),
         req.schema_search_path.clone(),
         None,
-    );
+    )
+    .with_url_database(url_database.cloned());
     let parsed = readyset_sql_parsing::parse_query_with_config(
         parsing_preset,
         req.dialect.into(),

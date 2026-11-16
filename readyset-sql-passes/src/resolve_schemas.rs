@@ -42,6 +42,14 @@ pub trait ResolveSchemasContext {
     fn catalog(&self) -> Option<&SqlIdentifier> {
         None
     }
+
+    /// Return the catalog for a relation written with the database `database`.
+    fn catalog_for_database(
+        &self,
+        database: &SqlIdentifier,
+    ) -> ReadySetResult<Option<SqlIdentifier>> {
+        Ok(Some(database.clone()))
+    }
 }
 
 impl<R: ResolveSchemasContext> ResolveSchemasContext for &R {
@@ -67,6 +75,13 @@ impl<R: ResolveSchemasContext> ResolveSchemasContext for &R {
 
     fn catalog(&self) -> Option<&SqlIdentifier> {
         (*self).catalog()
+    }
+
+    fn catalog_for_database(
+        &self,
+        database: &SqlIdentifier,
+    ) -> ReadySetResult<Option<SqlIdentifier>> {
+        (*self).catalog_for_database(database)
     }
 }
 
@@ -210,7 +225,9 @@ impl<'ast, R: ResolveSchemasContext> VisitorMut<'ast> for ResolveSchemaVisitor<R
             {
                 ty.schema = Some(schema.clone());
             }
-            if ty.schema.is_some() && ty.catalog.is_none() {
+            if let Some(database) = &ty.catalog {
+                ty.catalog = self.context.catalog_for_database(database)?;
+            } else if ty.schema.is_some() {
                 ty.catalog = self.context.catalog().cloned();
             }
         }
@@ -360,7 +377,9 @@ impl<'ast, R: ResolveSchemasContext> VisitorMut<'ast> for ResolveSchemaVisitor<R
         if table.schema.is_none() && !self.table_is_aliased(table) {
             self.resolve_schema(table)?;
         }
-        if table.schema.is_some() && table.catalog.is_none() {
+        if let Some(database) = &table.catalog {
+            table.catalog = self.context.catalog_for_database(database)?;
+        } else if table.schema.is_some() {
             table.catalog = self.context.catalog().cloned();
         }
         Ok(())
@@ -385,6 +404,7 @@ pub trait ResolveSchemas: Sized {
     /// * Any unqualified references to aliases for tables (including CTEs) will not be rewritten,
     ///   as they should take precedence over tables in the database
     /// * Tables and custom types with a schema and no catalog get the context's catalog
+    /// * Tables and custom types with a catalog get the catalog the context returns for it
     fn resolve_schemas<R: ResolveSchemasContext>(
         &mut self,
         context: R,

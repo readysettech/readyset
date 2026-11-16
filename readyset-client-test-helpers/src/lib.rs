@@ -50,7 +50,7 @@ use readyset_query_logger::QueryLogger;
 use readyset_schema::ReadysetSchema;
 use readyset_server::{Builder, DurabilityMode, Handle, LocalAuthority, ReadySetHandle};
 use readyset_shallow::CacheManager;
-use readyset_sql::ast::Relation;
+use readyset_sql::ast::{Relation, SqlIdentifier};
 use readyset_sql_parsing::ParsingPreset;
 use readyset_sql_passes::adapter_rewrites;
 use readyset_util::redacted::RedactedString;
@@ -734,6 +734,19 @@ impl TestBuilder {
         });
 
         let rewrite_params = handle.adapter_rewrite_params().await.unwrap();
+        let url_database: Option<SqlIdentifier> = cdc_url_and_db_name
+            .as_ref()
+            .map(|(url, _)| url)
+            .or(upstream_only_url.as_ref())
+            .and_then(|url| UpstreamConfig::from_url(url).ok())
+            .and_then(|config| {
+                Some(
+                    config
+                        .preferred_upstream_url()?
+                        .connection_db_name()?
+                        .into(),
+                )
+            });
         let (schema_catalog_synchronizer, schema_catalog) =
             SchemaCatalogSynchronizer::new(handle.clone());
         let schema_catalog_synchronizer =
@@ -743,6 +756,7 @@ impl TestBuilder {
                         schema_catalog: schema_catalog.clone(),
                         parsing_preset: self.parsing_preset,
                         rewrite_params,
+                        url_database: url_database.clone(),
                     },
                 ),
             ));
@@ -803,6 +817,7 @@ impl TestBuilder {
             cache_ddl,
             self.parsing_preset,
             rewrite_params,
+            url_database,
         )
         .await
         .unwrap();

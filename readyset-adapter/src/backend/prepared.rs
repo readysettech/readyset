@@ -1499,7 +1499,8 @@ where
                 self.state.schema_handle.get_catalog_retrying().await?,
                 search_path,
                 noria.upstream_database().cloned(),
-            );
+            )
+            .with_url_database(self.state.url_database.clone());
 
             // A cache created with `LIMIT ?` serves a statement keeping its literal LIMIT too. It is
             // filed under the form without the LIMIT, so the LIMIT comes off for the lookup and goes

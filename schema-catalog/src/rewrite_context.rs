@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
 use readyset_data::Dialect;
+use readyset_errors::{ReadySetResult, unsupported};
 use readyset_sql::ast::{CreateTableBody, NonReplicatedRelation, Relation, SqlIdentifier};
 use readyset_sql_passes::{
     BaseSchemasContext, CanQuery, ImpliedTablesContext, ResolveSchemasContext,
@@ -13,7 +14,10 @@ pub struct RewriteContext {
     dialect: Dialect,
     schema_catalog: Arc<SchemaCatalog>,
     search_path: Vec<SqlIdentifier>,
+    /// The database that the query runs on, or `None` for the database in the upstream URL.
     catalog: Option<SqlIdentifier>,
+    /// The name of the database in the upstream URL.
+    url_database: Option<SqlIdentifier>,
 }
 
 impl RewriteContext {
@@ -29,7 +33,14 @@ impl RewriteContext {
             schema_catalog,
             search_path,
             catalog,
+            url_database: None,
         }
+    }
+
+    /// Return this context with `url_database` as the database in the upstream URL.
+    pub fn with_url_database(mut self, url_database: Option<SqlIdentifier>) -> Self {
+        self.url_database = url_database;
+        self
     }
 
     pub fn set_search_path(&mut self, search_path: Vec<SqlIdentifier>) {
@@ -130,6 +141,17 @@ impl ResolveSchemasContext for RewriteContext {
 
     fn catalog(&self) -> Option<&SqlIdentifier> {
         self.catalog.as_ref()
+    }
+
+    fn catalog_for_database(
+        &self,
+        database: &SqlIdentifier,
+    ) -> ReadySetResult<Option<SqlIdentifier>> {
+        let catalog = (self.url_database.as_ref() != Some(database)).then_some(database);
+        if catalog != self.catalog.as_ref() {
+            unsupported!("cross-database references are not implemented: {database}");
+        }
+        Ok(self.catalog.clone())
     }
 }
 
@@ -329,6 +351,22 @@ mod tests {
             two_database_ctx(Some("db2")).can_query_table(&public, &nr),
             Some(CanQuery::No)
         );
+    }
+
+    #[test]
+    fn catalog_for_database_accepts_the_context_database() {
+        let (db1, db2) = (SqlIdentifier::from("db1"), SqlIdentifier::from("db2"));
+
+        let on_url_database = two_database_ctx(None).with_url_database(Some(db1.clone()));
+        assert_eq!(on_url_database.catalog_for_database(&db1).unwrap(), None);
+        on_url_database.catalog_for_database(&db2).unwrap_err();
+
+        let on_db2 = two_database_ctx(Some("db2")).with_url_database(Some(db1.clone()));
+        assert_eq!(on_db2.catalog_for_database(&db2).unwrap(), Some(db2));
+        on_db2.catalog_for_database(&db1).unwrap_err();
+
+        let without_url_database = two_database_ctx(None);
+        without_url_database.catalog_for_database(&db1).unwrap_err();
     }
 
     #[test]
