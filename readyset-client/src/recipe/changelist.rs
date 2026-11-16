@@ -68,6 +68,9 @@ pub struct ChangeList {
     /// The schema search path to use to resolve table references within the changelist
     pub schema_search_path: Vec<SqlIdentifier>,
 
+    /// The catalog that the caches in this changelist resolve their relations in
+    pub catalog: Option<SqlIdentifier>,
+
     /// The SQL dialect to use for all types and expressions in queries added by this ChangeList
     pub dialect: Dialect,
 }
@@ -158,6 +161,7 @@ impl ChangeList {
         Self {
             changes: vec![],
             schema_search_path: vec![],
+            catalog: None,
             dialect,
         }
     }
@@ -268,6 +272,7 @@ impl ChangeList {
         Ok(ChangeList {
             changes,
             schema_search_path: vec![],
+            catalog: None,
             dialect,
         })
     }
@@ -285,6 +290,7 @@ impl ChangeList {
         Self {
             changes: changes.into_changes(),
             schema_search_path: vec![],
+            catalog: None,
             dialect,
         }
     }
@@ -300,6 +306,11 @@ impl ChangeList {
             schema_search_path,
             ..self
         }
+    }
+
+    /// Construct a new `ChangeList` from `self`, but with the given catalog
+    pub fn with_catalog(self, catalog: Option<SqlIdentifier>) -> Self {
+        Self { catalog, ..self }
     }
 
     /// Construct a new `ChangeList` from `self`, but with the given schema generation

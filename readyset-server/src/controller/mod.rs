@@ -1624,6 +1624,7 @@ impl Controller {
                     Ok(change) => Some(ChangeList {
                         changes: vec![change],
                         schema_search_path: ddl_req.schema_search_path,
+                        catalog: None,
                         dialect: ddl_req.dialect,
                     }),
                     Err(error) => {

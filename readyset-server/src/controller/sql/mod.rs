@@ -274,6 +274,7 @@ impl SqlIncorporator {
         let ChangeList {
             changes,
             schema_search_path,
+            catalog,
             dialect,
         } = changelist;
 
@@ -424,6 +425,7 @@ impl SqlIncorporator {
                         cc.trx_cache_policy,
                         cc.topk_buffer_multiplier,
                         &schema_search_path,
+                        catalog.clone(),
                         mig,
                     )?;
                 }
@@ -692,6 +694,9 @@ impl SqlIncorporator {
     ///
     /// If `name` is provided, will use that as the name for the query to add, otherwise a unique
     /// name will be generated from the query. In either case, returns the name of the added query.
+    ///
+    /// The query's relations resolve in `catalog`.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn add_query(
         &mut self,
         name: Option<Relation>,
@@ -699,6 +704,7 @@ impl SqlIncorporator {
         trx_cache_policy: TrxCachePolicy,
         topk_buffer_multiplier: Option<usize>,
         schema_search_path: &[SqlIdentifier],
+        catalog: Option<SqlIdentifier>,
         mig: &mut Migration<'_>,
     ) -> ReadySetResult<Relation> {
         let name = name.unwrap_or_else(|| format!("q_{}", self.num_queries).into());
@@ -732,6 +738,7 @@ impl SqlIncorporator {
             .and_then(|_| {
                 next.select_query_to_mir(
                     name.clone(),
+                    catalog.as_ref(),
                     &mut stmt,
                     schema_search_path,
                     Some(invalidating_tables.borrow_mut().deref_mut()),
@@ -749,7 +756,7 @@ impl SqlIncorporator {
                 invalidating_tables.borrow_mut().clear();
                 let rewritten_stmt = next.rewrite(
                     stmt.clone(),
-                    name.catalog.as_ref(),
+                    catalog.as_ref(),
                     Some(&name.name),
                     schema_search_path,
                     mig.dialect,
@@ -1293,6 +1300,7 @@ impl SqlIncorporator {
             let mut tables = invalidating_tables.is_some().then(Vec::new);
             subqueries.push(self.select_query_to_mir(
                 query_name.clone(),
+                query_name.catalog.as_ref(),
                 stmt,
                 search_path,
                 tables.as_mut(),
@@ -1340,10 +1348,13 @@ impl SqlIncorporator {
 
     /// Add a new SelectStatement to the given migration, returning the index of the leaf MIR node
     /// that was added
+    ///
+    /// The statement's relations resolve in `catalog`.
     #[allow(clippy::too_many_arguments)]
     fn select_query_to_mir(
         &mut self,
         query_name: Relation,
+        catalog: Option<&SqlIdentifier>,
         stmt: &mut SelectStatement,
         search_path: &[SqlIdentifier],
         mut invalidating_tables: Option<&mut Vec<Relation>>,
@@ -1366,6 +1377,7 @@ impl SqlIncorporator {
         loop {
             let compile_res = self.select_query_to_mir_inner(
                 &query_name,
+                catalog,
                 stmt,
                 search_path,
                 invalidating_tables.is_some().then_some(&tables),
@@ -1385,7 +1397,7 @@ impl SqlIncorporator {
                         .table_not_found_cause()
                         .map(|(name, schema)| {
                             Relation::new(schema.map(Into::into), name.into())
-                                .with_catalog(query_name.catalog.clone())
+                                .with_catalog(catalog.cloned())
                         })
                         .and_then(|rel| self.views.get(&rel))
                         .filter(|view| !view.compiled)
@@ -1415,6 +1427,7 @@ impl SqlIncorporator {
     fn select_query_to_mir_inner(
         &mut self,
         query_name: &Relation,
+        catalog: Option<&SqlIdentifier>,
         stmt: &mut SelectStatement,
         search_path: &[SqlIdentifier],
         invalidating_tables: Option<&RefCell<Vec<Relation>>>,
@@ -1426,7 +1439,7 @@ impl SqlIncorporator {
         let table_alias_rewrites = RefCell::new(Vec::new());
         *stmt = self.rewrite(
             stmt.clone(),
-            query_name.catalog.as_ref(),
+            catalog,
             Some(&query_name.name),
             search_path,
             mig.dialect,
@@ -1452,6 +1465,7 @@ impl SqlIncorporator {
                     };
                     let subquery_leaf = self.select_query_to_mir(
                         query_name.clone(),
+                        catalog,
                         &mut query,
                         &[], /* Don't need a schema search path since we're only resolving
                               * one (already qualified) table */
@@ -1505,6 +1519,7 @@ impl SqlIncorporator {
             )?,
             SelectSpecification::Simple(stmt) => self.select_query_to_mir(
                 name.clone(),
+                name.catalog.as_ref(),
                 stmt,
                 &schema_search_path,
                 None,

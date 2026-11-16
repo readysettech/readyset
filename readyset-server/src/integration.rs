@@ -3754,6 +3754,7 @@ async fn finkelstein1982_queries() {
                         readyset_sql::ast::TrxCachePolicy::Never,
                         None,
                         &[],
+                        None,
                         mig,
                     )
                     .unwrap();
@@ -11032,7 +11033,7 @@ async fn view_resolves_in_its_catalog() {
     )
     .unwrap();
     v2.name.catalog = db2.clone();
-    let q = Relation::from("q").with_catalog(db2.clone());
+    let search_path: Vec<ast::SqlIdentifier> = vec!["public".into()];
     let changes = vec![
         Change::CreateTable {
             statement: url_t,
@@ -11044,22 +11045,29 @@ async fn view_resolves_in_its_catalog() {
         },
         Change::CreateView(v1),
         Change::CreateView(v2),
-        Change::create_cache(
-            q.clone(),
-            parse_select(SqlDialect::PostgreSQL, "SELECT x FROM v2").unwrap(),
-            ast::TrxCachePolicy::Never,
-            None,
-            None,
-        ),
     ];
-    eventually! {
-        g.extend_recipe(
-            ChangeList::from_changes(changes.clone(), Dialect::DEFAULT_POSTGRESQL)
-                .with_schema_search_path(vec!["public".into()]),
-        )
-        .await
-        .is_ok()
-    }
+    g.extend_recipe(
+        ChangeList::from_changes(changes, Dialect::DEFAULT_POSTGRESQL)
+            .with_schema_search_path(search_path.clone()),
+    )
+    .await
+    .unwrap();
+
+    let q = Relation::from("q").with_catalog(db2.clone());
+    let cache = Change::create_cache(
+        q.clone(),
+        parse_select(SqlDialect::PostgreSQL, "SELECT x FROM v2").unwrap(),
+        ast::TrxCachePolicy::Never,
+        None,
+        None,
+    );
+    g.extend_recipe(
+        ChangeList::from_change(cache, Dialect::DEFAULT_POSTGRESQL)
+            .with_schema_search_path(search_path)
+            .with_catalog(db2.clone()),
+    )
+    .await
+    .unwrap();
 
     let mut url_t = g.table(table.clone()).await.unwrap();
     url_t.insert(vec![DfValue::from(1)]).await.unwrap();
@@ -11073,6 +11081,72 @@ async fn view_resolves_in_its_catalog() {
         .unwrap()
         .into_vec();
     assert_eq!(res, vec![vec![DfValue::from(2)]]);
+
+    shutdown_tx.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cache_resolves_in_changelist_catalog() {
+    let (mut g, shutdown_tx) = start_simple_unsharded("cache_resolves_in_changelist_catalog").await;
+    let db2 = Some(ast::SqlIdentifier::from("db2"));
+    let table = Relation::new(Some("public".into()), "t".into());
+    let search_path: Vec<ast::SqlIdentifier> = vec!["public".into()];
+
+    let url_t =
+        parse_create_table(SqlDialect::PostgreSQL, "CREATE TABLE public.t (x int)").unwrap();
+    let mut db2_t = url_t.clone();
+    db2_t.table.catalog = db2.clone();
+    let tables = vec![
+        Change::CreateTable {
+            statement: url_t,
+            pg_meta: None,
+        },
+        Change::CreateTable {
+            statement: db2_t,
+            pg_meta: None,
+        },
+    ];
+    g.extend_recipe(ChangeList::from_changes(
+        tables,
+        Dialect::DEFAULT_POSTGRESQL,
+    ))
+    .await
+    .unwrap();
+
+    // The same statement in two catalogs gives two caches.
+    for (name, catalog) in [("q", None), ("q_db2", db2.clone())] {
+        let cache = Change::create_cache(
+            name,
+            parse_select(SqlDialect::PostgreSQL, "SELECT x FROM t").unwrap(),
+            ast::TrxCachePolicy::Never,
+            None,
+            None,
+        );
+        g.extend_recipe(
+            ChangeList::from_change(cache, Dialect::DEFAULT_POSTGRESQL)
+                .with_schema_search_path(search_path.clone())
+                .with_catalog(catalog),
+        )
+        .await
+        .unwrap();
+    }
+
+    let mut url_t = g.table(table.clone()).await.unwrap();
+    url_t.insert(vec![DfValue::from(1)]).await.unwrap();
+    let mut db2_t = g.table(table.with_catalog(db2)).await.unwrap();
+    db2_t.insert(vec![DfValue::from(2)]).await.unwrap();
+
+    for (name, expected) in [("q", 1), ("q_db2", 2)] {
+        let mut q = g.view(name).await.unwrap().into_reader_handle().unwrap();
+        eventually!(run_test: {
+            q.lookup(&[0.into()], Dialect::DEFAULT_POSTGRESQL)
+                .await
+                .unwrap()
+                .into_vec()
+        }, then_assert: |res| {
+            assert_eq!(res, vec![vec![DfValue::from(expected)]]);
+        });
+    }
 
     shutdown_tx.shutdown().await;
 }

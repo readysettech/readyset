@@ -1145,7 +1145,8 @@ impl NoriaConnector {
             ),
             self.dialect,
         )
-        .with_schema_search_path(deep.schema_search_path.clone());
+        .with_schema_search_path(deep.schema_search_path.clone())
+        .with_catalog(self.upstream_database.clone());
 
         if concurrently {
             let id = noria_await!(self.inner, self.inner.noria.extend_recipe_async(changelist))?;
@@ -1181,7 +1182,8 @@ impl NoriaConnector {
             ),
             self.dialect,
         )
-        .with_schema_search_path(req.schema_search_path.clone());
+        .with_schema_search_path(req.schema_search_path.clone())
+        .with_catalog(self.upstream_database.clone());
 
         noria_await!(self.inner, self.inner.noria.dry_run(changelist)).map(|_| ())
     }
@@ -1235,7 +1237,8 @@ impl NoriaConnector {
                         ),
                         self.dialect,
                     )
-                    .with_schema_search_path(search_path);
+                    .with_schema_search_path(search_path)
+                    .with_catalog(self.upstream_database.clone());
 
                     if let Err(error) =
                         noria_await!(self.inner, self.inner.noria.extend_recipe(changelist))
