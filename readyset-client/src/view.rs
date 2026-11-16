@@ -66,7 +66,7 @@ pub type PlaceholderIdx = usize;
 /// This structure is not used *directly* by any of the methods that actually create views in the
 /// graph, but is used throughout the codebase as a uniquely identifiable stand-in for a
 /// yet-to-be-created view
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ViewCreateRequest {
     /// The query itself, as provided by the user
     pub statement: SelectStatement,
@@ -76,6 +76,23 @@ pub struct ViewCreateRequest {
     /// This is actually passed as [`recipe::changelist::ChangeList::schema_search_path`] when
     /// views are created.
     pub schema_search_path: Vec<SqlIdentifier>,
+
+    /// The catalog the query resolves in.
+    pub catalog: Option<SqlIdentifier>,
+}
+
+/// Hash `catalog` only when it is set, so requests with no catalog keep their [`QueryId`].
+impl Hash for ViewCreateRequest {
+    fn hash<H>(&self, state: &mut H)
+    where
+        H: Hasher,
+    {
+        self.statement.hash(state);
+        self.schema_search_path.hash(state);
+        if let Some(catalog) = &self.catalog {
+            catalog.hash(state);
+        }
+    }
 }
 
 impl ViewCreateRequest {
@@ -84,16 +101,26 @@ impl ViewCreateRequest {
         Self {
             statement,
             schema_search_path,
+            catalog: None,
         }
     }
 
-    /// Anonymize the statement and schema_search_path of the ViewCreateRequest in place
+    /// Set the catalog the query resolves in.
+    pub fn with_catalog(mut self, catalog: Option<SqlIdentifier>) -> Self {
+        self.catalog = catalog;
+        self
+    }
+
+    /// Anonymize the statement, schema_search_path and catalog of the ViewCreateRequest
     pub fn to_anonymized_string(&self) -> String {
         let mut anon = self.clone();
         let mut anonymizer = Anonymizer::new();
         anon.statement.anonymize(&mut anonymizer);
         for id in anon.schema_search_path.iter_mut() {
             id.anonymize(&mut anonymizer);
+        }
+        if let Some(catalog) = anon.catalog.as_mut() {
+            catalog.anonymize(&mut anonymizer);
         }
 
         format!("{anon:?}")

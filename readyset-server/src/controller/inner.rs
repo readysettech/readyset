@@ -562,7 +562,11 @@ impl Leader {
     fn log_incoming_create_cache_stmts(&self, changelist: &ChangeList) {
         changelist.changes().for_each(|c| {
             if let Change::CreateCache(cc) = c {
-                let query_id = QueryId::from_select(&cc.statement, &changelist.schema_search_path);
+                let query_id = QueryId::from_select(
+                    &cc.statement,
+                    &changelist.schema_search_path,
+                    changelist.catalog.as_ref(),
+                );
                 info!(
                     query_id = %query_id,
                     name = cc.name.as_ref().map(|n| n.display_unquoted().to_string()),

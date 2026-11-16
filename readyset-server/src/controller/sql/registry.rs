@@ -747,7 +747,7 @@ mod tests {
             trx_cache_policy: TrxCachePolicy::Never,
             cache_type: Some(CacheType::Deep),
             policy: None,
-            query_id: QueryId::from_select(&statement, &[]),
+            query_id: QueryId::from_select(&statement, &[], None),
             statement,
             topk_buffer_multiplier: None,
         }
@@ -1150,7 +1150,7 @@ mod tests {
             assert!(registry
                 .add_query(RecipeExpr::Cache {
                     name: "foo".into(),
-                    query_id: QueryId::from_select(&statement, &[]),
+                    query_id: QueryId::from_select(&statement, &[], None),
                     statement: statement.clone(),
                     trx_cache_policy: TrxCachePolicy::Never,
                     cache_type: Some(CacheType::Deep),

@@ -710,10 +710,7 @@ fn inline_literal_cache_for(
         return None;
     }
     query_status_cache
-        .match_inline_literal_cache(
-            &QueryId::from_select(&shape.statement, &shape.schema_search_path),
-            read_params.slots(),
-        )
+        .match_inline_literal_cache(&QueryId::from(shape), read_params.slots())
         .map(|(request, cache_params, lookup)| {
             (
                 Arc::unwrap_or_clone(request),

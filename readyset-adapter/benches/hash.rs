@@ -13,10 +13,10 @@ fn hash_benchmarks(c: &mut Criterion) {
     let queries = QUERY_CORPUS
         .iter()
         .map(|q| {
-            Query::Parsed(Arc::new(ViewCreateRequest {
-                statement: parse_select(readyset_sql::Dialect::MySQL, q).unwrap(),
-                schema_search_path: vec!["public".into()],
-            }))
+            Query::Parsed(Arc::new(ViewCreateRequest::new(
+                parse_select(readyset_sql::Dialect::MySQL, q).unwrap(),
+                vec!["public".into()],
+            )))
         })
         .collect::<Vec<Query>>();
 

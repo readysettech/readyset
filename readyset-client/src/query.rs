@@ -39,8 +39,17 @@ use crate::{PlaceholderIdx, ShallowViewRequest, ViewCreateRequest};
 pub struct QueryId(u64);
 
 impl QueryId {
-    pub fn from_select(stmt: &SelectStatement, schema_search_path: &[SqlIdentifier]) -> Self {
-        QueryId(hash(&(stmt, schema_search_path)))
+    /// Return the id of `stmt`, which equals that of a [`ViewCreateRequest`] with the same
+    /// statement, search path and catalog.
+    pub fn from_select(
+        stmt: &SelectStatement,
+        schema_search_path: &[SqlIdentifier],
+        catalog: Option<&SqlIdentifier>,
+    ) -> Self {
+        match catalog {
+            Some(catalog) => QueryId(hash(&(stmt, schema_search_path, catalog))),
+            None => QueryId(hash(&(stmt, schema_search_path))),
+        }
     }
 
     pub fn from_unparsed_select<T>(unparsed_select: T) -> Self
@@ -769,13 +778,34 @@ mod tests {
                 readyset_sql_parsing::parse_select(readyset_sql::Dialect::PostgreSQL, sql).unwrap();
             let path: Vec<SqlIdentifier> = path.iter().map(|&s| s.into()).collect();
             assert_eq!(
-                QueryId::from_select(&stmt, &path).to_string(),
+                QueryId::from_select(&stmt, &path, None).to_string(),
                 expected,
                 "{sql}"
             );
             let request = ViewCreateRequest::new(stmt, path);
             assert_eq!(QueryId::from(&request).to_string(), expected, "{sql}");
         }
+    }
+
+    /// A request in another catalog gets its own `QueryId`, which `from_select` also gives.
+    #[test]
+    fn deep_query_id_includes_catalog() {
+        let stmt = readyset_sql_parsing::parse_select(
+            readyset_sql::Dialect::PostgreSQL,
+            "SELECT a FROM public.t WHERE b = $1",
+        )
+        .unwrap();
+        let path: Vec<SqlIdentifier> = vec!["public".into()];
+        let catalog: SqlIdentifier = "db2".into();
+        let request = ViewCreateRequest::new(stmt.clone(), path.clone());
+        let in_db2 = request.clone().with_catalog(Some(catalog.clone()));
+
+        assert_ne!(request, in_db2);
+        assert_ne!(QueryId::from(&request), QueryId::from(&in_db2));
+        assert_eq!(
+            QueryId::from(&in_db2),
+            QueryId::from_select(&stmt, &path, Some(&catalog))
+        );
     }
 
     /// The same statement resolved in two catalogs gets two `QueryId`s.
@@ -800,8 +830,8 @@ mod tests {
         });
 
         assert_ne!(
-            QueryId::from_select(&url_db, &path),
-            QueryId::from_select(&db2, &path)
+            QueryId::from_select(&url_db, &path, None),
+            QueryId::from_select(&db2, &path, None)
         );
         assert_ne!(
             QueryId::from(&ViewCreateRequest::new(url_db, path.clone())),

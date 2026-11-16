@@ -684,6 +684,7 @@ where
                         event.query_id = Some(QueryId::from_select(
                             stmt,
                             connectors.noria.schema_search_path(),
+                            connectors.noria.upstream_database(),
                         ));
                     }
 
@@ -733,7 +734,8 @@ where
                 }
 
                 let view_request =
-                    ViewCreateRequest::new(stmt, connectors.noria.schema_search_path().to_owned());
+                    ViewCreateRequest::new(stmt, connectors.noria.schema_search_path().to_owned())
+                        .with_catalog(connectors.noria.upstream_database().cloned());
 
                 if let Some(QueryLogMode::Verbose) = state.query_log_mode {
                     event.query = Some(Arc::new(SqlQuery::Select(view_request.statement.clone())));

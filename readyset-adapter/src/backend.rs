@@ -2925,7 +2925,7 @@ pub(crate) fn inline_literal_cache_form<C: AdapterRewriteContext + Copy>(
         // produces on its own, so it needs no entry to be reached through.
         (canonical.slots().inline_positions() > 0).then(|| {
             (
-                QueryId::from_select(&shape, &search_path),
+                QueryId::from_select(&shape, &search_path, context.catalog()),
                 canonical.slots().clone(),
             )
         })
@@ -2933,7 +2933,8 @@ pub(crate) fn inline_literal_cache_form<C: AdapterRewriteContext + Copy>(
 
     let mut form = stmt.clone();
     let params = adapter_rewrites::rewrite_query(&mut form, rewrite_params, context)?;
-    let request = ViewCreateRequest::new(form, search_path);
+    let request =
+        ViewCreateRequest::new(form, search_path).with_catalog(context.catalog().cloned());
     let registration = shape.map(|(shape, slots)| InlineLiteralRegistration {
         shape,
         slots,

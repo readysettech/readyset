@@ -26,6 +26,7 @@ use readyset_sql::ast::{
     CacheType, DiscardObject, LimitClause, ReadysetHintDirective, SelectStatement, SetStatement,
     SqlIdentifier, SqlQuery, TrxCachePolicy,
 };
+use readyset_sql_passes::ResolveSchemasContext;
 use readyset_sql_passes::adapter_rewrites::{self, DfQueryParameters, ShallowQueryParameters};
 use readyset_util::SizeOf;
 use readyset_util::redacted::Sensitive;
@@ -669,7 +670,8 @@ where
         let mut view_request = ViewCreateRequest::new(
             rewritten.clone(),
             self.connectors.noria.schema_search_path().to_owned(),
-        );
+        )
+        .with_catalog(rewrite_context.catalog().cloned());
         let params = match adapter_rewrites::rewrite_for_readyset(
             &mut rewritten,
             rewrite_params,
@@ -695,13 +697,13 @@ where
                 let mut stripped = rewritten.clone();
                 stripped.limit_clause = LimitClause::default();
                 PreparedShape {
-                    shape: QueryId::from_select(&stripped, search_path),
+                    shape: QueryId::from_select(&stripped, search_path, rewrite_context.catalog()),
                     params: params.clone().paginating_in_adapter(),
                     caches: Vec::new(),
                 }
             });
         let own = PreparedShape {
-            shape: QueryId::from_select(&rewritten, search_path),
+            shape: QueryId::from_select(&rewritten, search_path, rewrite_context.catalog()),
             params,
             caches: Vec::new(),
         };
@@ -828,7 +830,8 @@ where
                 let view_request = ViewCreateRequest::new(
                     stmt.clone(),
                     self.connectors.noria.schema_search_path().to_owned(),
-                );
+                )
+                .with_catalog(self.connectors.noria.upstream_database().cloned());
                 PrepareMeta::Select(PrepareSelectMeta {
                     stmt,
                     view_request,
@@ -1355,7 +1358,8 @@ where
                     rewrite_context,
                 )?;
                 let mut view_request =
-                    ViewCreateRequest::new(statement, rewrite_context.search_path().to_vec());
+                    ViewCreateRequest::new(statement, rewrite_context.search_path().to_vec())
+                        .with_catalog(rewrite_context.catalog().cloned());
                 let (_, params) = rewrite_for_cache(
                     &mut view_request,
                     rewrite_params,

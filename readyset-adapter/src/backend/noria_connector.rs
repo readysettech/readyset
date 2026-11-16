@@ -28,6 +28,7 @@ use readyset_sql::ast::{
     TrxCachePolicy, UnaryOperator, UpdateStatement,
 };
 use readyset_sql::{DialectDisplay, TryFromDialect as _, TryIntoDialect as _};
+use readyset_sql_passes::ResolveSchemasContext;
 use readyset_sql_passes::adapter_rewrites::{AdapterRewriteParams, DfQueryParameters};
 use readyset_util::redacted::Sensitive;
 use readyset_util::shared_cache::{self, LocalCache};
@@ -1146,7 +1147,7 @@ impl NoriaConnector {
             self.dialect,
         )
         .with_schema_search_path(deep.schema_search_path.clone())
-        .with_catalog(self.upstream_database.clone());
+        .with_catalog(deep.catalog.clone());
 
         if concurrently {
             let id = noria_await!(self.inner, self.inner.noria.extend_recipe_async(changelist))?;
@@ -1183,7 +1184,7 @@ impl NoriaConnector {
             self.dialect,
         )
         .with_schema_search_path(req.schema_search_path.clone())
-        .with_catalog(self.upstream_database.clone());
+        .with_catalog(req.catalog.clone());
 
         noria_await!(self.inner, self.inner.noria.dry_run(changelist)).map(|_| ())
     }
@@ -1196,11 +1197,13 @@ impl NoriaConnector {
         is_prepared: bool,
         create_if_not_exist: bool,
         override_schema_search_path: Option<Vec<SqlIdentifier>>,
+        catalog: Option<SqlIdentifier>,
         schema_generation: SchemaGeneration,
     ) -> ReadySetResult<Relation> {
         let search_path =
             override_schema_search_path.unwrap_or_else(|| self.schema_search_path().to_vec());
-        let view_request = ViewCreateRequest::new(q.clone(), search_path.clone());
+        let view_request =
+            ViewCreateRequest::new(q.clone(), search_path.clone()).with_catalog(catalog.clone());
         self.view_name_cache
             .get_mut_or_try_insert_with(&view_request, shared_cache::InsertMode::Shared, async {
                 if create_if_not_exist {
@@ -1208,7 +1211,7 @@ impl NoriaConnector {
                     // the fly. Even if a view already does exist for the given query we still want
                     // to send over a `CreateCache` change to ensure that new invalidating tables
                     // are being created if the schema search path has changed
-                    let qname: Relation = QueryId::from_select(q, search_path.as_slice()).into();
+                    let qname: Relation = QueryId::from(&view_request).into();
                     if is_prepared {
                         info!(
                             query = %Sensitive(&q.display(self.parse_dialect)),
@@ -1238,7 +1241,7 @@ impl NoriaConnector {
                         self.dialect,
                     )
                     .with_schema_search_path(search_path)
-                    .with_catalog(self.upstream_database.clone());
+                    .with_catalog(catalog);
 
                     if let Err(error) =
                         noria_await!(self.inner, self.inner.noria.extend_recipe(changelist))
@@ -1582,6 +1585,7 @@ impl NoriaConnector {
                 true,
                 create_if_not_exist,
                 Some(rewrite_context.search_path().to_vec()),
+                rewrite_context.catalog().cloned(),
                 rewrite_context.schema_generation(),
             )
             .await?;
@@ -1689,6 +1693,7 @@ impl NoriaConnector {
                         false,
                         create_if_missing,
                         None,
+                        self.upstream_database.clone(),
                         schema_generation,
                     )
                     .await?;
@@ -1787,6 +1792,7 @@ impl NoriaConnector {
                 is_prepared,
                 create_if_not_exists,
                 override_schema_search_path,
+                self.upstream_database.clone(),
                 schema_generation,
             )
             .await?;

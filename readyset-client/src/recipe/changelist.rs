@@ -612,10 +612,13 @@ impl Change {
                 let name = name
                     .or_else(|| ddl_req.cache_name.clone())
                     .unwrap_or_else(|| {
-                        QueryId::from(&ViewCreateRequest::new(
-                            statement.as_ref().clone(),
-                            ddl_req.schema_search_path.clone(),
-                        ))
+                        QueryId::from(
+                            &ViewCreateRequest::new(
+                                statement.as_ref().clone(),
+                                ddl_req.schema_search_path.clone(),
+                            )
+                            .with_catalog(ddl_req.database.clone()),
+                        )
                         .into()
                     });
 

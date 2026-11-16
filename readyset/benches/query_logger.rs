@@ -30,7 +30,7 @@ fn create_event(
             _ => panic!("Error parsing query"),
         };
         let query_id = if with_query_id {
-            Some(QueryId::from_select(&query, &schema_search_path))
+            Some(QueryId::from_select(&query, &schema_search_path, None))
         } else {
             None
         };

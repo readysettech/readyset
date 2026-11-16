@@ -2735,7 +2735,7 @@ mod tests {
     /// one that keeps them.
     fn register(cache: &QueryStatusCache, name: &str, query: &str) -> QueryId {
         let (shape_stmt, canonical) = rewrite(query, true);
-        let shape = QueryId::from_select(&shape_stmt, &[]);
+        let shape = QueryId::from_select(&shape_stmt, &[], None);
         assert!(
             canonical.slots().inline_positions() > 0,
             "{query} keeps no literal inline, so it would need no entry"
@@ -2889,7 +2889,8 @@ mod tests {
     fn an_execute_over_a_shape_holding_no_cache_asks_for_no_values() {
         let cache = QueryStatusCache::new();
         register(&cache, "kept", "SELECT v FROM t WHERE a = 1");
-        let other = QueryId::from_select(&rewrite("SELECT v FROM u WHERE a = 1", true).0, &[]);
+        let other =
+            QueryId::from_select(&rewrite("SELECT v FROM u WHERE a = 1", true).0, &[], None);
         let read = read_slots("SELECT v FROM u WHERE a = ?");
         let asked = std::cell::Cell::new(false);
         assert!(
@@ -3203,7 +3204,7 @@ mod tests {
                 cache
                     .register_inline_literal_cache(
                         InlineLiteralRegistration {
-                            shape: QueryId::from_select(&shape, &[]),
+                            shape: QueryId::from_select(&shape, &[], None),
                             slots: canonical.slots().clone(),
                             request: ViewCreateRequest::new(form.clone(), vec![]),
                             params: params.clone(),

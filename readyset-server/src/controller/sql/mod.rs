@@ -720,7 +720,7 @@ impl SqlIncorporator {
                 unsupported!("TOPK_BUFFER_MULTIPLIER requires a query with LIMIT and no OFFSET");
             }
         }
-        let query_id = QueryId::from_select(&stmt, schema_search_path);
+        let query_id = QueryId::from_select(&stmt, schema_search_path, catalog.as_ref());
 
         // Make a copy of our current state, and first perform modifications on it.  If the cache
         // is successfully created, we update our own state with this working copy.  If instead we
