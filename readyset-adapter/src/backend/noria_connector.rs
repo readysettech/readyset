@@ -1016,6 +1016,9 @@ impl NoriaConnector {
         &mut self,
         table: &mut Relation,
     ) -> ReadySetResult<QueryResult<'static>> {
+        if table.catalog.is_some() {
+            unsupported!("database in table name");
+        }
         if table.schema.is_none() {
             let schema = self.schema_search_path().to_vec();
             table.schema = schema.first().cloned();
@@ -1037,6 +1040,9 @@ impl NoriaConnector {
         tables: &mut [Relation],
     ) -> ReadySetResult<QueryResult<'static>> {
         for table in tables.iter_mut() {
+            if table.catalog.is_some() {
+                unsupported!("database in table name");
+            }
             if table.schema.is_none() {
                 let schema = self.schema_search_path().to_vec();
                 table.schema = schema.first().cloned();

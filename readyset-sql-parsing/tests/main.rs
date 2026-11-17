@@ -19,6 +19,7 @@ mod parity;
 mod replication_channel;
 mod roundtrip;
 mod shallow_allowlist;
+mod three_part_names;
 mod unsigned_numeric;
 mod unsupported;
 mod zerofill;

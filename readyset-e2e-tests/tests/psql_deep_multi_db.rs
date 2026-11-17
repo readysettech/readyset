@@ -1,6 +1,8 @@
-use std::mem;
 use std::time::Duration;
+use std::{assert_matches, mem};
 
+use readyset_adapter::query_status_cache::MigrationStyle;
+use readyset_client_metrics::QueryDestination;
 use readyset_client_test_helpers::psql_helpers::{self, PostgreSQLAdapter};
 use readyset_client_test_helpers::{Adapter, TestBuilder, derive_test_name};
 use readyset_server::Handle;
@@ -91,6 +93,77 @@ async fn replicates_each_database() {
     *builder = mem::take(builder).replication_catalogs(Vec::new());
     let (_rs_opts, mut handle, shutdown_tx) = shutdown_tx.restart(handle).await;
     assert_eq!(channel_catalogs(&mut handle).await, expected);
+
+    shutdown_tx.shutdown().await;
+}
+
+/// Wait until `query` on `conn` reads `expected` from a deep cache.
+async fn wait_for_cache_read(conn: &Client, query: &str, expected: &str) {
+    eventually!(attempts: 60, sleep: Duration::from_millis(500), run_test: {
+        let value = match conn.simple_query(query).await.unwrap().into_iter().next() {
+            Some(SimpleQueryMessage::Row(row)) => row.get(0).map(String::from),
+            _ => None,
+        };
+        (value, psql_helpers::last_query_info(conn).await)
+    }, then_assert: |(value, info)| {
+        assert_matches!(info.destination, QueryDestination::Readyset(_), "{info:?}");
+        assert_eq!(value.as_deref(), Some(expected));
+    });
+}
+
+/// A name with the session's database resolves like a name without it, and a name with another
+/// database is an error.
+#[tokio::test(flavor = "multi_thread")]
+#[tags(serial)]
+#[upstream(postgres)]
+async fn three_part_name_on_url_database() {
+    readyset_tracing::init_test_logging();
+
+    let url_db = derive_test_name();
+    PostgreSQLAdapter::recreate_database(&url_db).await;
+    create_table(&url_db).await;
+
+    let (rs_opts, handle, shutdown_tx) = TestBuilder::default()
+        .recreate_database(false)
+        .replicate_db(&url_db)
+        .fallback(true)
+        .migration_style(MigrationStyle::Explicit)
+        // Only sqlparser parses three-part names.
+        .parsing_preset(ParsingPreset::for_prod())
+        .build::<PostgreSQLAdapter>()
+        .await;
+    let rs = connect(&rs_opts, &url_db).await;
+
+    let create = format!("CREATE CACHE FROM SELECT b FROM {url_db}.public.t WHERE a = $1");
+    eventually!(rs.simple_query(&create).await.is_ok());
+    let three_part = format!("SELECT b FROM {url_db}.public.t WHERE a = 1");
+    wait_for_cache_read(&rs, &three_part, "1").await;
+    wait_for_cache_read(&rs, "SELECT b FROM public.t WHERE a = 1", "1").await;
+
+    let other_db = format!("{url_db}_other");
+    let create = format!("CREATE CACHE FROM SELECT b FROM {other_db}.public.t WHERE a = $1");
+    let select = format!("SELECT b FROM {other_db}.public.t WHERE a = 1");
+    for statement in [create, select] {
+        let error = rs.simple_query(&statement).await.unwrap_err();
+        let message = error.as_db_error().map(|e| e.message());
+        assert!(
+            message.is_some_and(|m| m.contains("cross-database")),
+            "{statement}: {error:?}"
+        );
+    }
+
+    for statement in [
+        format!("ALTER READYSET ADD TABLES {url_db}.public.t"),
+        format!("ALTER READYSET RESNAPSHOT TABLE {url_db}.public.t"),
+    ] {
+        assert!(rs.simple_query(&statement).await.is_err(), "{statement}");
+    }
+
+    // The controller recreates the cache from its statement, which has the three-part name.
+    drop(rs);
+    let (rs_opts, _handle, shutdown_tx) = shutdown_tx.restart(handle).await;
+    let rs = connect(&rs_opts, &url_db).await;
+    wait_for_cache_read(&rs, &three_part, "1").await;
 
     shutdown_tx.shutdown().await;
 }

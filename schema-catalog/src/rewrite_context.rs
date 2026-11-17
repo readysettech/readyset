@@ -214,6 +214,7 @@ impl ImpliedTablesContext for RewriteContext {
 mod tests {
     use std::collections::{HashMap, HashSet};
 
+    use readyset_sql::ast::SelectStatement;
     use readyset_sql_parsing::{ParsingPreset, parse_select_with_config};
     use readyset_sql_passes::{ResolveSchemas, StarExpansion};
 
@@ -367,6 +368,36 @@ mod tests {
 
         let without_url_database = two_database_ctx(None);
         without_url_database.catalog_for_database(&db1).unwrap_err();
+    }
+
+    fn resolve(ctx: &RewriteContext, sql: &str) -> ReadySetResult<SelectStatement> {
+        let mut q = parse_select_with_config(
+            ParsingPreset::OnlySqlparser,
+            readyset_sql::Dialect::PostgreSQL,
+            sql,
+        )
+        .expect("query parses");
+        q.resolve_schemas(ctx)?;
+        Ok(q)
+    }
+
+    #[test]
+    fn three_part_name_resolves_like_two_part_name() {
+        let on_url_database = two_database_ctx(None).with_url_database(Some("db1".into()));
+        assert_eq!(
+            resolve(&on_url_database, "SELECT db1.public.t.a FROM db1.public.t").unwrap(),
+            resolve(&on_url_database, "SELECT public.t.a FROM public.t").unwrap()
+        );
+        resolve(&on_url_database, "SELECT * FROM db2.public.t").unwrap_err();
+
+        let on_db2 = two_database_ctx(Some("db2")).with_url_database(Some("db1".into()));
+        assert_eq!(
+            resolve(&on_db2, "SELECT db2.public.t.b FROM db2.public.t").unwrap(),
+            resolve(&on_db2, "SELECT public.t.b FROM public.t").unwrap()
+        );
+        resolve(&on_db2, "SELECT * FROM db1.public.t").unwrap_err();
+
+        resolve(&two_database_ctx(None), "SELECT * FROM db1.public.t").unwrap_err();
     }
 
     #[test]

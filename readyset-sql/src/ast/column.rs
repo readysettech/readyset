@@ -52,10 +52,17 @@ impl FromDialect<Vec<sqlparser::ast::Ident>> for Column {
         let name: SqlIdentifier = value.pop().unwrap().into_dialect(dialect);
         let table = if let Some(table) = value.pop() {
             if let Some(schema) = value.pop() {
-                Some(Relation::new(
-                    Some(schema.into_dialect(dialect)),
-                    table.into_dialect(dialect),
-                ))
+                let catalog = match dialect {
+                    Dialect::PostgreSQL => value.pop().map(|catalog| catalog.into_dialect(dialect)),
+                    Dialect::MySQL => None,
+                };
+                Some(
+                    Relation::new(
+                        Some(schema.into_dialect(dialect)),
+                        table.into_dialect(dialect),
+                    )
+                    .with_catalog(catalog),
+                )
             } else {
                 Some(Relation::new(None, table.into_dialect(dialect)))
             }

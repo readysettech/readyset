@@ -86,21 +86,25 @@ impl TryFromDialect<sqlparser::ast::ObjectName> for Relation {
         dialect: Dialect,
     ) -> Result<Self, AstConversionError> {
         use sqlparser::ast::ObjectNamePart;
-        if value.0.len() > 2 {
-            unsupported!("relation name with more than two parts: {value}")?;
+        match (dialect, value.0.len()) {
+            (Dialect::PostgreSQL, 4..) => {
+                unsupported!("relation name with more than three parts: {value}")?
+            }
+            (Dialect::MySQL, 3..) => {
+                unsupported!("relation name with more than two parts: {value}")?
+            }
+            _ => {}
         }
-        let mut identifiers = value.0.into_iter().map(|part| match part {
+        let mut identifiers = value.0.into_iter().rev().map(|part| match part {
             ObjectNamePart::Identifier(ident) => Ok(ident.into_dialect(dialect)),
             ObjectNamePart::Function(_) => unsupported!("identifier constructor in relation name"),
         });
-        let first = identifiers
+        let name = identifiers
             .next()
             .ok_or_else(|| failed_err!("Expected at least one identifier in relation name"))??;
-        match identifiers.next() {
-            Some(Ok(second)) => Ok(Self::new(Some(first), second)),
-            Some(Err(err)) => Err(err),
-            None => Ok(Self::new(None, first)),
-        }
+        let schema = identifiers.next().transpose()?;
+        let catalog = identifiers.next().transpose()?;
+        Ok(Self::new(schema, name).with_catalog(catalog))
     }
 }
 
@@ -522,6 +526,7 @@ mod tests {
     use sqlparser::ast::{Ident, ObjectName};
 
     use super::*;
+    use crate::FromDialect;
 
     fn object_name(parts: &[&str]) -> ObjectName {
         let idents: Vec<_> = parts.iter().map(|part| Ident::new(*part)).collect();
@@ -569,11 +574,45 @@ mod tests {
     }
 
     #[test]
-    fn relation_from_three_part_object_name_is_unsupported() {
-        let result = Relation::try_from_dialect(object_name(&["d", "s", "t"]), Dialect::PostgreSQL);
+    fn relation_from_three_part_object_name() {
+        let relation =
+            Relation::try_from_dialect(object_name(&["d", "s", "t"]), Dialect::PostgreSQL);
+        assert_eq!(
+            relation.unwrap(),
+            Relation::new(Some("s".into()), "t".into()).with_catalog(Some("d".into()))
+        );
+
+        let result = Relation::try_from_dialect(object_name(&["d", "s", "t"]), Dialect::MySQL);
         assert_matches!(
             result,
             Err(AstConversionError::Unsupported(msg)) if msg.contains("more than two parts")
+        );
+    }
+
+    #[test]
+    fn relation_from_four_part_object_name_is_unsupported() {
+        let result =
+            Relation::try_from_dialect(object_name(&["a", "d", "s", "t"]), Dialect::PostgreSQL);
+        assert_matches!(
+            result,
+            Err(AstConversionError::Unsupported(msg)) if msg.contains("more than three parts")
+        );
+    }
+
+    #[test]
+    fn column_from_four_part_name() {
+        let idents = ["d", "s", "t", "c"].map(Ident::new).to_vec();
+        let column = Column::from_dialect(idents.clone(), Dialect::PostgreSQL);
+        assert_eq!(column.name, "c");
+        assert_eq!(
+            column.table,
+            Some(Relation::new(Some("s".into()), "t".into()).with_catalog(Some("d".into())))
+        );
+
+        let column = Column::from_dialect(idents, Dialect::MySQL);
+        assert_eq!(
+            column.table,
+            Some(Relation::new(Some("s".into()), "t".into()))
         );
     }
 }

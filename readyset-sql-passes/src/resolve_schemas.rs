@@ -449,7 +449,7 @@ mod tests {
 
     use readyset_sql::analysis::visit::{self, Visitor};
     use readyset_sql::{Dialect, DialectDisplay};
-    use readyset_sql_parsing::parse_create_table;
+    use readyset_sql_parsing::{ParsingPreset, parse_create_table, parse_select_with_config};
 
     use super::*;
     use crate::SetCatalog;
@@ -461,6 +461,8 @@ mod tests {
         custom_types: HashMap<SqlIdentifier, HashSet<SqlIdentifier>>,
         invalidating_tables: RefCell<Vec<Relation>>,
         catalog: Option<SqlIdentifier>,
+        /// The only database that relations can be written with, if set.
+        database: Option<SqlIdentifier>,
     }
 
     impl TestRewriteContext {
@@ -475,6 +477,7 @@ mod tests {
                 custom_types,
                 invalidating_tables: RefCell::new(Vec::new()),
                 catalog: None,
+                database: None,
             }
         }
     }
@@ -510,6 +513,17 @@ mod tests {
 
         fn catalog(&self) -> Option<&SqlIdentifier> {
             self.catalog.as_ref()
+        }
+
+        fn catalog_for_database(
+            &self,
+            database: &SqlIdentifier,
+        ) -> ReadySetResult<Option<SqlIdentifier>> {
+            match &self.database {
+                None => Ok(Some(database.clone())),
+                Some(own) if own == database => Ok(self.catalog.clone()),
+                Some(_) => Err(ReadySetError::Unsupported(database.to_string())),
+            }
         }
     }
 
@@ -886,6 +900,44 @@ mod tests {
                 Relation::new(Some("s2".into()), "t4".into()).with_catalog(db2),
             ]
         );
+    }
+
+    fn written_database_ctx() -> TestRewriteContext {
+        let mut context = TestRewriteContext::new(
+            HashMap::from([("s1".into(), HashMap::from([("t1".into(), CanQuery::Yes)]))]),
+            vec!["s1".into()],
+            HashMap::from([("s2".into(), HashSet::from(["abc".into()]))]),
+        );
+        context.database = Some("db1".into());
+        context
+    }
+
+    fn parse_with_sqlparser(sql: &str) -> SelectStatement {
+        parse_select_with_config(ParsingPreset::OnlySqlparser, Dialect::PostgreSQL, sql).unwrap()
+    }
+
+    #[test]
+    fn written_database_gets_context_catalog() {
+        let mut q = parse_with_sqlparser(
+            "select db1.s1.t1.x, cast(db1.s1.t1.y as db1.s2.abc) from db1.s1.t1",
+        );
+        q.resolve_schemas(written_database_ctx()).unwrap();
+        assert_eq!(
+            q,
+            parse_with_sqlparser("select s1.t1.x, cast(s1.t1.y as s2.abc) from s1.t1")
+        );
+    }
+
+    #[test]
+    fn other_written_database_is_an_error() {
+        for sql in [
+            "select * from db2.s1.t1",
+            "select db2.s1.t1.x from s1.t1",
+            "select cast(t1.y as db2.s2.abc) from s1.t1",
+        ] {
+            let mut q = parse_with_sqlparser(sql);
+            q.resolve_schemas(written_database_ctx()).unwrap_err();
+        }
     }
 
     #[test]
