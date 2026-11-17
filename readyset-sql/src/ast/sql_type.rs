@@ -197,15 +197,14 @@ impl TryFromDialect<sqlparser::ast::DataType> for SqlType {
             Bytes(_) => unsupported!("BYTES data type"),
             Numeric(info) => exact_number_info_into_numeric(info)
                 .map_err(|e| failed_err!("NUMERIC conversion: {e}")),
-            Decimal(info) | DecimalUnsigned(info) => exact_number_info_into_decimal(info)
+            Decimal(info) | DecimalUnsigned(info) => exact_number_info_into_decimal(info, dialect)
                 .map_err(|e| failed_err!("DECIMAL conversion: {e}")),
             BigNumeric(info) => exact_number_info_into_numeric(info)
                 .map_err(|e| failed_err!("BIG NUMERIC conversion: {e}")),
-            BigDecimal(info) => exact_number_info_into_decimal(info)
+            BigDecimal(info) => exact_number_info_into_decimal(info, dialect)
                 .map_err(|e| failed_err!("BIG DECIMAL conversion: {e}")),
-            Dec(info) | DecUnsigned(info) => {
-                exact_number_info_into_decimal(info).map_err(|e| failed_err!("DEC conversion: {e}"))
-            }
+            Dec(info) | DecUnsigned(info) => exact_number_info_into_decimal(info, dialect)
+                .map_err(|e| failed_err!("DEC conversion: {e}")),
             Float(_) | FloatUnsigned(_) => Ok(Self::Float),
             TinyIntUnsigned(n) => Ok(Self::TinyIntUnsigned(n.map(|n| n as u16))),
             Int2(_) => Ok(Self::Int2),
@@ -367,12 +366,10 @@ fn exact_number_info_into_numeric(
 
 fn exact_number_info_into_decimal(
     info: sqlparser::ast::ExactNumberInfo,
+    dialect: Dialect,
 ) -> Result<SqlType, std::num::TryFromIntError> {
     match info {
-        // XXX(mohamed): seems to be a generic TODO, not specific to sqlparser
-        // TODO(mvzink): this default of 32 matches nom-sql, which is wrong, and varies by dialect
-        // (and it should actually be optional like [`SqlType::Numeric`] too)
-        sqlparser::ast::ExactNumberInfo::None => Ok(SqlType::Decimal(32, 0)),
+        sqlparser::ast::ExactNumberInfo::None => Ok(SqlType::bare_decimal(dialect)),
         sqlparser::ast::ExactNumberInfo::Precision(precision) => {
             Ok(SqlType::Decimal(precision.try_into()?, 0))
         }
@@ -608,6 +605,15 @@ impl Arbitrary for SqlType {
 }
 
 impl SqlType {
+    /// The type of a DECIMAL written without a precision: DECIMAL(10,0) in MySQL, and an
+    /// unconstrained numeric in Postgres.
+    pub fn bare_decimal(dialect: Dialect) -> Self {
+        match dialect {
+            Dialect::MySQL => SqlType::Decimal(10, 0),
+            Dialect::PostgreSQL => SqlType::Numeric(None),
+        }
+    }
+
     /// Creates a [`SqlType::Enum`] instance from a sequence of variant names.
     #[inline]
     pub fn from_enum_variants<I>(variants: I) -> Self
