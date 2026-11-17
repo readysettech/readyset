@@ -2406,8 +2406,7 @@ impl TryFromDialect<sqlparser::ast::Expr> for Expr {
                 if is_variable {
                     Ok(Self::Variable(idents.try_into_dialect(dialect)?))
                 } else {
-                    let column: Column = idents.into_dialect(dialect);
-                    Ok(Self::Column(column))
+                    Ok(Self::Column(idents.try_into_dialect(dialect)?))
                 }
             }
             Convert {

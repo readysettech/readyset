@@ -47,29 +47,31 @@ impl FromDialect<sqlparser::ast::Ident> for Column {
     }
 }
 
-impl FromDialect<Vec<sqlparser::ast::Ident>> for Column {
-    fn from_dialect(mut value: Vec<sqlparser::ast::Ident>, dialect: Dialect) -> Self {
-        let name: SqlIdentifier = value.pop().unwrap().into_dialect(dialect);
-        let table = if let Some(table) = value.pop() {
-            if let Some(schema) = value.pop() {
-                let catalog = match dialect {
-                    Dialect::PostgreSQL => value.pop().map(|catalog| catalog.into_dialect(dialect)),
-                    Dialect::MySQL => None,
-                };
-                Some(
-                    Relation::new(
-                        Some(schema.into_dialect(dialect)),
-                        table.into_dialect(dialect),
-                    )
-                    .with_catalog(catalog),
-                )
-            } else {
-                Some(Relation::new(None, table.into_dialect(dialect)))
-            }
-        } else {
-            None
-        };
-        Self { name, table }
+impl TryFromDialect<Vec<sqlparser::ast::Ident>> for Column {
+    fn try_from_dialect(
+        value: Vec<sqlparser::ast::Ident>,
+        dialect: Dialect,
+    ) -> Result<Self, AstConversionError> {
+        match (dialect, value.len()) {
+            (Dialect::PostgreSQL, 5..) => unsupported!(
+                "column name with more than four parts: {}",
+                value.iter().join(".")
+            )?,
+            (Dialect::MySQL, 4..) => unsupported!(
+                "column name with more than three parts: {}",
+                value.iter().join(".")
+            )?,
+            _ => {}
+        }
+        let mut parts = value.into_iter().rev();
+        let mut next = || parts.next().map(|part| part.into_dialect(dialect));
+        let name =
+            next().ok_or_else(|| failed_err!("Expected at least one identifier in column name"))?;
+        let table = next().map(|table| {
+            let schema = next();
+            Relation::new(schema, table).with_catalog(next())
+        });
+        Ok(Self { name, table })
     }
 }
 
@@ -89,7 +91,7 @@ impl TryFromDialect<sqlparser::ast::ObjectName> for Column {
                 }
             })
             .try_collect()?;
-        Ok(idents.into_dialect(dialect))
+        idents.try_into_dialect(dialect)
     }
 }
 
@@ -121,7 +123,7 @@ impl TryFromDialect<sqlparser::ast::IndexColumn> for Column {
         } = value;
         match expr {
             sqlparser::ast::Expr::Identifier(ident) => Ok(ident.into_dialect(dialect)),
-            sqlparser::ast::Expr::CompoundIdentifier(idents) => Ok(idents.into_dialect(dialect)),
+            sqlparser::ast::Expr::CompoundIdentifier(idents) => idents.try_into_dialect(dialect),
             sqlparser::ast::Expr::Function(sqlparser::ast::Function {
                 name,
                 args:
@@ -177,7 +179,7 @@ impl TryFromDialect<sqlparser::ast::IndexColumn> for IndexKeyPart {
             }
             // Qualified column reference (table.column)
             sqlparser::ast::Expr::CompoundIdentifier(idents) => {
-                Ok(IndexKeyPart::Column(idents.into_dialect(dialect)))
+                Ok(IndexKeyPart::Column(idents.try_into_dialect(dialect)?))
             }
             // Function call - might be column prefix or functional expression
             sqlparser::ast::Expr::Function(sqlparser::ast::Function {

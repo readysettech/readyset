@@ -526,7 +526,6 @@ mod tests {
     use sqlparser::ast::{Ident, ObjectName};
 
     use super::*;
-    use crate::FromDialect;
 
     fn object_name(parts: &[&str]) -> ObjectName {
         let idents: Vec<_> = parts.iter().map(|part| Ident::new(*part)).collect();
@@ -602,17 +601,27 @@ mod tests {
     #[test]
     fn column_from_four_part_name() {
         let idents = ["d", "s", "t", "c"].map(Ident::new).to_vec();
-        let column = Column::from_dialect(idents.clone(), Dialect::PostgreSQL);
+        let column = Column::try_from_dialect(idents.clone(), Dialect::PostgreSQL).unwrap();
         assert_eq!(column.name, "c");
         assert_eq!(
             column.table,
             Some(Relation::new(Some("s".into()), "t".into()).with_catalog(Some("d".into())))
         );
 
-        let column = Column::from_dialect(idents, Dialect::MySQL);
-        assert_eq!(
-            column.table,
-            Some(Relation::new(Some("s".into()), "t".into()))
+        let result = Column::try_from_dialect(idents, Dialect::MySQL);
+        assert_matches!(
+            result,
+            Err(AstConversionError::Unsupported(msg)) if msg.contains("more than three parts")
+        );
+    }
+
+    #[test]
+    fn column_from_five_part_name_is_unsupported() {
+        let idents = ["a", "d", "s", "t", "c"].map(Ident::new).to_vec();
+        let result = Column::try_from_dialect(idents, Dialect::PostgreSQL);
+        assert_matches!(
+            result,
+            Err(AstConversionError::Unsupported(msg)) if msg.contains("more than four parts")
         );
     }
 }

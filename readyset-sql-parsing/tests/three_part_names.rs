@@ -49,13 +49,24 @@ fn create_table_with_three_part_name() {
     assert_eq!(create.table, a_b_c());
 }
 
+/// Assert that `sql` fails to parse in `dialect` with an error that has `message`.
+fn assert_rejected(dialect: Dialect, sql: &str, message: &str) {
+    let config = ParsingPreset::OnlySqlparser.into_config();
+    let error = parse_query_with_config(config, dialect, sql)
+        .expect_err("name with too many parts should be rejected");
+    assert!(error.to_string().contains(message), "{sql:?}: {error}");
+}
+
 #[test]
 fn four_part_relation_name_is_rejected() {
-    let config = ParsingPreset::OnlySqlparser.into_config();
-    let error = parse_query_with_config(config, Dialect::PostgreSQL, "SELECT * FROM a.b.c.d")
-        .expect_err("four-part name should be rejected");
-    assert!(
-        error.to_string().contains("more than three parts"),
-        "{error}"
-    );
+    let sql = "SELECT * FROM a.b.c.d";
+    assert_rejected(Dialect::PostgreSQL, sql, "more than three parts");
+}
+
+#[test]
+fn column_name_with_too_many_parts_is_rejected() {
+    let sql = "SELECT a.b.c.d.e FROM t";
+    assert_rejected(Dialect::PostgreSQL, sql, "more than four parts");
+    let sql = "SELECT a.b.c.d FROM t";
+    assert_rejected(Dialect::MySQL, sql, "more than three parts");
 }
