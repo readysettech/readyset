@@ -852,10 +852,20 @@ impl ReadySetHandle {
             ExtendRecipeResult::Done => Ok(()),
             ExtendRecipeResult::Pending(migration_id) => {
                 antithesis_sdk::assert_reachable!("extend_recipe waited for a pending migration");
-                while self.migration_status(migration_id).await?.is_pending() {
-                    tokio::time::sleep(EXTEND_RECIPE_POLL_INTERVAL).await;
+                loop {
+                    match self.migration_status(migration_id).await? {
+                        MigrationStatus::Pending => {
+                            tokio::time::sleep(EXTEND_RECIPE_POLL_INTERVAL).await
+                        }
+                        MigrationStatus::Done => return Ok(()),
+                        MigrationStatus::Failed(e) => {
+                            antithesis_sdk::assert_reachable!(
+                                "extend_recipe reported a pending migration that failed"
+                            );
+                            return Err(e);
+                        }
+                    }
                 }
-                Ok(())
             }
         }
     }
@@ -1153,7 +1163,8 @@ impl ReadySetHandle {
 mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use axum::Router;
+    use axum::{routing::post, Router};
+    use readyset_data::Dialect;
 
     use super::*;
     use crate::consensus::LocalAuthority;
@@ -1161,14 +1172,18 @@ mod tests {
     /// A handle whose authority names a stub controller that answers every request with 404, and
     /// the number of requests the stub received.
     async fn handle_over_404_stub() -> (ReadySetHandle, Arc<AtomicUsize>) {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
         let requests = Arc::new(AtomicUsize::new(0));
         let counter = Arc::clone(&requests);
         let app = Router::new().fallback(move || {
             counter.fetch_add(1, Ordering::SeqCst);
             async { StatusCode::NOT_FOUND }
         });
+        (handle_over_stub(app).await, requests)
+    }
+
+    async fn handle_over_stub(app: Router) -> ReadySetHandle {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
         tokio::spawn(async move { axum::serve(listener, app).await });
 
         let authority = Arc::new(Authority::from(LocalAuthority::new()));
@@ -1177,7 +1192,7 @@ mod tests {
             nonce: 1,
         };
         authority.become_leader(leader).await.unwrap();
-        (ReadySetHandle::make(authority, None, None), requests)
+        ReadySetHandle::make(authority, None, None)
     }
 
     /// The controller answers a path it does not serve with 404, which no retry changes.
@@ -1193,5 +1208,57 @@ mod tests {
             "{error:?}"
         );
         assert_eq!(requests.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn extend_recipe_preserves_the_migration_failure() {
+        let migration_id = 42u64;
+        let expected = ReadySetError::RecipeInvariantViolated("scripted failure".into());
+        for background in [false, true] {
+            let (status, body) = if background {
+                (
+                    StatusCode::OK,
+                    bincode::serialize(&ExtendRecipeResult::Pending(migration_id)).unwrap(),
+                )
+            } else {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    bincode::serialize(&expected).unwrap(),
+                )
+            };
+            let poll_body = bincode::serialize(&MigrationStatus::Failed(expected.clone())).unwrap();
+            let (polled_id, mut polls) = tokio::sync::mpsc::unbounded_channel();
+            let app = Router::new()
+                .route(
+                    "/extend_recipe",
+                    post(move || async move { (status, body) }),
+                )
+                .route(
+                    "/migration_status",
+                    post(move |body: Bytes| async move {
+                        polled_id
+                            .send(bincode::deserialize::<u64>(&body).unwrap())
+                            .unwrap();
+                        poll_body
+                    }),
+                );
+            let mut handle = handle_over_stub(app).await;
+            let changes =
+                ChangeList::from_strings(vec!["CREATE TABLE t (id INT)"], Dialect::DEFAULT_MYSQL)
+                    .unwrap();
+            let result =
+                tokio::time::timeout(Duration::from_secs(5), handle.extend_recipe(changes))
+                    .await
+                    .expect("extend_recipe did not finish");
+            let error = result.expect_err("the migration failed");
+            assert!(error.caused_by_recipe_invariant_violation(), "{error:?}");
+            if background {
+                assert_eq!(polls.try_recv(), Ok(migration_id));
+                assert_eq!(error, expected);
+            } else {
+                assert!(polls.try_recv().is_err());
+                assert!(error.any_cause(|cause| cause == &expected), "{error:?}");
+            }
+        }
     }
 }

@@ -794,6 +794,11 @@ impl ReadySetError {
         self.any_cause(|e| e.is_controller_recovering())
     }
 
+    /// Returns true if the error or any of its causes is a recipe invariant violation.
+    pub fn caused_by_recipe_invariant_violation(&self) -> bool {
+        self.any_cause(|e| matches!(e, Self::RecipeInvariantViolated(_)))
+    }
+
     /// Returns `true` if self is ['ViewNotFound'] or ['ViewNotFoundForQuery'].
     pub fn is_view_not_found(&self) -> bool {
         matches!(
@@ -1346,6 +1351,23 @@ mod test {
             internal!("honk")
         }
         example().unwrap();
+    }
+
+    #[test]
+    fn recipe_invariant_violation_survives_error_wrapping() {
+        let violation = ReadySetError::RecipeInvariantViolated("broken recipe".into());
+        let ordinary_failure = ReadySetError::Unsupported("unsupported definition".into());
+        for (cause, expected) in [(violation, true), (ordinary_failure, false)] {
+            let mut err = cause;
+            for _ in 0..3 {
+                assert_eq!(
+                    err.caused_by_recipe_invariant_violation(),
+                    expected,
+                    "{err:?}"
+                );
+                err = crate::rpc::rpc_err("extend_recipe", err.context("applying replicated DDL"));
+            }
+        }
     }
 
     #[test]

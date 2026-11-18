@@ -495,7 +495,7 @@ impl Leader {
                     {
                         // Unrecoverable errors, propagate the error the controller and kill the
                         // loop.
-                        Err(err @ ReadySetError::RecipeInvariantViolated(_)) => {
+                        Err(err) if err.caused_by_recipe_invariant_violation() => {
                             if let Err(e) =
                                 controller_tx.send(ControllerMessage::UnrecoverableError(err))
                             {

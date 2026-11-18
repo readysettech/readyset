@@ -1168,7 +1168,7 @@ impl<'a> NoriaAdapter<'a> {
             .await
         {
             // ReadySet likely entered an invalid state, fail the replicator.
-            Err(e @ ReadySetError::RecipeInvariantViolated(_)) => return Err(e),
+            Err(e) if e.caused_by_recipe_invariant_violation() => return Err(e),
             Err(error) => {
                 warn!(%error, "Error extending recipe, DDL statement will not be used");
                 counter!(metric::REPLICATOR_FAILURE).increment(1u64);
