@@ -1618,7 +1618,7 @@ impl Controller {
                     ddl_req.dialect,
                     schema_catalog.clone(),
                     ddl_req.schema_search_path.clone(),
-                    None,
+                    ddl_req.database.clone(),
                 )
                 .with_url_database(url_database.clone());
                 match Change::from_cache_ddl_request(
@@ -1631,7 +1631,7 @@ impl Controller {
                     Ok(change) => Some(ChangeList {
                         changes: vec![change],
                         schema_search_path: ddl_req.schema_search_path,
-                        catalog: None,
+                        catalog: ddl_req.database,
                         dialect: ddl_req.dialect,
                     }),
                     Err(error) => {

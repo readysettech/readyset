@@ -298,6 +298,81 @@ async fn caches_each_database() {
     shutdown_tx.shutdown().await;
 }
 
+/// The id in `SHOW PROXIED QUERIES` of the query whose text contains `fragment`.
+async fn proxied_query_id(conn: &Client, fragment: &str) -> String {
+    conn.simple_query("SHOW PROXIED QUERIES")
+        .await
+        .unwrap()
+        .into_iter()
+        .find_map(|msg| match msg {
+            SimpleQueryMessage::Row(row) if row.get(1).is_some_and(|q| q.contains(fragment)) => {
+                row.get(0).map(String::from)
+            }
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("no proxied query with '{fragment}'"))
+}
+
+/// After a restart, each database's deep caches read that database's rows.
+#[tokio::test(flavor = "multi_thread")]
+#[tags(serial)]
+#[upstream(postgres)]
+async fn recovers_caches_on_each_database() {
+    readyset_tracing::init_test_logging();
+
+    let (url_db, other_db) = create_databases().await;
+    run_upstream(&other_db, "UPDATE t SET b = 2").await;
+
+    let (rs_opts, handle, shutdown_tx) = TestBuilder::default()
+        .recreate_database(false)
+        .replicate_db(&url_db)
+        .fallback(true)
+        .replication_catalogs(vec![other_db.clone()])
+        .migration_mode(MigrationMode::OutOfBand)
+        .migration_style(MigrationStyle::Explicit)
+        .build::<PostgreSQLAdapter>()
+        .await;
+    let url_rs = connect(&rs_opts, &url_db).await;
+    let other_rs = connect(&rs_opts, &other_db).await;
+
+    let named = "SELECT a FROM t WHERE b = $1";
+    let kept = "SELECT b FROM t WHERE a = $1 AND a < 5";
+    for (conn, suffix) in [(&url_rs, ""), (&other_rs, "_other")] {
+        for create in [
+            "CREATE CACHE FROM SELECT b FROM t WHERE a = $1",
+            &format!("CREATE CACHE q{suffix} FROM {named}"),
+            &format!("CREATE CACHE kept{suffix} WITH (AUTOPARAM OFF) FROM {kept}"),
+        ] {
+            eventually!(conn.simple_query(create).await.is_ok());
+        }
+    }
+
+    // A cache created from a query id is on the database of the session that ran the query.
+    let by_id = "SELECT a + b FROM t WHERE a = 1";
+    other_rs.simple_query(by_id).await.unwrap();
+    let id = proxied_query_id(&url_rs, "+").await;
+    let create = format!("CREATE CACHE FROM {id}");
+    eventually!(url_rs.simple_query(&create).await.is_ok());
+
+    drop((url_rs, other_rs));
+    let (rs_opts, _handle, shutdown_tx) = shutdown_tx.restart(handle).await;
+
+    for (db, b) in [(&url_db, 1), (&other_db, 2)] {
+        let conn = connect(&rs_opts, db).await;
+        wait_for_cache_read(&conn, QUERY, &b.to_string()).await;
+        for (query, param, expected) in [(named, b, 1), (kept, 1, b)] {
+            let rows = conn.query(query, &[&param]).await.unwrap();
+            assert_eq!(rows[0].get::<_, i32>(0), expected, "{query}");
+            let info = psql_helpers::last_query_info(&conn).await;
+            assert_matches!(info.destination, QueryDestination::Readyset(_), "{info:?}");
+        }
+    }
+    let other_rs = connect(&rs_opts, &other_db).await;
+    wait_for_cache_read(&other_rs, by_id, "3").await;
+
+    shutdown_tx.shutdown().await;
+}
+
 /// The value of the variable `name` in `SHOW READYSET STATUS`.
 async fn status_value(conn: &Client, name: &str) -> Option<String> {
     conn.simple_query("SHOW READYSET STATUS")

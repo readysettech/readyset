@@ -1680,7 +1680,7 @@ where
                     &deep.statement.display(DB::SQL_DIALECT).to_string(),
                 ),
                 deep.schema_search_path.clone(),
-                connectors.noria.upstream_database().cloned(),
+                deep.catalog.clone(),
             ),
             (CacheInner::Id(..), _, Ok(shallow)) => (
                 create_cache_statement(

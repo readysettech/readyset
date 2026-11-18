@@ -3040,7 +3040,7 @@ fn recover_inline_literal_cache(
         req.dialect,
         catalog.clone(),
         req.schema_search_path.clone(),
-        None,
+        req.database.clone(),
     )
     .with_url_database(url_database.cloned());
     let parsed = readyset_sql_parsing::parse_query_with_config(
