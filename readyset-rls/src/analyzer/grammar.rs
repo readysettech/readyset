@@ -10,8 +10,10 @@ use std::sync::Arc;
 
 use crate::Oid;
 use readyset_sql::Dialect;
+use readyset_sql::analysis::visit::{Visitor, walk_expr};
 use readyset_sql::ast::{
-    BinaryOperator, Expr, FieldDefinitionExpr, FunctionExpr, Literal, SqlQuery, UnaryOperator,
+    BinaryOperator, Expr, FieldDefinitionExpr, FunctionExpr, Literal, SelectStatement, SqlQuery,
+    UnaryOperator,
 };
 use smallvec::SmallVec;
 
@@ -36,12 +38,13 @@ pub fn analyze(
     // Worklist so a view contributes its underlying base relations. RLS
     // lives on tables, not on the view, so a query against a view must be
     // analyzed against what the view reads. `seen` guards view dependency
-    // cycles and repeated work.
-    let mut work: Vec<(OidKind, Oid, bool)> = referenced_relations
+    // cycles and repeated work. Each item carries whether it runs as a SECURITY DEFINER owner,
+    // and whether a view definition already recorded the call to it.
+    let mut work: Vec<(OidKind, Oid, bool, bool)> = referenced_relations
         .iter()
-        .map(|r| (OidKind::Rel, *r, false))
+        .map(|r| (OidKind::Rel, *r, false, false))
         .collect::<Vec<_>>();
-    let mut seen: std::collections::HashSet<(OidKind, Oid, bool)> =
+    let mut seen: std::collections::HashSet<(OidKind, Oid, bool, bool)> =
         std::collections::HashSet::new();
 
     while let Some(obj) = work.pop() {
@@ -71,9 +74,17 @@ pub fn analyze(
                         return deps;
                     };
 
+                    let walk = match check_view_body(&underlying.definition) {
+                        Ok(walk) => Some(walk),
+                        Err(reason) => {
+                            deps.cacheability = Cacheability::Refuse(reason);
+                            return deps;
+                        }
+                    };
+
                     let owner = (obj.2) | !flags.security_invoker;
                     if owner {
-                        for &(kind, oid) in underlying.iter() {
+                        for &(kind, oid) in underlying.dependencies.iter() {
                             if kind == OidKind::Rel {
                                 let uf = registry.flags_for_rel(oid).unwrap_or_default();
                                 if uf.relrowsecurity {
@@ -85,10 +96,25 @@ pub fn analyze(
                             }
                             // Only the SECURITY DEFINER flag propagates: it changes `current_user`,
                             // while a view only changes how its direct relations are checked.
-                            work.push((kind, oid, obj.2));
+                            work.push((
+                                kind,
+                                oid,
+                                obj.2,
+                                view_called(registry, walk.as_ref(), kind, oid),
+                            ));
                         }
                     } else {
-                        work.extend(underlying.iter().map(|d| (d.0, d.1, obj.2)));
+                        work.extend(underlying.dependencies.iter().map(|d| {
+                            (
+                                d.0,
+                                d.1,
+                                obj.2,
+                                view_called(registry, walk.as_ref(), d.0, d.1),
+                            )
+                        }));
+                    }
+                    if let Some(walk) = walk {
+                        merge(&mut inputs, walk);
                     }
                 }
 
@@ -155,13 +181,30 @@ pub fn analyze(
                     return deps;
                 }
 
-                // A STABLE function may read session state through built-in calls, which Postgres
-                // never records as dependencies.
-                if func.provolatile == b's' {
-                    deps.cacheability = Cacheability::Refuse(RefuseReason::StableFunction(
-                        format!("{}.{}", func.schema, func.name),
-                    ));
-                    return deps;
+                // An allowlisted function (`auth.uid()`) contributes the session inputs it reads,
+                // exactly as it does inside a policy.
+                let call = FunctionExpr::Udf {
+                    schema: Some(func.schema.as_str().into()),
+                    name: func.name.as_str().into(),
+                    arguments: vec![],
+                };
+                let mut walk = RlsWalk::default();
+                let allowlisted = func.nargs == 0 && check_function_call(&call, &mut walk).is_ok();
+                if allowlisted {
+                    // A view definition already recorded this call with its narrowed claim path;
+                    // the whole-function input would widen the key back.
+                    if !obj.3 {
+                        merge(&mut inputs, walk);
+                    }
+                } else {
+                    // A STABLE function may read session state through built-in calls, which
+                    // Postgres never records as dependencies.
+                    if func.provolatile == b's' {
+                        deps.cacheability = Cacheability::Refuse(RefuseReason::StableFunction(
+                            format!("{}.{}", func.schema, func.name),
+                        ));
+                        return deps;
+                    }
                 }
 
                 let owner = obj.2;
@@ -169,7 +212,7 @@ pub fn analyze(
                 work.extend(
                     func.deps
                         .iter()
-                        .map(|dep| (dep.0, dep.1, func.security_definer | owner)),
+                        .map(|dep| (dep.0, dep.1, func.security_definer | owner, false)),
                 );
             }
         }
@@ -183,11 +226,34 @@ pub fn analyze(
 /// Result of a successful walk over a single policy expression. The
 /// caller merges this into the per-cache input set.
 #[derive(Debug, Default)]
-struct PolicyWalk {
+struct RlsWalk {
     session_rls_inputs: SmallVec<[SessionInputType; 4]>,
+    /// `schema.name` of each function call a view definition walk saw.
+    calls: Vec<String>,
+    walk_type: RlsWalkType,
 }
 
-fn merge(inputs: &mut SmallVec<[SessionInputType; 4]>, walk: PolicyWalk) {
+/// What a walk covers. A policy accepts only its grammar; a view body accepts any call, and refuses
+/// only a session read the cache cannot key on.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum RlsWalkType {
+    #[default]
+    Policy,
+    View,
+}
+
+/// Whether a view definition walk saw a call to the function `oid`.
+fn view_called(registry: &PolicyRegistry, walk: Option<&RlsWalk>, kind: OidKind, oid: Oid) -> bool {
+    let (Some(walk), OidKind::Func) = (walk, kind) else {
+        return false;
+    };
+    registry.func_info(oid).is_some_and(|func| {
+        walk.calls
+            .contains(&format!("{}.{}", func.schema, func.name))
+    })
+}
+
+fn merge(inputs: &mut SmallVec<[SessionInputType; 4]>, walk: RlsWalk) {
     for input in walk.session_rls_inputs {
         if !inputs.contains(&input) {
             inputs.push(input);
@@ -227,9 +293,9 @@ fn parse_policy_expr(expr_text: &str) -> Result<Expr, RefuseReason> {
     Ok(expr)
 }
 
-fn check_policy_expr(expr_text: &str) -> Result<PolicyWalk, RefuseReason> {
+fn check_policy_expr(expr_text: &str) -> Result<RlsWalk, RefuseReason> {
     let expr = parse_policy_expr(expr_text)?;
-    let mut walk = PolicyWalk::default();
+    let mut walk = RlsWalk::default();
     match check_expr(&expr, &mut walk) {
         Ok(()) => Ok(walk),
         // Append the policy text so the EXPLAIN / log line names both the
@@ -241,7 +307,70 @@ fn check_policy_expr(expr_text: &str) -> Result<PolicyWalk, RefuseReason> {
     }
 }
 
-fn check_expr(expr: &Expr, walk: &mut PolicyWalk) -> Result<(), RefuseReason> {
+fn parse_view_body(view_body: &str) -> Option<SelectStatement> {
+    let parsed = readyset_sql_parsing::parse_query_with_config(
+        readyset_sql_parsing::ParsingPreset::OnlySqlparser,
+        Dialect::PostgreSQL,
+        view_body,
+    )
+    .ok()?;
+    let SqlQuery::Select(select_statement) = parsed else {
+        return None;
+    };
+    Some(select_statement)
+}
+
+/// Collect the session inputs a view definition reads. Refuses a definition that does not parse,
+/// since a built-in session read shows nowhere else, and a session read the cache cannot key on.
+fn check_view_body(view_body: &str) -> Result<RlsWalk, RefuseReason> {
+    let select_statement = parse_view_body(view_body).ok_or_else(|| {
+        RefuseReason::PolicyTooDynamic(format!("view definition does not parse: `{view_body}`"))
+    })?;
+    let mut walk = RlsWalk {
+        walk_type: RlsWalkType::View,
+        ..Default::default()
+    };
+    walk.visit_select_statement(&select_statement)?;
+    Ok(walk)
+}
+
+// For going through the View body.
+impl<'ast> Visitor<'ast> for RlsWalk {
+    type Error = RefuseReason;
+
+    fn visit_expr(&mut self, expr: &'ast Expr) -> Result<(), Self::Error> {
+        // Peel casts and `->`/`->>` so a narrowed `auth.jwt() ->> 'k'` still records `auth.jwt`.
+        let mut root = expr;
+        while let Expr::Cast { expr: inner, .. }
+        | Expr::BinaryOp {
+            lhs: inner,
+            op: BinaryOperator::Arrow1 | BinaryOperator::Arrow2,
+            ..
+        } = root
+        {
+            root = inner;
+        }
+        if let Expr::Call(FunctionExpr::Udf {
+            schema: Some(schema),
+            name,
+            ..
+        }) = root
+        {
+            self.calls
+                .push(format!("{}.{}", schema.as_str(), name.as_str()));
+        }
+        if let Some(input) = match_jwt_claim(expr) {
+            self.session_rls_inputs.push(input);
+            return Ok(());
+        }
+        if let Expr::Call(func) = expr {
+            check_function_call(func, self)?;
+        }
+        walk_expr(self, expr)
+    }
+}
+
+fn check_expr(expr: &Expr, walk: &mut RlsWalk) -> Result<(), RefuseReason> {
     // Recognise `auth.jwt() ->> '<key>'` (and chains like `auth.jwt() -> 'a' ->> 'b'`) and
     // record the narrowed claim path instead of the whole `request.jwt.claims` blob, so two
     // JWTs with the same keyed value but different rotated `iat`/`exp` collapse to one cache
@@ -420,7 +549,10 @@ fn check_unary_op(op: UnaryOperator) -> Result<(), RefuseReason> {
     }
 }
 
-fn check_function_call(func: &FunctionExpr, walk: &mut PolicyWalk) -> Result<(), RefuseReason> {
+/// Check a call against the policy grammar. A view body refuses only a `current_setting` read the
+/// cache cannot key on, and records the inputs of every other call it recognises.
+fn check_function_call(func: &FunctionExpr, walk: &mut RlsWalk) -> Result<(), RefuseReason> {
+    let view = walk.walk_type == RlsWalkType::View;
     match func {
         // Bare `current_user` / `session_user` / `user` are accepted: the
         // scoped partition unconditionally folds in the effective role and
@@ -440,6 +572,9 @@ fn check_function_call(func: &FunctionExpr, walk: &mut PolicyWalk) -> Result<(),
             };
             let meta = lookup_function(&qualified);
             let Some(meta) = meta else {
+                if view {
+                    return Ok(());
+                }
                 return Err(RefuseReason::NonStableFunctionInPolicy(qualified));
             };
 
@@ -468,6 +603,7 @@ fn check_function_call(func: &FunctionExpr, walk: &mut PolicyWalk) -> Result<(),
                 // The one-arg form errors on a missing GUC; refuse unless `missing_ok` is
                 // explicitly true, so we never silently change behaviour.
                 match arguments.get(1) {
+                    _ if view => Ok(()),
                     Some(Expr::Literal(Literal::Boolean(true))) => Ok(()),
                     None => Err(RefuseReason::PolicyTooDynamic(format!(
                         "current_setting('{guc}') needs explicit missing_ok=true (one-arg form errors on unset GUC)"
@@ -491,13 +627,14 @@ fn check_function_call(func: &FunctionExpr, walk: &mut PolicyWalk) -> Result<(),
                 Ok(())
             }
         }
+        _ if view => Ok(()),
         _ => Err(RefuseReason::NonStableFunctionInPolicy(format!("{func:?}"))),
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use crate::policy_registry::{FuncInfo, Policy, RelationFlags};
+    use crate::policy_registry::{FuncInfo, Policy, RelationFlags, ViewInfo};
 
     use super::*;
 
@@ -757,6 +894,15 @@ mod tests {
         ));
     }
 
+    /// A view reading `deps`, whose definition reads no session input, so only its recorded
+    /// dependencies contribute.
+    fn view_deps(deps: &[(OidKind, Oid)]) -> ViewInfo {
+        ViewInfo {
+            dependencies: deps.into(),
+            definition: "SELECT 1".into(),
+        }
+    }
+
     /// Registers `view_oid` as a view over `base_oid` with the given
     /// `security_invoker` setting. The view itself carries no RLS flag.
     fn view_over(r: &Arc<PolicyRegistry>, view_oid: Oid, base_oid: Oid, security_invoker: bool) {
@@ -769,7 +915,7 @@ mod tests {
                 ..Default::default()
             },
         );
-        r.set_view_underlying(view_oid, vec![(OidKind::Rel, base_oid)]);
+        r.set_view_underlying(view_oid, view_deps(&[(OidKind::Rel, base_oid)]));
     }
 
     /// A `security_invoker` view over an RLS table is cacheable and keys on the base table's
@@ -877,7 +1023,7 @@ mod tests {
         policy_table(&r, 510, "user_id = (SELECT auth.uid())");
         plain_table(&r, 512);
         view_over(&r, 511, 510, true);
-        r.set_view_underlying(511, vec![(OidKind::Rel, 510), (OidKind::Rel, 512)]);
+        r.set_view_underlying(511, view_deps(&[(OidKind::Rel, 510), (OidKind::Rel, 512)]));
         let deps = analyze(&r, &[511], r.generation());
         assert_eq!(deps.cacheability, Cacheability::Cacheable);
         assert_eq!(deps.rls_active_for_tables.as_slice(), &[510]);
@@ -913,10 +1059,10 @@ mod tests {
         assert!(analyze(&r, &[531], r.generation()).same_dependencies(&before));
 
         policy_table(&r, 532, "user_id = (SELECT auth.uid())");
-        r.set_view_underlying(531, vec![(OidKind::Rel, 532)]);
+        r.set_view_underlying(531, view_deps(&[(OidKind::Rel, 532)]));
         assert!(!analyze(&r, &[531], r.generation()).same_dependencies(&before));
 
-        r.set_view_underlying(531, vec![(OidKind::Rel, 530)]);
+        r.set_view_underlying(531, view_deps(&[(OidKind::Rel, 530)]));
         policy_table(&r, 530, "user_id = (SELECT auth.uid())");
         assert!(!analyze(&r, &[531], r.generation()).same_dependencies(&before));
     }
@@ -936,6 +1082,7 @@ mod tests {
                 provolatile,
                 security_definer,
                 deps,
+                ..Default::default()
             },
         );
     }
@@ -948,7 +1095,7 @@ mod tests {
         plain_table(&r, 620);
         func(&r, 621, b'i', false, vec![]);
         view_over(&r, 622, 620, true);
-        r.set_view_underlying(622, vec![(OidKind::Rel, 620), (OidKind::Func, 621)]);
+        r.set_view_underlying(622, view_deps(&[(OidKind::Rel, 620), (OidKind::Func, 621)]));
         let deps = analyze(&r, &[622], r.generation());
         assert_eq!(deps.cacheability, Cacheability::Cacheable);
         assert!(deps.rls_active_for_tables.is_empty());
@@ -967,7 +1114,10 @@ mod tests {
         for body in [vec![], vec![(OidKind::Rel, 610)]] {
             func(&r, 611, b's', false, body);
             for called in [611, 612] {
-                r.set_view_underlying(613, vec![(OidKind::Rel, 610), (OidKind::Func, called)]);
+                r.set_view_underlying(
+                    613,
+                    view_deps(&[(OidKind::Rel, 610), (OidKind::Func, called)]),
+                );
                 let deps = analyze(&r, &[613], r.generation());
                 assert_eq!(
                     deps.cacheability,
@@ -986,7 +1136,7 @@ mod tests {
         policy_table(&r, 650, "user_id = (SELECT auth.uid())");
         func(&r, 651, b'i', false, vec![(OidKind::Rel, 650)]);
         view_over(&r, 652, 650, false);
-        r.set_view_underlying(652, vec![(OidKind::Func, 651)]);
+        r.set_view_underlying(652, view_deps(&[(OidKind::Func, 651)]));
         let deps = analyze(&r, &[652], r.generation());
         assert_eq!(deps.cacheability, Cacheability::Cacheable);
         assert_eq!(deps.rls_active_for_tables.as_slice(), &[650]);
@@ -1013,7 +1163,7 @@ mod tests {
         policy_table(&r, 660, "user_id = (SELECT auth.uid())");
         func(&r, 661, b'i', true, vec![(OidKind::Rel, 660)]);
         view_over(&r, 662, 660, true);
-        r.set_view_underlying(662, vec![(OidKind::Func, 661)]);
+        r.set_view_underlying(662, view_deps(&[(OidKind::Func, 661)]));
         let deps = analyze(&r, &[662], r.generation());
         assert_eq!(
             deps.cacheability,
@@ -1030,11 +1180,347 @@ mod tests {
         func(&r, 691, b'i', false, vec![(OidKind::Rel, 690)]);
         func(&r, 692, b'i', true, vec![(OidKind::Func, 691)]);
         view_over(&r, 693, 690, true);
-        r.set_view_underlying(693, vec![(OidKind::Func, 692)]);
+        r.set_view_underlying(693, view_deps(&[(OidKind::Func, 692)]));
         let deps = analyze(&r, &[693], r.generation());
         assert_eq!(
             deps.cacheability,
             Cacheability::Refuse(RefuseReason::RlsTableInOwnerContext(690))
+        );
+    }
+
+    /// An allowlisted function beneath a view contributes the session inputs it reads, though its
+    /// body is opaque.
+    #[test]
+    fn allowlisted_function_records_session_inputs() {
+        let r = registry();
+        plain_table(&r, 640);
+        r.set_func_info(
+            641,
+            FuncInfo {
+                schema: "auth".into(),
+                name: "uid".into(),
+                provolatile: b's',
+                ..Default::default()
+            },
+        );
+        view_over(&r, 642, 640, true);
+        r.set_view_underlying(642, view_deps(&[(OidKind::Rel, 640), (OidKind::Func, 641)]));
+        let deps = analyze(&r, &[642], r.generation());
+        assert_eq!(deps.cacheability, Cacheability::Cacheable);
+        assert!(deps.rls_active_for_tables.is_empty());
+        assert_eq!(
+            &*deps.session_rls_inputs,
+            &[SessionInputType::jwt_claim(&["sub"])]
+        );
+        assert_eq!(deps.visited_functions.as_slice(), &[641]);
+    }
+
+    /// View `view_oid` over plain table `table_oid` calling `auth.uid` as function `func_oid`.
+    fn view_calling_auth_uid(r: &Arc<PolicyRegistry>, view_oid: Oid, func_oid: Oid, uid: FuncInfo) {
+        let table_oid = view_oid - 2;
+        plain_table(r, table_oid);
+        r.set_func_info(
+            func_oid,
+            FuncInfo {
+                schema: "auth".into(),
+                name: "uid".into(),
+                ..uid
+            },
+        );
+        view_over(r, view_oid, table_oid, true);
+        r.set_view_underlying(
+            view_oid,
+            view_deps(&[(OidKind::Rel, table_oid), (OidKind::Func, func_oid)]),
+        );
+    }
+
+    /// An overload of an allowlisted name that takes arguments is not the allowlisted function, so
+    /// it gets no trust: here it is refused as STABLE.
+    #[test]
+    fn allowlisted_name_with_arguments_is_not_trusted() {
+        let r = registry();
+        view_calling_auth_uid(
+            &r,
+            702,
+            701,
+            FuncInfo {
+                provolatile: b's',
+                nargs: 1,
+                ..Default::default()
+            },
+        );
+        let deps = analyze(&r, &[702], r.generation());
+        assert_eq!(
+            deps.cacheability,
+            Cacheability::Refuse(RefuseReason::StableFunction("auth.uid".into()))
+        );
+    }
+
+    /// An allowlisted function is still refused when it is VOLATILE.
+    #[test]
+    fn volatile_allowlisted_function_is_refused() {
+        let r = registry();
+        view_calling_auth_uid(
+            &r,
+            712,
+            711,
+            FuncInfo {
+                provolatile: b'v',
+                ..Default::default()
+            },
+        );
+        let deps = analyze(&r, &[712], r.generation());
+        assert_eq!(
+            deps.cacheability,
+            Cacheability::Refuse(RefuseReason::VolatileFunction("auth.uid".into()))
+        );
+    }
+
+    /// The relations an allowlisted function records are still followed, so an RLS-active table
+    /// it reads scopes the cache by that table's policy as well.
+    #[test]
+    fn allowlisted_function_dependencies_are_followed() {
+        let r = registry();
+        policy_table(
+            &r,
+            720,
+            "tenant = (current_setting('request.jwt.claims'::text, true)::json ->> 'tenant')",
+        );
+        view_calling_auth_uid(
+            &r,
+            723,
+            721,
+            FuncInfo {
+                provolatile: b's',
+                deps: vec![(OidKind::Rel, 720)],
+                ..Default::default()
+            },
+        );
+        let deps = analyze(&r, &[723], r.generation());
+        assert_eq!(deps.cacheability, Cacheability::Cacheable);
+        assert_eq!(deps.rls_active_for_tables.as_slice(), &[720]);
+        assert!(
+            deps.session_rls_inputs
+                .contains(&SessionInputType::jwt_claim(&["sub"]))
+        );
+        assert!(
+            deps.session_rls_inputs
+                .contains(&SessionInputType::jwt_claim(&["tenant"]))
+        );
+    }
+
+    /// `auth.jwt` as function `func_oid` with the given volatility.
+    fn auth_jwt(r: &Arc<PolicyRegistry>, func_oid: Oid, provolatile: u8) {
+        r.set_func_info(
+            func_oid,
+            FuncInfo {
+                schema: "auth".into(),
+                name: "jwt".into(),
+                provolatile,
+                ..Default::default()
+            },
+        );
+    }
+
+    /// A `security_invoker` view `view_oid` with the given definition and recorded dependencies.
+    fn view_defined_as(
+        r: &Arc<PolicyRegistry>,
+        view_oid: Oid,
+        deps: &[(OidKind, Oid)],
+        definition: &str,
+    ) {
+        r.set_flags(
+            view_oid,
+            RelationFlags {
+                relkind: b'v',
+                security_invoker: true,
+                ..Default::default()
+            },
+        );
+        r.set_view_underlying(
+            view_oid,
+            ViewInfo {
+                dependencies: deps.into(),
+                definition: definition.into(),
+            },
+        );
+    }
+
+    /// A claim read through `auth.jwt() ->> 'key'` in a view keys on that claim alone, not on the
+    /// whole claim set `auth.jwt()` returns.
+    #[test]
+    fn view_definition_narrows_jwt_claim() {
+        let r = registry();
+        plain_table(&r, 800);
+        auth_jwt(&r, 801, b's');
+        view_defined_as(
+            &r,
+            802,
+            &[(OidKind::Rel, 800), (OidKind::Func, 801)],
+            "SELECT t.id FROM public.t WHERE t.tenant = (auth.jwt() ->> 'tenant')",
+        );
+        let deps = analyze(&r, &[802], r.generation());
+        assert_eq!(deps.cacheability, Cacheability::Cacheable);
+        assert_eq!(
+            &*deps.session_rls_inputs,
+            &[SessionInputType::jwt_claim(&["tenant"])]
+        );
+    }
+
+    /// A view that reads the session only through a built-in records no function dependency, so
+    /// its definition is the only place the read shows.
+    #[test]
+    fn view_definition_records_builtin_session_read() {
+        let r = registry();
+        plain_table(&r, 810);
+        view_defined_as(
+            &r,
+            811,
+            &[(OidKind::Rel, 810)],
+            "SELECT t.id FROM public.t \
+             WHERE t.owner = (current_setting('request.jwt.claims', true)::json ->> 'sub')",
+        );
+        let deps = analyze(&r, &[811], r.generation());
+        assert_eq!(deps.cacheability, Cacheability::Cacheable);
+        assert_eq!(
+            &*deps.session_rls_inputs,
+            &[SessionInputType::jwt_claim(&["sub"])]
+        );
+    }
+
+    /// A view definition that does not parse is refused: a built-in session read in it would show
+    /// nowhere else.
+    #[test]
+    fn unparsable_view_definition_is_refused() {
+        let r = registry();
+        plain_table(&r, 820);
+        auth_jwt(&r, 821, b's');
+        view_defined_as(
+            &r,
+            822,
+            &[(OidKind::Rel, 820), (OidKind::Func, 821)],
+            "not a select",
+        );
+        let deps = analyze(&r, &[822], r.generation());
+        assert!(matches!(
+            deps.cacheability,
+            Cacheability::Refuse(RefuseReason::PolicyTooDynamic(_))
+        ));
+    }
+
+    /// A view reading a setting the cache cannot key on is refused: one outside the allowlist, or
+    /// one named by a non-literal. An allowlisted setting without `missing_ok` is still keyed.
+    #[test]
+    fn view_reading_unkeyable_setting_is_refused() {
+        for (read, refused) in [
+            ("current_setting('app.tenant_id', true)", true),
+            ("pg_catalog.current_setting('search_path')", true),
+            ("current_setting(t.setting_name, true)", true),
+            ("current_setting('request.jwt.claim.sub')", false),
+        ] {
+            let r = registry();
+            plain_table(&r, 860);
+            view_defined_as(
+                &r,
+                861,
+                &[(OidKind::Rel, 860)],
+                &format!("SELECT t.id FROM public.t WHERE t.tenant = {read}"),
+            );
+            let deps = analyze(&r, &[861], r.generation());
+            let is_refused = matches!(
+                deps.cacheability,
+                Cacheability::Refuse(RefuseReason::PolicyTooDynamic(_))
+            );
+            assert_eq!(is_refused, refused, "{read}: {:?}", deps.cacheability);
+        }
+    }
+
+    /// An allowlisted name called with arguments in a view is refused, as in a policy: the allowlist
+    /// covers only the argument-less function.
+    #[test]
+    fn view_calling_allowlisted_name_with_arguments_is_refused() {
+        let r = registry();
+        plain_table(&r, 864);
+        view_defined_as(
+            &r,
+            865,
+            &[(OidKind::Rel, 864)],
+            "SELECT t.id FROM public.t WHERE t.owner = auth.uid(1)",
+        );
+        let deps = analyze(&r, &[865], r.generation());
+        assert!(matches!(
+            deps.cacheability,
+            Cacheability::Refuse(RefuseReason::PolicyTooDynamic(_))
+        ));
+    }
+
+    /// A function called from `FROM` keeps its whole input: the parser turns a function in `FROM`
+    /// into a table reference, so the walk never sees the call.
+    #[test]
+    fn view_selecting_from_function_keeps_function_inputs() {
+        let r = registry();
+        auth_jwt(&r, 831, b's');
+        view_defined_as(
+            &r,
+            832,
+            &[(OidKind::Func, 831)],
+            "SELECT j.j FROM auth.jwt() j(j)",
+        );
+        let deps = analyze(&r, &[832], r.generation());
+        assert_eq!(deps.cacheability, Cacheability::Cacheable);
+        assert!(
+            deps.session_rls_inputs
+                .contains(&SessionInputType::jwt_claim(&[]))
+        );
+    }
+
+    /// An allowlisted function reached through another function beneath a parsed view keeps its
+    /// whole input, since that function's body was never collected.
+    #[test]
+    fn allowlisted_function_beneath_called_function_keeps_input() {
+        let r = registry();
+        plain_table(&r, 840);
+        auth_jwt(&r, 841, b's');
+        r.set_func_info(
+            842,
+            FuncInfo {
+                schema: "public".into(),
+                name: "tenant".into(),
+                provolatile: b'i',
+                deps: vec![(OidKind::Func, 841)],
+                ..Default::default()
+            },
+        );
+        view_defined_as(
+            &r,
+            843,
+            &[(OidKind::Rel, 840), (OidKind::Func, 842)],
+            "SELECT t.id FROM public.t WHERE t.tenant = public.tenant()",
+        );
+        let deps = analyze(&r, &[843], r.generation());
+        assert_eq!(deps.cacheability, Cacheability::Cacheable);
+        assert_eq!(
+            &*deps.session_rls_inputs,
+            &[SessionInputType::jwt_claim(&[])]
+        );
+    }
+
+    /// A VOLATILE allowlisted function is refused even when the view definition recorded its read.
+    #[test]
+    fn volatile_allowlisted_function_in_parsed_view_is_refused() {
+        let r = registry();
+        plain_table(&r, 850);
+        auth_jwt(&r, 851, b'v');
+        view_defined_as(
+            &r,
+            852,
+            &[(OidKind::Rel, 850), (OidKind::Func, 851)],
+            "SELECT t.id FROM public.t WHERE t.tenant = (auth.jwt() ->> 'tenant')",
+        );
+        let deps = analyze(&r, &[852], r.generation());
+        assert_eq!(
+            deps.cacheability,
+            Cacheability::Refuse(RefuseReason::VolatileFunction("auth.jwt".into()))
         );
     }
 }

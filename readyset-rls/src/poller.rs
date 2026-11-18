@@ -73,19 +73,22 @@ pub(crate) mod sql {
                md5(rolsuper::text || ':' || rolbypassrls::text) AS role_hash \
         FROM   pg_catalog.pg_roles";
 
-    /// Per-view hash over the view's qualified name, the relations and functions it reads and its
-    /// `reloptions`. `CREATE OR REPLACE VIEW`, `ALTER VIEW ... RENAME` and `ALTER VIEW ... SET
-    /// SCHEMA` keep the view's OID, and `security_invoker` lives in `reloptions`, so none of them
-    /// reaches the other fingerprints. A redefinition that reads the same relations and functions
-    /// keeps the hash. Dependencies hash as `refclassid:refobjid`, since an OID is unique only
-    /// within its catalog.
+    /// Per-view hash over the view's qualified name, the relations and functions it reads, its
+    /// `reloptions`, and its stored definition. `CREATE OR REPLACE VIEW`, `ALTER VIEW ... RENAME`
+    /// and `ALTER VIEW ... SET SCHEMA` keep the view's OID, and `security_invoker` lives in
+    /// `reloptions`, so none of them reaches the other fingerprints. The definition is hashed from
+    /// `ev_action`, which needs no deparse, so a redefinition that reads the same relations and
+    /// functions still changes the hash. Dependencies hash as `refclassid:refobjid`, since an OID
+    /// is unique only within its catalog.
+    // `pg_node_tree` has no equality operator, so `ev_action` is grouped through its hash.
     pub(crate) const VIEW_DEPS_FINGERPRINT: &str = "\
         SELECT rw.ev_class AS oid, \
                md5(n.nspname || '.' || v.relname \
                    || '|' || coalesce(string_agg( \
                                 DISTINCT d.refclassid::text || ':' || d.refobjid::text, ',' \
                                 ORDER BY d.refclassid::text || ':' || d.refobjid::text), '') \
-                   || '|' || coalesce(array_to_string(v.reloptions, ','), '')) \
+                   || '|' || coalesce(array_to_string(v.reloptions, ','), '') \
+                   || '|' || md5(rw.ev_action::text)) \
                  AS view_deps_hash \
         FROM   pg_catalog.pg_rewrite rw \
         JOIN   pg_catalog.pg_class   v ON v.oid = rw.ev_class \
@@ -97,7 +100,7 @@ pub(crate) mod sql {
         WHERE  rw.rulename = '_RETURN' \
           AND  v.relkind IN ('v','m') \
           AND  n.nspname NOT IN ('pg_catalog','information_schema','pg_toast') \
-        GROUP BY rw.ev_class, n.nspname, v.relname, v.reloptions";
+        GROUP BY rw.ev_class, n.nspname, v.relname, v.reloptions, md5(rw.ev_action::text)";
 
     /// Per-function hash over the columns the loader keeps: qualified name, `provolatile`,
     /// `prosecdef`, and the relations and functions the body reads. `CREATE OR REPLACE FUNCTION`

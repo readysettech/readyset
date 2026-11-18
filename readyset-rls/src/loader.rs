@@ -10,13 +10,16 @@
 //! business reading.
 
 use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::sync::Arc;
 
 use thiserror::Error;
 use tokio_postgres::types::Oid as PgOid;
 use tracing::trace;
 
-use crate::policy_registry::{FuncInfo, OidKind, Policy, PolicyRegistry, RelationFlags, RoleAttrs};
+use crate::policy_registry::{
+    FuncInfo, OidKind, Policy, PolicyRegistry, RelationFlags, RoleAttrs, ViewInfo,
+};
 
 /// SQL for the snapshot queries. `pub(crate)` so the poller can reuse the same
 /// query strings when reloading a single relation/role.
@@ -49,6 +52,7 @@ pub(crate) mod sql {
         () => {
             "\
             SELECT DISTINCT v.oid AS view_oid, v.relkind, v.reloptions, v.relname, \
+                   pg_get_viewdef(v.oid) AS view_def, \
                    n.nspname AS schema_name, d.refobjid AS dep_oid, \
                    CASE \
                        WHEN d.refclassid = 'pg_class'::regclass THEN 'R' \
@@ -74,7 +78,7 @@ pub(crate) mod sql {
     macro_rules! func_deps {
         () => {
             "\
-            SELECT DISTINCT f.oid AS func_oid, f.provolatile, f.prosecdef, f.proname, \
+            SELECT DISTINCT f.oid AS func_oid, f.provolatile, f.prosecdef, f.proname, f.pronargs, \
                    n.nspname AS schema_name, d.refobjid AS dep_oid, \
                    CASE \
                        WHEN d.refclassid = 'pg_class'::regclass THEN 'R' \
@@ -153,6 +157,11 @@ pub async fn load_snapshot(
     // registry records it so the partition path can fail closed.
     let role_defaults_available = verify_privileges(client).await?;
     registry.set_role_defaults_available(role_defaults_available);
+
+    // Session-wide, so the reloads and fingerprints that later run on this client deparse the
+    // same way: with only `pg_catalog` on the path, every other object comes back
+    // schema-qualified.
+    client.batch_execute("SET search_path = pg_catalog").await?;
 
     client
         .batch_execute("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
@@ -318,6 +327,7 @@ fn apply_func_rows(
         let provolatile: i8 = row.try_get("provolatile")?;
         let prosecdef: bool = row.try_get("prosecdef")?;
         let proname: String = row.try_get("proname")?;
+        let pronargs: i16 = row.try_get("pronargs")?;
         let schema_name: String = row.try_get("schema_name")?;
 
         let info = by_func.entry(func_oid).or_insert_with(|| FuncInfo {
@@ -325,6 +335,7 @@ fn apply_func_rows(
             name: proname,
             provolatile: provolatile as u8,
             security_definer: prosecdef,
+            nargs: pronargs as u16,
             ..Default::default()
         });
         if let Some(dep) = dep_from_row(row)? {
@@ -358,7 +369,7 @@ fn apply_view_rows(
     registry: &Arc<PolicyRegistry>,
     rows: &[tokio_postgres::Row],
 ) -> Result<(), LoaderError> {
-    let mut by_view: HashMap<PgOid, Vec<(OidKind, PgOid)>> = HashMap::new();
+    let mut by_view: HashMap<PgOid, (String, Vec<(OidKind, PgOid)>)> = HashMap::new();
     for row in rows {
         let view_oid: PgOid = row.try_get("view_oid")?;
         let relkind: i8 = row.try_get("relkind")?;
@@ -378,17 +389,24 @@ fn apply_view_rows(
         );
         registry.set_relation_name(&schema_name, &relname, view_oid);
 
-        let deps = by_view.entry(view_oid).or_default();
+        let (_, deps) = match by_view.entry(view_oid) {
+            Entry::Occupied(e) => e.into_mut(),
+            Entry::Vacant(e) => e.insert((row.try_get("view_def")?, Vec::new())),
+        };
         if let Some(dep) = dep {
             deps.push(dep);
         }
     }
-    for (view, deps) in by_view {
-        if deps.is_empty() {
-            registry.remove_view_deps(view);
-        } else {
-            registry.set_view_underlying(view, deps);
-        }
+    // A view with no recorded dependencies is still stored: it may read session state through
+    // built-in calls, which only its definition shows.
+    for (view, (definition, deps)) in by_view {
+        registry.set_view_underlying(
+            view,
+            ViewInfo {
+                dependencies: deps.into(),
+                definition: definition.into(),
+            },
+        );
     }
     Ok(())
 }

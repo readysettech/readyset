@@ -3462,7 +3462,8 @@ enum RecoveryDeps {
         relations: Vec<readyset_rls::Oid>,
         functions: Vec<readyset_rls::Oid>,
     },
-    /// RLS-active: scoped cache keyed on `session_rls_inputs`.
+    /// RLS-active, or reads session inputs beneath a view: scoped cache keyed on
+    /// `session_rls_inputs`.
     Scoped {
         relations: Vec<readyset_rls::Oid>,
         functions: Vec<readyset_rls::Oid>,
@@ -3513,7 +3514,9 @@ fn analyze_recovered_cache(
         }
     }
     match deps.cacheability {
-        readyset_rls::Cacheability::Cacheable if !deps.rls_active_for_tables.is_empty() => {
+        readyset_rls::Cacheability::Cacheable
+            if !deps.rls_active_for_tables.is_empty() || !deps.session_rls_inputs.is_empty() =>
+        {
             RecoveryDeps::Scoped {
                 relations,
                 functions,

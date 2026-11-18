@@ -3463,6 +3463,178 @@ async fn pg_rls_shallow_cache_immutable_function_beneath_view_extended() {
     run_immutable_function_beneath_view(Protocol::Extended).await;
 }
 
+/// A view over a plain table that filters on the allowlisted `auth.uid()` is cached scoped on the
+/// `sub` claim, though `auth.uid()` has a string body: each tenant reads only their own rows from
+/// the cache. `security_invoker` requires Postgres 15.
+async fn run_allowlisted_function_beneath_view(proto: Protocol) {
+    init_test_logging();
+
+    let test_name = derive_test_name();
+    PostgreSQLAdapter::recreate_database(&test_name).await;
+    setup_todos_upstream(&test_name).await;
+    run_upstream(
+        &test_name,
+        &[
+            "CREATE SCHEMA auth",
+            "GRANT USAGE ON SCHEMA auth TO PUBLIC",
+            "CREATE FUNCTION auth.uid() RETURNS text STABLE LANGUAGE sql AS \
+             $$ SELECT current_setting('request.jwt.claims', true)::json ->> 'sub' $$",
+            "CREATE VIEW api.my_docs WITH (security_invoker = true) AS \
+             SELECT id, owner_id, body FROM api.docs WHERE owner_id = auth.uid()",
+            "GRANT SELECT ON api.my_docs TO PUBLIC",
+        ],
+    )
+    .await;
+
+    let (rs, _handle, shutdown_tx) = connect_rls(&test_name).await;
+    let view = "SELECT * FROM api.my_docs";
+    rs.simple_query("SET ROLE authenticated")
+        .await
+        .expect("set role");
+    set_sub_claim(&rs, proto, "bob").await;
+    rs.simple_query(&format!(
+        "CREATE SHALLOW CACHE POLICY TTL 300 SECONDS FROM {view}"
+    ))
+    .await
+    .expect("create cache");
+    assert_owner_ids_cached(&rs, proto, view, &["bob"], "bob reads his row").await;
+    set_sub_claim(&rs, proto, "alice").await;
+    assert_owner_ids_cached(&rs, proto, view, &["alice"], "alice reads her row").await;
+
+    shutdown_tx.shutdown().await;
+}
+
+#[test]
+#[tags(serial)]
+#[upstream(postgres, 15)]
+async fn pg_rls_shallow_cache_allowlisted_function_beneath_view_simple() {
+    run_allowlisted_function_beneath_view(Protocol::Simple).await;
+}
+
+#[test]
+#[tags(serial)]
+#[upstream(postgres, 15)]
+async fn pg_rls_shallow_cache_allowlisted_function_beneath_view_extended() {
+    run_allowlisted_function_beneath_view(Protocol::Extended).await;
+}
+
+/// A view that reads the session only through the built-in `current_setting()` records no
+/// function dependency, so its definition is the only place the read shows. It must still be
+/// cached per `sub` claim rather than shared across sessions.
+async fn run_builtin_session_read_in_view(proto: Protocol) {
+    init_test_logging();
+
+    let test_name = derive_test_name();
+    PostgreSQLAdapter::recreate_database(&test_name).await;
+    setup_todos_upstream(&test_name).await;
+    run_upstream(
+        &test_name,
+        &[
+            "CREATE VIEW api.my_docs AS \
+             SELECT id, owner_id, body FROM api.docs \
+             WHERE owner_id = (current_setting('request.jwt.claims', true)::json ->> 'sub')",
+            "GRANT SELECT ON api.my_docs TO PUBLIC",
+        ],
+    )
+    .await;
+
+    let (rs, _handle, shutdown_tx) = connect_rls(&test_name).await;
+    let view = "SELECT * FROM api.my_docs";
+    rs.simple_query("SET ROLE authenticated")
+        .await
+        .expect("set role");
+    set_sub_claim(&rs, proto, "bob").await;
+    rs.simple_query(&format!(
+        "CREATE SHALLOW CACHE POLICY TTL 300 SECONDS FROM {view}"
+    ))
+    .await
+    .expect("create cache");
+    assert_owner_ids_cached(&rs, proto, view, &["bob"], "bob reads his row").await;
+    set_sub_claim(&rs, proto, "alice").await;
+    assert_owner_ids_cached(&rs, proto, view, &["alice"], "alice reads her row").await;
+
+    shutdown_tx.shutdown().await;
+}
+
+#[test]
+#[tags(serial)]
+#[upstream(postgres)]
+async fn pg_rls_shallow_cache_builtin_session_read_in_view_simple() {
+    run_builtin_session_read_in_view(Protocol::Simple).await;
+}
+
+#[test]
+#[tags(serial)]
+#[upstream(postgres)]
+async fn pg_rls_shallow_cache_builtin_session_read_in_view_extended() {
+    run_builtin_session_read_in_view(Protocol::Extended).await;
+}
+
+/// A view the analyzer cannot key is refused and served upstream, since a plain cache would share
+/// one session's rows with every other: one reading a setting outside the allowlist, one reading a
+/// setting named by a non-literal, one calling an allowlisted name with arguments, and one whose
+/// definition does not parse, where a session read would show nowhere else.
+async fn run_unkeyable_view_is_refused(proto: Protocol) {
+    init_test_logging();
+
+    let test_name = derive_test_name();
+    PostgreSQLAdapter::recreate_database(&test_name).await;
+    setup_todos_upstream(&test_name).await;
+    run_upstream(
+        &test_name,
+        &[
+            "CREATE VIEW api.custom_setting_docs AS \
+             SELECT id, owner_id, body FROM api.docs \
+             WHERE owner_id = current_setting('app.owner_id', true)",
+            "CREATE VIEW api.computed_setting_docs AS \
+             SELECT id, owner_id, body FROM api.docs \
+             WHERE owner_id = current_setting('app.owner_' || id, true)",
+            "CREATE SCHEMA auth",
+            "GRANT USAGE ON SCHEMA auth TO PUBLIC",
+            "CREATE FUNCTION auth.uid(text) RETURNS text STABLE LANGUAGE sql AS $$ SELECT $1 $$",
+            "CREATE VIEW api.argument_uid_docs AS \
+             SELECT id, owner_id, body FROM api.docs WHERE owner_id = auth.uid('alice')",
+            // TABLESAMPLE is outside the parser's grammar.
+            "CREATE VIEW api.unparsable_docs AS \
+             SELECT id, owner_id, body FROM api.docs TABLESAMPLE SYSTEM (100) REPEATABLE (0) \
+             ORDER BY id",
+            "GRANT SELECT ON api.custom_setting_docs, api.computed_setting_docs, \
+             api.argument_uid_docs, api.unparsable_docs TO PUBLIC",
+        ],
+    )
+    .await;
+
+    let (rs, _handle, shutdown_tx) = connect_rls(&test_name).await;
+    rs.simple_query("SET ROLE authenticated")
+        .await
+        .expect("set role");
+    for (view, expected) in [
+        ("api.custom_setting_docs", &[][..]),
+        ("api.computed_setting_docs", &[][..]),
+        ("api.argument_uid_docs", &["alice"][..]),
+        ("api.unparsable_docs", &["alice", "bob"][..]),
+    ] {
+        let query = format!("SELECT * FROM {view}");
+        assert_cache_refused(&rs, proto, &query, "policy_too_dynamic", expected).await;
+    }
+
+    shutdown_tx.shutdown().await;
+}
+
+#[test]
+#[tags(serial)]
+#[upstream(postgres)]
+async fn pg_rls_shallow_cache_unkeyable_view_is_refused_simple() {
+    run_unkeyable_view_is_refused(Protocol::Simple).await;
+}
+
+#[test]
+#[tags(serial)]
+#[upstream(postgres)]
+async fn pg_rls_shallow_cache_unkeyable_view_is_refused_extended() {
+    run_unkeyable_view_is_refused(Protocol::Extended).await;
+}
+
 /// Toggling `security_invoker` on a view over an RLS-active table must be observed. Turning it off
 /// makes the view owner-context, which is not representable per session, so reads must go
 /// upstream; turning it back on must make the view cacheable per tenant again. `security_invoker`

@@ -84,6 +84,17 @@ pub struct FuncInfo {
     pub security_definer: bool,
     /// Function Dependencies.
     pub deps: Vec<(OidKind, Oid)>,
+    /// `pronargs`: the number of input arguments.
+    pub nargs: u16,
+}
+
+/// Per-view catalog state: the relations and functions the view reads, and its definition.
+#[derive(Debug, Default)]
+pub struct ViewInfo {
+    /// Relations and functions recorded in `pg_depend` for the view.
+    pub dependencies: Box<[(OidKind, Oid)]>,
+    /// `pg_get_viewdef`: the view's `SELECT`, deparsed.
+    pub definition: Box<str>,
 }
 
 /// Snapshot of the catalog tables that drive RLS evaluation.
@@ -96,7 +107,7 @@ pub struct PolicyRegistry {
     policies: ConcurrentMap<Oid, Arc<Vec<Policy>>>,
     flags: ConcurrentMap<Oid, RelationFlags>,
     roles: ConcurrentMap<Oid, RoleAttrs>,
-    view_underlying: ConcurrentMap<Oid, Arc<Vec<(OidKind, Oid)>>>,
+    view_underlying: ConcurrentMap<Oid, Arc<ViewInfo>>,
     functions: ConcurrentMap<Oid, Arc<FuncInfo>>,
     role_gucs: ConcurrentMap<Oid, Arc<HashMap<String, String>>>,
     relations_by_name: ConcurrentMap<RelationName, Oid>,
@@ -183,7 +194,7 @@ impl PolicyRegistry {
         self.roles.pin().get(&roleid).copied()
     }
 
-    pub fn view_underlying(&self, view_oid: Oid) -> Option<Arc<Vec<(OidKind, Oid)>>> {
+    pub fn view_underlying(&self, view_oid: Oid) -> Option<Arc<ViewInfo>> {
         self.view_underlying.pin().get(&view_oid).map(Arc::clone)
     }
 
@@ -290,10 +301,10 @@ impl PolicyRegistry {
             .unwrap_or(false)
     }
 
-    pub fn set_view_underlying(&self, view_oid: Oid, underlying: Vec<(OidKind, Oid)>) {
+    pub fn set_view_underlying(&self, view_oid: Oid, view_info: ViewInfo) {
         self.view_underlying
             .pin()
-            .insert(view_oid, Arc::new(underlying));
+            .insert(view_oid, Arc::new(view_info));
     }
 
     pub fn set_func_info(&self, func_oid: Oid, info: FuncInfo) {
@@ -366,7 +377,13 @@ mod tests {
         let r = PolicyRegistry::new();
         r.set_flags(100, RelationFlags::default());
         r.set_policies(100, vec![]);
-        r.set_view_underlying(100, vec![(OidKind::Rel, 7)]);
+        r.set_view_underlying(
+            100,
+            ViewInfo {
+                dependencies: Box::new([(OidKind::Rel, 7)]),
+                ..Default::default()
+            },
+        );
         r.set_relation_name("public", "widgets", 100);
 
         r.remove_relation(100);

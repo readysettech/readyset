@@ -401,7 +401,9 @@ where
                     // Functions register in their own index, so a redefined function at any
                     // depth reaches the cache.
                     let functions = analysis.visited_functions.to_vec();
-                    if analysis.rls_active_for_tables.is_empty() {
+                    if analysis.rls_active_for_tables.is_empty()
+                        && analysis.session_rls_inputs.is_empty()
+                    {
                         coordinator.register_relations(query_id, relations.clone(), functions);
                     } else {
                         coordinator.register_scoped(
