@@ -44,8 +44,9 @@ use readyset_errors::{
     ReadySetError, ReadySetResult,
 };
 use readyset_sql::ast::{
-    AlterTableStatement, CollationName, CreateTableBody, CreateTableOption, CreateTableStatement,
-    NonReplicatedRelation, NotReplicatedReason, Relation, SqlIdentifier, SqlQuery,
+    AlterTableStatement, CollationName, ColumnSpecification, CreateTableBody, CreateTableOption,
+    CreateTableStatement, NonReplicatedRelation, NotReplicatedReason, Relation, SqlIdentifier,
+    SqlQuery, SqlType,
 };
 use replication_offset::mysql::MySqlPosition;
 use replication_offset::{GtidEvent, GtidSet, GtidSource, ReplicationOffset};
@@ -2085,6 +2086,7 @@ impl MySqlBinlogConnector {
         let opt_meta_extractor = OptionalMetaExtractor::new(tme.iter_optional_meta()).unwrap();
 
         let mut missing_col_charsets = vec![];
+        let mut missing_col_signedness = vec![];
         let mut collation_vec = vec![None; tme.columns_count() as usize];
         let mut signedness_vec = vec![None; tme.columns_count() as usize];
         {
@@ -2119,7 +2121,10 @@ impl MySqlBinlogConnector {
                             .unwrap_or_default(),
                     );
                 } else if kind.is_numeric_type() {
-                    signedness_vec[id] = Some(signedness_iter.next().unwrap_or(false));
+                    signedness_vec[id] = signedness_iter.next();
+                    if signedness_vec[id].is_none() {
+                        missing_col_signedness.push(id);
+                    }
                 }
             }
         }
@@ -2131,8 +2136,41 @@ impl MySqlBinlogConnector {
             collation_vec[col_id] =
                 Self::get_charset_for_column(noria, table_schemas, tme, col_id).await?;
         }
+        // MySQL 5.7 doesn't send signedness either, so an unsigned column would read as signed.
+        for col_id in missing_col_signedness {
+            let column = Self::schema_column(noria, table_schemas, tme, col_id).await?;
+            signedness_vec[col_id] = Some(column.is_some_and(|column| {
+                matches!(
+                    column.sql_type,
+                    SqlType::TinyIntUnsigned(_)
+                        | SqlType::SmallIntUnsigned(_)
+                        | SqlType::MediumIntUnsigned(_)
+                        | SqlType::IntUnsigned(_)
+                        | SqlType::BigIntUnsigned(_)
+                )
+            }));
+        }
 
         Ok((collation_vec, signedness_vec))
+    }
+
+    /// Returns the column `column_id` of the table `tme` names, from the DDL we've seen, or else
+    /// from the controller.
+    async fn schema_column<'a>(
+        noria: &mut ReadySetHandle,
+        table_schemas: &'a mut HashMap<Relation, CreateTableBody>,
+        tme: &TableMapEvent<'static>,
+        column_id: usize,
+    ) -> ReadySetResult<Option<&'a ColumnSpecification>> {
+        let table = Relation::new(Some(tme.database_name().into()), tme.table_name().into());
+        if !table_schemas.contains_key(&table) {
+            if let Some(schema) = noria.table(table.clone()).await?.schema().cloned() {
+                table_schemas.insert(table.clone(), schema);
+            }
+        }
+        Ok(table_schemas
+            .get(&table)
+            .and_then(|schema| schema.fields.get(column_id)))
     }
 
     /// Retrieves the charset for the given column based on the DDL schema of the table.
@@ -2150,18 +2188,7 @@ impl MySqlBinlogConnector {
         tme: &TableMapEvent<'static>,
         column_id: usize,
     ) -> ReadySetResult<Option<u16>> {
-        let table = Relation::new(Some(tme.database_name().into()), tme.table_name().into());
-        let exists = table_schemas.contains_key(&table);
-        if !exists {
-            if let Some(schema) = noria.table(table.clone()).await?.schema().cloned() {
-                table_schemas.insert(table.clone(), schema);
-            }
-        }
-
-        if let Some(column) = table_schemas
-            .get(&table)
-            .and_then(|schema| schema.fields.get(column_id))
-        {
+        if let Some(column) = Self::schema_column(noria, table_schemas, tme, column_id).await? {
             if let Some(charset) = column.get_charset() {
                 Ok(Some(mysql_character_set_name_to_collation_id(charset)))
             } else if let Some(collation) = column.get_collation() {
@@ -2316,6 +2343,23 @@ fn binlog_val_to_noria_val(
                 internal!("Expected a bytes value for decimal column")
             }
         }
+        // A binlog without signedness, as MySQL 5.7 writes, gives an unsigned column's value as a
+        // signed number of the column's width.
+        (
+            ColumnType::MYSQL_TYPE_TINY
+            | ColumnType::MYSQL_TYPE_SHORT
+            | ColumnType::MYSQL_TYPE_LONG
+            | ColumnType::MYSQL_TYPE_LONGLONG,
+            _,
+        ) if unsigned => match val {
+            Value::Int(x) => Ok(DfValue::UnsignedInt(match col_kind {
+                ColumnType::MYSQL_TYPE_TINY => u64::from(*x as u8),
+                ColumnType::MYSQL_TYPE_SHORT => u64::from(*x as u16),
+                ColumnType::MYSQL_TYPE_LONG => u64::from(*x as u32),
+                _ => *x as u64,
+            })),
+            _ => Ok(val.try_into()?),
+        },
         (ColumnType::MYSQL_TYPE_INT24, _) => {
             match val {
                 Value::Int(x) => {
@@ -2323,11 +2367,7 @@ fn binlog_val_to_noria_val(
                     // check whether it's actually signed; if so, we need to sign-extend from 24
                     // bits to 64 bits.
                     if unsigned {
-                        Ok(DfValue::UnsignedInt((*x).try_into().map_err(|e| {
-                            internal_err!(
-                                "Could not convert signed to unsigned mediumint column: {e}"
-                            )
-                        })?))
+                        Ok(DfValue::UnsignedInt(*x as u64 & 0xFF_FFFF))
                     } else {
                         let missing = size_of::<i64>() as u32 * 8 - 24;
                         Ok(DfValue::Int(x.wrapping_shl(missing).wrapping_shr(missing)))
@@ -2630,7 +2670,24 @@ impl Connector for MySqlBinlogConnector {
 mod tests {
     use super::*;
     use readyset_client::TableOperation;
-    use readyset_sql::ast::SqlType;
+
+    #[test]
+    fn unsigned_columns_read_from_a_binlog_without_signedness() {
+        // MySQL 5.7 writes no signedness, so the largest value of each unsigned type comes as -1.
+        let read = |kind, unsigned| {
+            binlog_val_to_noria_val(&Value::Int(-1), kind, &[], 0, unsigned, false).unwrap()
+        };
+        for (kind, max) in [
+            (ColumnType::MYSQL_TYPE_TINY, u64::from(u8::MAX)),
+            (ColumnType::MYSQL_TYPE_SHORT, u64::from(u16::MAX)),
+            (ColumnType::MYSQL_TYPE_INT24, 0xFF_FFFF),
+            (ColumnType::MYSQL_TYPE_LONG, u64::from(u32::MAX)),
+            (ColumnType::MYSQL_TYPE_LONGLONG, u64::MAX),
+        ] {
+            assert_eq!(read(kind, true), DfValue::UnsignedInt(max), "{kind:?}");
+            assert_eq!(read(kind, false), DfValue::Int(-1), "{kind:?}");
+        }
+    }
 
     fn make_relation(name: &str) -> Relation {
         Relation::new(Some("test_db".into()), SqlIdentifier::from(name))
