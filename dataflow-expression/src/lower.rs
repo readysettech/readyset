@@ -1751,6 +1751,15 @@ impl BinaryOperator {
                 {
                     (Some(DfType::Double), Some(DfType::Double))
                 }
+                // MySQL divides two integers as decimals.
+                SqlEngine::MySQL
+                    if matches!(self, Divide)
+                        && left_type.is_any_int()
+                        && right_type.is_any_int() =>
+                {
+                    let decimal = DfType::Numeric { prec: 65, scale: 0 };
+                    (Some(decimal.clone()), Some(decimal))
+                }
                 SqlEngine::MySQL => mysql_type_conversion(left_type, right_type)
                     .map_or((None, None), |ty| (Some(ty.clone()), Some(ty))),
             },

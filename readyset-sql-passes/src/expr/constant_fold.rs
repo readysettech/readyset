@@ -1,6 +1,6 @@
-use dataflow_expression::{Dialect, Expr as DataflowExpr, LowerContext};
+use dataflow_expression::{Dialect, Expr as DataflowExpr, LowerContext, SqlEngine};
 use readyset_data::{DfType, DfValue};
-use readyset_errors::{ReadySetResult, internal};
+use readyset_errors::{ReadySetResult, internal, unsupported};
 use readyset_sql::analysis::visit_mut::{self, VisitorMut};
 use readyset_sql::ast::{Column, Expr, Literal, Relation};
 
@@ -21,8 +21,26 @@ impl LowerContext for ConstEvalLowerContext {
 ///
 /// Returns an error if the expression evaluation failed, or if the expression is not constant
 fn const_eval(expr: &Expr, dialect: Dialect) -> ReadySetResult<Literal> {
-    let res = const_eval_to_dfvalue(expr, dialect)?;
-    res.try_into()
+    let dataflow_expr = DataflowExpr::lower(expr.clone(), dialect, &ConstEvalLowerContext)?;
+    let value = dataflow_expr.eval::<DfValue>(&[])?;
+    // MySQL types a number literal by how it's written, so write the result to read back with the
+    // expression's type.
+    match (dialect.engine(), dataflow_expr.ty(), &value) {
+        // A number with an exponent reads as a double.
+        (SqlEngine::MySQL, DfType::Double, DfValue::Double(v)) => {
+            Ok(Literal::Number(format!("{v:e}")))
+        }
+        // A decimal reads with the digits written after the point, so write the type's scale. A
+        // value with more digits than that, like 1 / 3, is left unfolded.
+        (SqlEngine::MySQL, DfType::Numeric { scale, .. }, DfValue::Numeric(d)) => {
+            let rounded = d.round_dp(i64::from(*scale));
+            if rounded != **d {
+                unsupported!("{value} has more digits than its type");
+            }
+            DfValue::from(rounded).try_into()
+        }
+        _ => value.try_into(),
+    }
 }
 
 /// Statically evaluate the given expression and return the result as a [`DfValue`].
@@ -161,6 +179,22 @@ mod tests {
         within_larger_expression_grouped("t.x + (4 + 5)", "t.x + 9");
         within_larger_expression_left_associative("4 + 5 + t.x", "9 + t.x");
         doc_example("x = ifnull(y, 1 + (4 * 5))", "x = ifnull(y, 21)");
+        inexact_decimal_division_kept_unfolded("1 / 3", "1 / 3");
+        exact_decimal_division_folds_with_its_scale("10 / 4", "2.5000");
+    }
+
+    #[test]
+    fn mysql_double_folds_with_an_exponent() {
+        let mut expr = parse_expr(
+            readyset_sql::Dialect::MySQL,
+            "t.x / (CAST(2 AS DOUBLE) + 0)",
+        )
+        .unwrap();
+        constant_fold_expr(&mut expr, Dialect::DEFAULT_MYSQL);
+        assert_eq!(
+            expr.display(readyset_sql::Dialect::MySQL).to_string(),
+            "(`t`.`x` / 2e0)"
+        );
     }
 
     /// Helper for PostgreSQL-dialect constant folding tests that preserve casts.

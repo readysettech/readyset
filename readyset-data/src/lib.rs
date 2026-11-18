@@ -1646,7 +1646,7 @@ impl TryFrom<DfValue> for Literal {
             DfValue::UnsignedInt(i) => Ok(Literal::Integer(i as _)),
             DfValue::Float(value) => Ok(Literal::Number(value.to_string())),
             DfValue::Double(value) => Ok(Literal::Number(value.to_string())),
-            DfValue::Numeric(ref d) => Ok(Literal::Number(d.to_string())),
+            DfValue::Numeric(ref d) => Ok(Literal::Number(d.to_plain_string())),
             DfValue::Text(_) => Ok(Literal::String(String::try_from(value)?)),
             DfValue::TinyText(_) => Ok(Literal::String(String::try_from(value)?)),
             DfValue::TimestampTz(_) => Ok(Literal::String(String::try_from(

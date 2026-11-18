@@ -194,7 +194,7 @@ async fn arithmetic_on_integers_matches_mysql() {
         integers()
             .flat_map(|a| integers().map(move |b| (a, b)))
             .map(|(a, b)| {
-                ["+", "-", "*", "%", "<", "=", "AND", "OR"]
+                ["+", "-", "*", "/", "%", "<", "=", "AND", "OR"]
                     .into_iter()
                     // MySQL fails when a result with an unsigned side is negative, so the test
                     // leaves out a signed minus an unsigned value, and a product of mixed signs.
@@ -259,6 +259,31 @@ async fn a_values_column_of_mixed_types_matches_mysql() {
             names.join(", ")
         ),
         vec![names.iter().map(|name| format!("v.{name}")).collect()],
+    )
+    .await;
+}
+
+#[tokio::test]
+#[tags(serial)]
+#[upstream(mysql)]
+async fn constant_expressions_match_mysql() {
+    compare(
+        INTEGER_ROWS,
+        "m",
+        ["i", "ubi"]
+            .map(|a| {
+                vec![
+                    "1 / 3".into(),
+                    "10 / 4".into(),
+                    "0.0000001 + 0".into(),
+                    format!("{a} * (10 / 4)"),
+                    format!("{a} * (1 / 3)"),
+                    format!("{a} / (1e0 + 2)"),
+                    format!("{a} * (1e0 / 4)"),
+                    format!("{a} / (CAST(2 AS DOUBLE) + 0)"),
+                ]
+            })
+            .into(),
     )
     .await;
 }

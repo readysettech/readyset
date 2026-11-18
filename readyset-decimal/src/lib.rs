@@ -330,6 +330,15 @@ impl Decimal {
         self.round_dp_with_strategy(new_scale, RoundingMode::HalfEven)
     }
 
+    /// Writes this decimal without an exponent and with all of its scale, like `0.0000001` or
+    /// `0.00`.
+    pub fn to_plain_string(&self) -> String {
+        match self {
+            Self::Number(decimal) => decimal.to_plain_string(),
+            _ => self.to_string(),
+        }
+    }
+
     pub fn round_dp_with_strategy(&self, new_scale: i64, mode: RoundingMode) -> Self {
         match self {
             Self::Number(decimal) => Self::Number(decimal.with_scale_round(new_scale, mode)),
