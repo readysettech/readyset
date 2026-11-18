@@ -2042,6 +2042,7 @@ where
             let rewrite_params = adapter_rewrite_params;
             let dialect = self.parse_dialect;
             let schema_catalog_handle = schema_catalog.clone();
+            let url_database = url_database.clone();
             std::thread::Builder::new()
                 .name("Query logger".to_string())
                 .stack_size(2 * 1024 * 1024) // Use the same value tokio is using
@@ -2052,6 +2053,7 @@ where
                         dialect,
                         system_props().search_path.clone(),
                         schema_catalog_handle,
+                        url_database,
                     );
                     runtime.block_on(logger.run(qlog_receiver, shutdown_rx));
                     runtime.shutdown_background();

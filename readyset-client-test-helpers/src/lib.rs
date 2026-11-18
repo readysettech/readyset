@@ -619,6 +619,7 @@ impl TestBuilder {
                 A::DIALECT,
                 vec![],
                 SchemaCatalogHandle::new(),
+                None,
             );
             while let Some(event) = query_log_rx.recv().await {
                 logger.handle_event(&event).await;

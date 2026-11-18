@@ -1180,6 +1180,7 @@ where
             // We only use the full query in verbose mode, so avoid cloning if we don't need to
             if let Some(parsed) = &prepared_statement.parsed_query {
                 event.query = Some(parsed.clone());
+                event.catalog = self.connectors.noria.upstream_database().cloned();
             }
         }
 
@@ -1441,6 +1442,7 @@ where
         event.recording = recording;
         if event.recording {
             event.query.clone_from(&cached_statement.parsed_query);
+            event.catalog = self.connectors.noria.upstream_database().cloned();
         }
         event.query_id = cached_statement.query_id;
 
@@ -1914,6 +1916,7 @@ where
             .ok_or(PreparedStatementMissing { statement_id: id })?;
         if event.recording {
             event.query.clone_from(&cached_statement.parsed_query);
+            event.catalog = self.connectors.noria.upstream_database().cloned();
         }
 
         let result = match &cached_statement.prep.inner {

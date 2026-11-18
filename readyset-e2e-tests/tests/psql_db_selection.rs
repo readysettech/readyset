@@ -308,7 +308,7 @@ async fn change_upstream_rejects_adding_or_removing_database() {
     }
 }
 
-/// Outside shallow cache mode, a session may connect only to the upstream URL's database.
+/// In deep cache mode, a session may connect only to the databases that Readyset replicates.
 #[tokio::test]
 #[tags(serial)]
 #[upstream(postgres)]
@@ -327,8 +327,57 @@ async fn deep_mode_rejects_other_database() {
     };
     let message = err.as_db_error().map(|e| e.message());
     assert!(
-        message.is_some_and(|m| m.contains("Database postgres unavailable outside shallow cache mode")),
+        message.is_some_and(|m| m.contains("Database postgres not replicated")),
         "unexpected error: {err:?}"
+    );
+
+    shutdown_tx.shutdown().await;
+}
+
+/// In deep-then-shallow cache mode, a session on a database that Readyset doesn't replicate gets
+/// shallow caches only.
+#[tokio::test]
+#[tags(serial)]
+#[upstream(postgres)]
+async fn deep_then_shallow_mode_other_database() {
+    readyset_tracing::init_test_logging();
+
+    let url_db = derive_test_name();
+    let other_db = format!("{url_db}_other");
+    PostgreSQLAdapter::recreate_database(&url_db).await;
+    PostgreSQLAdapter::recreate_database(&other_db).await;
+    create_table(&url_db, 100).await;
+    create_table(&other_db, 200).await;
+
+    let (mut rs_opts, _handle, shutdown_tx) = TestBuilder::default()
+        .cache_mode(CacheMode::DeepThenShallow)
+        .parsing_preset(ParsingPreset::OnlySqlparser)
+        .recreate_database(false)
+        .replicate_db(&url_db)
+        .fallback(true)
+        .build::<PostgreSQLAdapter>()
+        .await;
+    rs_opts.dbname(&other_db);
+    let conn = psql_helpers::connect(rs_opts).await;
+
+    let create_deep = format!("CREATE DEEP CACHE FROM {QUERY}");
+    assert!(conn.simple_query(&create_deep).await.is_err());
+
+    let create = format!("CREATE CACHE FROM {QUERY}");
+    conn.simple_query(&create).await.unwrap();
+    let (value, info) = query_b(&conn).await;
+    assert_eq!(value, "200");
+    assert_matches!(
+        info.destination,
+        QueryDestination::ReadysetThenUpstream(_),
+        "{info:?}"
+    );
+    let (value, info) = query_b(&conn).await;
+    assert_eq!(value, "200");
+    assert_matches!(
+        info.destination,
+        QueryDestination::ReadysetShallow(_),
+        "{info:?}"
     );
 
     shutdown_tx.shutdown().await;

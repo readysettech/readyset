@@ -681,6 +681,7 @@ where
                     if let SqlQuery::Select(stmt) = parsed_query {
                         event.sql_type = SqlQueryType::Read;
                         event.query = Some(Arc::new(parsed_query.clone()));
+                        event.catalog = connectors.noria.upstream_database().cloned();
                         event.query_id = Some(QueryId::from_select(
                             stmt,
                             connectors.noria.schema_search_path(),
@@ -739,6 +740,7 @@ where
 
                 if let Some(QueryLogMode::Verbose) = state.query_log_mode {
                     event.query = Some(Arc::new(SqlQuery::Select(view_request.statement.clone())));
+                    event.catalog.clone_from(&view_request.catalog);
                 }
                 event.query_id = event.query_id.or(Some(QueryId::from(&view_request)));
 

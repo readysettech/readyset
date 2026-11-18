@@ -2522,6 +2522,18 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn replication_catalogs() {
+        let mut builder = Builder::for_tests();
+        builder.set_dialect(Dialect::PostgreSQL);
+        builder.set_replication_catalogs(vec!["db2".into()]);
+        let (mut noria, shutdown_tx) = builder.start_local().await.unwrap();
+
+        eventually!(noria.replication_catalogs().await.ok() == Some(vec!["db2".to_owned()]));
+
+        shutdown_tx.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn key_count_rpc() {
         let (mut noria, shutdown_tx) = start_simple("all_tables").await;
 

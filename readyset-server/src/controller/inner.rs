@@ -854,6 +854,9 @@ impl Leader {
                     .and_then(ReplicationChannel::active_cdc_server);
                 return_serialized!(server);
             }
+            (&Method::POST, "/replication_catalogs") => {
+                return_serialized!(&self.replicator_config.replication_catalogs);
+            }
             (&Method::POST, "/replication_lag_status") => {
                 let mut statuses = Vec::new();
                 for (catalog, channel) in &self.replication_channels {

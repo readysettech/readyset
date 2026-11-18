@@ -944,6 +944,12 @@ impl NoriaConnector {
         self.upstream_database.as_ref()
     }
 
+    /// Return whether the controller replicates `database`.
+    pub async fn replicates_database(&mut self, database: &str) -> ReadySetResult<bool> {
+        let catalogs = self.inner.noria.replication_catalogs().await?;
+        Ok(catalogs.iter().any(|catalog| catalog == database))
+    }
+
     /// Set the collation id to report in result set metadata for text columns.
     pub fn set_results_collation(&mut self, collation: u16) {
         self.results_collation = Some(collation);

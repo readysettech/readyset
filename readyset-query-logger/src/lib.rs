@@ -72,6 +72,8 @@ pub struct QueryLogger {
     dialect: Dialect,
     search_path: Vec<SqlIdentifier>,
     schema_catalog_handle: SchemaCatalogHandle,
+    /// The name of the database in the upstream URL.
+    url_database: Option<SqlIdentifier>,
 }
 
 impl QueryLogger {
@@ -81,6 +83,7 @@ impl QueryLogger {
         dialect: Dialect,
         search_path: Vec<SqlIdentifier>,
         schema_catalog_handle: SchemaCatalogHandle,
+        url_database: Option<SqlIdentifier>,
     ) -> Self {
         QueryLogger {
             parse_error_count: counter!(metric::QUERY_LOG_PARSE_ERRORS,),
@@ -97,6 +100,7 @@ impl QueryLogger {
             dialect,
             search_path,
             schema_catalog_handle,
+            url_database,
         }
     }
 
@@ -230,7 +234,7 @@ impl QueryLogger {
             query,
             self.rewrite_params,
             self.dialect,
-            self.rewrite_context().await,
+            self.rewrite_context(event.catalog.clone()).await,
         );
 
         if let Some(duration) = event.parse_duration {
@@ -300,7 +304,7 @@ impl QueryLogger {
         receiver.max_capacity() - receiver.capacity()
     }
 
-    async fn rewrite_context(&self) -> RewriteContext {
+    async fn rewrite_context(&self, catalog: Option<SqlIdentifier>) -> RewriteContext {
         // Unlike in the adapter, we just chug along if there's no schema catalog available.
         let schema_catalog = self
             .schema_catalog_handle
@@ -311,8 +315,9 @@ impl QueryLogger {
             self.dialect.into(),
             schema_catalog,
             self.search_path.clone(),
-            None,
+            catalog,
         )
+        .with_url_database(self.url_database.clone())
     }
 }
 
@@ -330,6 +335,7 @@ mod tests {
         EventType, QueryExecutionEvent, QueryLogMode, ReadysetExecutionEvent, SqlQueryType,
     };
     use readyset_sql::Dialect;
+    use readyset_sql_parsing::{ParsingPreset, parse_query_with_config};
     use readyset_sql_passes::adapter_rewrites::AdapterRewriteParams;
     use readyset_util::shutdown;
     use schema_catalog::SchemaCatalogHandle;
@@ -345,6 +351,7 @@ mod tests {
             DIALECT,
             vec!["public".into()],
             SchemaCatalogHandle::new(),
+            Some("db1".into()),
         )
     }
 
@@ -380,6 +387,7 @@ mod tests {
             event: EventType::Query,
             sql_type: SqlQueryType::Read,
             query: None,
+            catalog: None,
             query_id,
             parse_duration: None,
             upstream_duration: None,
@@ -578,6 +586,35 @@ mod tests {
                 Some(qid_str.as_str()),
                 "query_id label missing in verbose mode: {labels:?}"
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn verbose_mode_labels_query_on_event_catalog() {
+        let mut event = cache_read_event(None);
+
+        for (database, catalog, labeled) in [
+            ("db1", None, true),
+            ("db2", None, false),
+            ("db1", Some("db2".into()), false),
+            ("db2", Some("db2".into()), true),
+        ] {
+            let stmt = format!("select a from {database}.public.t");
+            let sql_query = parse_query_with_config(ParsingPreset::OnlySqlparser, DIALECT, &stmt)
+                .expect("failed to parse test query");
+            event.query = Some(Arc::new(sql_query));
+            event.catalog = catalog;
+            let recorder = DebuggingRecorder::new();
+            let snapshotter = recorder.snapshotter();
+            let guard = metrics::set_default_local_recorder(&recorder);
+            new_logger(QueryLogMode::Verbose).handle_event(&event).await;
+            drop(guard);
+
+            let label_sets = find_execution_count_labels(&snapshotter);
+            assert!(!label_sets.is_empty());
+            for labels in &label_sets {
+                assert_eq!(labels.contains_key("query"), labeled, "{labels:?}");
+            }
         }
     }
 }

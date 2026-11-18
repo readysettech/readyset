@@ -1,6 +1,7 @@
 use std::time::Duration;
 use std::{assert_matches, mem};
 
+use readyset_adapter::backend::MigrationMode;
 use readyset_adapter::query_status_cache::MigrationStyle;
 use readyset_client_metrics::QueryDestination;
 use readyset_client_test_helpers::psql_helpers::{self, PostgreSQLAdapter};
@@ -168,6 +169,109 @@ async fn three_part_name_on_url_database() {
     shutdown_tx.shutdown().await;
 }
 
+/// Run `statements` in `db` on the upstream.
+async fn run_upstream(db: &str, statements: &str) {
+    let mut config = psql_helpers::upstream_config();
+    config.dbname(db);
+    let upstream = psql_helpers::connect(config).await;
+    upstream.simple_query(statements).await.unwrap();
+}
+
+const QUERY: &str = "SELECT b FROM t WHERE a = 1";
+
+/// A session on a replicated database reads that database's rows from its own deep caches.
+#[tokio::test(flavor = "multi_thread")]
+#[tags(serial)]
+#[upstream(postgres)]
+async fn caches_each_database() {
+    readyset_tracing::init_test_logging();
+
+    let (url_db, other_db) = create_databases().await;
+    run_upstream(
+        &other_db,
+        "UPDATE t SET b = 2; CREATE VIEW v AS SELECT a, b FROM t",
+    )
+    .await;
+
+    let (rs_opts, _handle, shutdown_tx) = TestBuilder::default()
+        .recreate_database(false)
+        .replicate_db(&url_db)
+        .fallback(true)
+        .replication_catalogs(vec![other_db.clone()])
+        .migration_mode(MigrationMode::OutOfBand)
+        .migration_style(MigrationStyle::Explicit)
+        // Only sqlparser parses three-part names.
+        .parsing_preset(ParsingPreset::for_prod())
+        .build::<PostgreSQLAdapter>()
+        .await;
+    let url_rs = connect(&rs_opts, &url_db).await;
+    let other_rs = connect(&rs_opts, &other_db).await;
+
+    let create = "CREATE CACHE FROM SELECT b FROM t WHERE a = $1";
+    eventually!(url_rs.simple_query(create).await.is_ok());
+    eventually!(other_rs.simple_query(create).await.is_ok());
+    wait_for_cache_read(&url_rs, QUERY, "1").await;
+    wait_for_cache_read(&other_rs, QUERY, "2").await;
+
+    // A write reaches only the cache on its own database.
+    run_upstream(&other_db, "UPDATE t SET b = 20").await;
+    wait_for_cache_read(&other_rs, QUERY, "20").await;
+    wait_for_cache_read(&url_rs, QUERY, "1").await;
+    run_upstream(&url_db, "UPDATE t SET b = 10").await;
+    wait_for_cache_read(&url_rs, QUERY, "10").await;
+    wait_for_cache_read(&other_rs, QUERY, "20").await;
+
+    // Names with a schema or the session's database read the same cache.
+    wait_for_cache_read(&other_rs, "SELECT b FROM public.t WHERE a = 1", "20").await;
+    let three_part = format!("SELECT b FROM {other_db}.public.t WHERE a = 1");
+    wait_for_cache_read(&other_rs, &three_part, "20").await;
+
+    // A view resolves its tables in its own database.
+    let create = "CREATE CACHE FROM SELECT b FROM v WHERE a = $1";
+    eventually!(other_rs.simple_query(create).await.is_ok());
+    wait_for_cache_read(&other_rs, "SELECT b FROM v WHERE a = 1", "20").await;
+
+    // Dropping a cache by name leaves the other database's cache of the same statement.
+    let named = "SELECT a FROM t WHERE b = $1";
+    let create = format!("CREATE CACHE q FROM {named}");
+    eventually!(url_rs.simple_query(&create).await.is_ok());
+    let create = format!("CREATE CACHE q_other FROM {named}");
+    eventually!(other_rs.simple_query(&create).await.is_ok());
+    wait_for_cache_read(&url_rs, "SELECT a FROM t WHERE b = 10", "1").await;
+    wait_for_cache_read(&other_rs, "SELECT a FROM t WHERE b = 20", "1").await;
+    other_rs.simple_query("DROP CACHE q_other").await.unwrap();
+    other_rs
+        .simple_query("SELECT a FROM t WHERE b = 20")
+        .await
+        .unwrap();
+    let info = psql_helpers::last_query_info(&other_rs).await;
+    assert_matches!(info.destination, QueryDestination::Upstream, "{info:?}");
+    wait_for_cache_read(&url_rs, "SELECT a FROM t WHERE b = 10", "1").await;
+
+    // A cache that keeps its literals inline serves and is dropped on its own database.
+    let kept = "SELECT b FROM t WHERE a = 1 AND a < 5";
+    let prepared = "SELECT b FROM t WHERE a = $1 AND a < 5";
+    for (conn, name, expected) in [(&url_rs, "kept", 10), (&other_rs, "kept_other", 20)] {
+        let create = format!("CREATE CACHE {name} WITH (AUTOPARAM OFF) FROM {prepared}");
+        eventually!(conn.simple_query(&create).await.is_ok());
+        wait_for_cache_read(conn, kept, &expected.to_string()).await;
+        let rows = conn.query(prepared, &[&1i32]).await.unwrap();
+        assert_eq!(rows[0].get::<_, i32>(0), expected);
+        let info = psql_helpers::last_query_info(conn).await;
+        assert_matches!(info.destination, QueryDestination::Readyset(_), "{info:?}");
+    }
+    other_rs
+        .simple_query("DROP CACHE kept_other")
+        .await
+        .unwrap();
+    other_rs.simple_query(kept).await.unwrap();
+    let info = psql_helpers::last_query_info(&other_rs).await;
+    assert_matches!(info.destination, QueryDestination::Upstream, "{info:?}");
+    wait_for_cache_read(&url_rs, kept, "10").await;
+
+    shutdown_tx.shutdown().await;
+}
+
 /// The value of the variable `name` in `SHOW READYSET STATUS`.
 async fn status_value(conn: &Client, name: &str) -> Option<String> {
     conn.simple_query("SHOW READYSET STATUS")
@@ -268,6 +372,10 @@ async fn stops_and_starts_each_channel() {
         assert_eq!(channels, vec![String::new(), other_db.clone()]);
     });
 
+    let other_rs = connect(&rs_opts, &other_db).await;
+    wait_for_cache_read(&rs, QUERY, "1").await;
+    wait_for_cache_read(&other_rs, QUERY, "1").await;
+
     let other = format!("FOR CHANNEL '{other_db}'");
     rs.simple_query(&format!("ALTER READYSET STOP REPLICATION {other}"))
         .await
@@ -276,6 +384,13 @@ async fn stops_and_starts_each_channel() {
     assert_eq!(channel_status(&rs, "").await, "Running");
     wait_for_slot(&other_db, false).await;
     wait_for_slot(&url_db, true).await;
+    let position = wal_position().await;
+
+    // The stopped channel's caches keep their rows while the other channel replicates.
+    run_upstream(&url_db, "UPDATE t SET b = 2").await;
+    run_upstream(&other_db, "UPDATE t SET b = 2").await;
+    wait_for_cache_read(&rs, QUERY, "2").await;
+    wait_for_cache_read(&other_rs, QUERY, "1").await;
 
     for statement in [
         format!("ALTER READYSET STOP REPLICATION {other}"),
@@ -286,7 +401,6 @@ async fn stops_and_starts_each_channel() {
         assert!(rs.simple_query(&statement).await.is_err(), "{statement}");
     }
 
-    let position = wal_position().await;
     rs.simple_query(&format!(
         "ALTER READYSET SET REPLICATION POSITION '{position}' {other}"
     ))
@@ -303,6 +417,7 @@ async fn stops_and_starts_each_channel() {
         .unwrap();
     assert_eq!(channel_status(&rs, &other_db).await, "Running");
     wait_for_slot(&other_db, true).await;
+    wait_for_cache_read(&other_rs, QUERY, "2").await;
 
     // The URL database's channel is '', and its name also refers to it.
     for channel in ["", url_db.as_str()] {

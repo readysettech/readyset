@@ -2138,7 +2138,8 @@ where
     }
 
     /// Connect this session to `db` on the upstream, for upstreams that bind each connection to
-    /// one database. Only shallow cache mode serves databases other than the upstream URL's.
+    /// one database. Deep caches serve the databases that the controller replicates, so a session
+    /// on another database gets shallow caches only, or an error in deep cache mode.
     pub async fn set_upstream_database(&mut self, db: &str) -> Result<(), DB::Error> {
         let Some(config) = &self.state.upstream_config else {
             return Ok(());
@@ -2154,8 +2155,13 @@ where
         if url_db.as_deref() == Some(db) {
             return Ok(());
         }
-        if !self.settings.cache_mode.is_shallow() {
-            unsupported!("Database {db} unavailable outside shallow cache mode");
+        if !self.settings.cache_mode.is_shallow()
+            && !self.connectors.noria.replicates_database(db).await?
+        {
+            if self.settings.cache_mode.is_deep() {
+                unsupported!("Database {db} not replicated");
+            }
+            self.settings.cache_mode = CacheMode::Shallow;
         }
         self.connectors.noria.set_upstream_database(db.into());
         Ok(())

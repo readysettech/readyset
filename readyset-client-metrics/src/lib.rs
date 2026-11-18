@@ -8,7 +8,7 @@ use clap::ValueEnum;
 use metrics::SharedString;
 use readyset_client::query::QueryId;
 use readyset_errors::{ReadySetError, internal};
-use readyset_sql::ast::{Relation, SqlQuery};
+use readyset_sql::ast::{Relation, SqlIdentifier, SqlQuery};
 use serde::Serialize;
 
 /// Similar to logging levels, this enum allows control over how much data is
@@ -48,6 +48,9 @@ pub struct QueryExecutionEvent {
 
     /// SqlQuery associated with this execution event.
     pub query: Option<Arc<SqlQuery>>,
+
+    /// The database that `query` runs on, or `None` for the database in the upstream URL.
+    pub catalog: Option<SqlIdentifier>,
 
     /// If query has an assigned readyset id
     pub query_id: Option<QueryId>,
@@ -254,6 +257,7 @@ impl QueryExecutionEvent {
             event: t,
             sql_type: SqlQueryType::Other,
             query: None,
+            catalog: None,
             query_id: None,
             parse_duration: None,
             upstream_duration: None,
