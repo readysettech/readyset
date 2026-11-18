@@ -1407,6 +1407,7 @@ where
     ) -> Result<(QueryResult<'a, DB>, ProxyState), DB::Error> {
         Self::check_routing(&self.connectors, &mut self.state).await?;
         Self::reread_settings(&mut self.connectors, &self.settings, &mut self.state).await;
+        Self::track_committed_writes(&mut self.connectors, self.state.wait_on_write).await;
         self.state.last_query = None;
         self.state.pending_proxy_reason = None;
         if self
@@ -1882,7 +1883,7 @@ where
             prepare_proxy_reason,
         );
 
-        Self::hold_committed_write(&mut self.state, result.is_ok()).await;
+        Self::hold_committed_write(&mut self.state, &result).await;
         let proxy_state = self.state.proxy_state;
         result.map(|r| (r, proxy_state))
     }

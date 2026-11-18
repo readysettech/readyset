@@ -1,9 +1,12 @@
 //! E2E tests for `--wait-on-write-ms` and the `readyset.wait_on_write_ms` session setting: the
-//! reply to a committed write is held until the replicator has applied that write.
+//! reply to a committed write is held until the replicator has applied that write. Postgres
+//! writes wait on a write marker, and MySQL writes on their own transaction's GTID.
 use std::time::{Duration, Instant};
 
-use readyset_adapter::backend::{BackendBuilder, UnsupportedSetMode};
+use mysql_async::prelude::Queryable;
+use readyset_adapter::backend::{BackendBuilder, QueryInfo, UnsupportedSetMode};
 use readyset_client_metrics::QueryDestination;
+use readyset_client_test_helpers::mysql_helpers::{self, MySQLAdapter};
 use readyset_client_test_helpers::psql_helpers::{self, PostgreSQLAdapter};
 use readyset_client_test_helpers::{Adapter, TestBuilder, TestShutdownSender};
 use readyset_server::Handle;
@@ -398,6 +401,178 @@ async fn reads_skip_the_caches_until_a_write_is_confirmed() {
         matches!(destination, QueryDestination::Readyset(_)),
         "{destination:?}: {reason}"
     );
+
+    s.shutdown_tx.shutdown().await;
+}
+
+struct MySqlSetup {
+    readyset: mysql_async::Conn,
+    handle: Handle,
+    shutdown_tx: TestShutdownSender<MySQLAdapter>,
+}
+
+/// Starts Readyset over a MySQL database `db` that holds a replicated table `t`, with a cache
+/// that serves `SELECT v FROM t WHERE id = ?`.
+async fn mysql_setup(db: &str, wait_on_write_ms: u64, require_gtid: bool) -> MySqlSetup {
+    readyset_tracing::init_test_logging();
+    mysql_helpers::recreate_database(db).await;
+    let upstream_opts = mysql_helpers::upstream_config().db_name(Some(db));
+    let mut upstream = mysql_async::Conn::new(upstream_opts).await.unwrap();
+    upstream
+        .query_drop("CREATE TABLE t (id INT PRIMARY KEY, v INT); INSERT INTO t VALUES (1, 10);")
+        .await
+        .unwrap();
+
+    let backend = BackendBuilder::default()
+        .require_authentication(false)
+        .wait_on_write_ms(Some(wait_on_write_ms));
+    let (rs_opts, handle, shutdown_tx) = TestBuilder::new(backend)
+        .recreate_database(false)
+        .replicate_db(db)
+        .fallback(true)
+        .require_gtid(require_gtid)
+        .build::<MySQLAdapter>()
+        .await;
+    let mut readyset = mysql_async::Conn::new(rs_opts).await.unwrap();
+    eventually!(
+        readyset
+            .query_drop("CREATE CACHE FROM SELECT v FROM t WHERE id = ?")
+            .await
+            .is_ok()
+    );
+    eventually! {
+        mysql_read(&mut readyset, 1).await.0 == Some(10)
+    }
+    MySqlSetup {
+        readyset,
+        handle,
+        shutdown_tx,
+    }
+}
+
+/// Reads `v` of row `id`, and where the read went.
+async fn mysql_read(readyset: &mut mysql_async::Conn, id: i32) -> (Option<i32>, QueryInfo) {
+    let v = readyset
+        .exec_first("SELECT v FROM t WHERE id = ?", (id,))
+        .await
+        .unwrap();
+    let info = readyset
+        .query_first("EXPLAIN LAST STATEMENT")
+        .await
+        .unwrap()
+        .unwrap();
+    (v, info)
+}
+
+/// Asserts that the cache serves row `id` with `v`.
+async fn assert_cached(readyset: &mut mysql_async::Conn, id: i32, v: i32) {
+    let (read, info) = mysql_read(readyset, id).await;
+    assert!(
+        matches!(info.destination, QueryDestination::Readyset(_)),
+        "{:?}: {}",
+        info.destination,
+        info.reason
+    );
+    assert_eq!(read, Some(v));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[tags(serial, slow)]
+#[upstream(mysql, modern, gtid)]
+async fn mysql_committed_writes_are_cached_before_they_are_acknowledged() {
+    let mut s = mysql_setup("wait_on_write_mysql_held", 30_000, true).await;
+
+    // An autocommit write over the text protocol.
+    s.readyset
+        .query_drop("INSERT INTO t VALUES (2, 20)")
+        .await
+        .unwrap();
+    assert_cached(&mut s.readyset, 2, 20).await;
+
+    // An autocommit write over the binary protocol.
+    s.readyset
+        .exec_drop("UPDATE t SET v = ? WHERE id = ?", (21, 2))
+        .await
+        .unwrap();
+    assert_cached(&mut s.readyset, 2, 21).await;
+
+    // A write in a transaction is cached by the time its COMMIT is acknowledged.
+    for statement in ["BEGIN", "INSERT INTO t VALUES (3, 30)", "COMMIT"] {
+        s.readyset.query_drop(statement).await.unwrap();
+    }
+    assert_cached(&mut s.readyset, 3, 30).await;
+
+    s.shutdown_tx.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[tags(serial, slow)]
+#[upstream(mysql, modern, gtid)]
+async fn mysql_a_write_is_acknowledged_once_its_wait_reaches_the_limit() {
+    let limit = Duration::from_millis(300);
+    let mut s = mysql_setup("wait_on_write_mysql_limit", 300, true).await;
+    s.handle.stop_replication(None).await.unwrap();
+
+    let start = Instant::now();
+    s.readyset
+        .query_drop("INSERT INTO t VALUES (2, 20)")
+        .await
+        .unwrap();
+    assert!(start.elapsed() >= limit);
+    let (_, info) = mysql_read(&mut s.readyset, 1).await;
+    assert_eq!(
+        (info.destination, info.reason.as_str()),
+        (QueryDestination::Upstream, "unconfirmed_write")
+    );
+
+    s.shutdown_tx.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[tags(serial, slow)]
+#[upstream(mysql, modern, gtid)]
+async fn mysql_a_statement_that_commits_implicitly_is_held() {
+    let limit = Duration::from_millis(300);
+    let mut s = mysql_setup("wait_on_write_mysql_implicit", 300, true).await;
+    // With replication stopped, a held statement waits for the whole limit.
+    s.handle.stop_replication(None).await.unwrap();
+
+    // A second BEGIN and a DDL each commit the transaction open before them, and the DDL leaves
+    // none open for the INSERT that follows it.
+    let statements = [
+        ("BEGIN", false),
+        ("INSERT INTO t VALUES (2, 20)", false),
+        ("BEGIN", true),
+        ("INSERT INTO t VALUES (3, 30)", false),
+        ("CREATE TABLE u (id INT PRIMARY KEY)", true),
+        ("INSERT INTO t VALUES (4, 40)", true),
+    ];
+    for (statement, commits) in statements {
+        let start = Instant::now();
+        s.readyset.query_drop(statement).await.unwrap();
+        assert!(
+            !commits || start.elapsed() >= limit,
+            "{statement} was not held"
+        );
+    }
+
+    s.shutdown_tx.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[tags(serial, slow)]
+#[upstream(mysql, modern, gtid)]
+async fn mysql_writes_are_not_held_without_gtid_replication() {
+    let mut s = mysql_setup("wait_on_write_mysql_file", 30_000, false).await;
+    s.handle.stop_replication(None).await.unwrap();
+
+    let start = Instant::now();
+    s.readyset
+        .query_drop("INSERT INTO t VALUES (2, 20)")
+        .await
+        .unwrap();
+    assert!(start.elapsed() < Duration::from_secs(10));
+    assert_cached(&mut s.readyset, 1, 10).await;
 
     s.shutdown_tx.shutdown().await;
 }

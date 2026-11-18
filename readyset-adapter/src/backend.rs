@@ -139,6 +139,7 @@ use tracing::{debug, error, info, trace, warn};
 
 use crate::query_status_cache::{InlineLiteralRegistration, QueryStatusCache};
 use crate::status_reporter::ReadySetStatusReporter;
+use crate::upstream_database::CommittedWrite;
 pub use crate::upstream_database::UpstreamPrepare;
 use crate::utils::{create_dummy_column, time_or_null};
 use crate::{QueryHandler, UpstreamDatabase, UpstreamDestination, create_dummy_schema};
@@ -2721,17 +2722,47 @@ where
         self.state.proxy_state.in_transaction_or_implicit()
     }
 
-    /// Holds a write that has just committed until the replicator has applied it, when the
-    /// session is configured to. Runs after every statement; `succeeded` is whether that
-    /// statement did.
-    async fn hold_committed_write(state: &mut BackendState<DB>, succeeded: bool) {
-        let committed = state.write_tracker.take_committed_write(state.proxy_state);
-        if !(committed && succeeded) {
-            return;
+    /// Has the upstream report where the session's writes land, when the session holds them for
+    /// `wait_on_write`. Runs before every statement, so that a statement that commits a write
+    /// reports it.
+    async fn track_committed_writes(
+        connectors: &mut BackendConnectors<DB>,
+        wait_on_write: Option<Duration>,
+    ) {
+        if wait_on_write.is_some()
+            && let Some(upstream) = connectors.upstream.as_mut()
+        {
+            upstream.track_committed_writes().await;
         }
+    }
+
+    /// Holds a write that has just committed until the replicator has applied it, when the
+    /// session is configured to. Runs after every statement, with its `result`.
+    async fn hold_committed_write(
+        state: &mut BackendState<DB>,
+        result: &Result<QueryResult<'_, DB>, DB::Error>,
+    ) {
+        let committed = state.write_tracker.take_committed_write(state.proxy_state);
+        let Ok(result) = result else { return };
         let (Some(limit), Some(upstream_config)) = (state.wait_on_write, &state.upstream_config)
         else {
             return;
+        };
+        let upstream_result = match result {
+            QueryResult::Upstream(result, ..) | QueryResult::UpstreamBufferedInMemory(result) => {
+                Some(result)
+            }
+            QueryResult::Noria(_)
+            | QueryResult::Shallow(_)
+            | QueryResult::Parser(_)
+            | QueryResult::ReadysetSchema(_) => None,
+        };
+        let position = match DB::committed_write(upstream_result) {
+            // The upstream reports a commit with the statement that made it, be it a COMMIT, a
+            // second BEGIN or a DDL, so its report is what decides.
+            CommittedWrite::At(position) => Some(position),
+            CommittedWrite::FollowWithMarker if committed => None,
+            CommittedWrite::FollowWithMarker | CommittedWrite::NotTracked => return,
         };
         let write_acks = state.write_acks.get_or_init(|| {
             WriteAcks::spawn::<DB>(
@@ -2740,7 +2771,7 @@ where
                 Arc::clone(&state.authority),
             )
         });
-        let ack = write_acks.wait_applied(limit).await;
+        let ack = write_acks.wait_applied(limit, position).await;
         state.write_tracker.on_write_ack(ack);
     }
 

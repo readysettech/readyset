@@ -45,6 +45,7 @@ readyset-sql = { path = "../readyset-sql" }
 readyset-sql-passes = { path = "../readyset-sql-passes" }
 readyset-shallow = { path = "../readyset-shallow" }
 readyset-util = { path = "../readyset-util" }
+replication-offset = { path = "../replication-offset" }
 
 [dev-dependencies]
 futures = { workspace = true }

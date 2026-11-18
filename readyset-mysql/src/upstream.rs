@@ -7,17 +7,17 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use itertools::Itertools;
 use metrics::gauge;
-use mysql_async::consts::{CapabilityFlags, Command, StatusFlags};
+use mysql_async::consts::{CapabilityFlags, Command, SessionStateType, StatusFlags};
 use mysql_async::prelude::Queryable;
-use mysql_async::{ChangeUserOpts, Column, Conn, Opts, OptsBuilder, Row, UrlError};
+use mysql_async::{ChangeUserOpts, Column, Conn, OkPacket, Opts, OptsBuilder, Row, UrlError};
 use mysql_srv::{MsqlSrvError, QueryResultWriter};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::runtime::RuntimeFlavor;
-use tracing::{debug, error, info_span, Instrument};
+use tracing::{debug, error, info_span, warn, Instrument};
 
 use database_utils::tls::{get_mysql_tls_config, ServerCertVerification};
 use readyset_adapter::upstream_database::{
-    fingerprint_rows, AclProbeOutcome, PendingFill, Refresh, UpstreamDestination,
+    fingerprint_rows, AclProbeOutcome, CommittedWrite, PendingFill, Refresh, UpstreamDestination,
     UpstreamStatementId,
 };
 use readyset_adapter::{UpstreamConfig, UpstreamDatabase, UpstreamPrepare};
@@ -34,6 +34,7 @@ use readyset_sql::ast::{CommitStatement, Literal, Relation, RollbackStatement, S
 use readyset_sql::{Dialect, DialectDisplay};
 use readyset_util::hash::hash;
 use readyset_util::SizeOf;
+use replication_offset::{GtidSet, WritePosition};
 
 use crate::backend::write_query_results;
 use crate::query_handler::{results_encoding, COLLATION_CONNECTION};
@@ -185,6 +186,8 @@ pub enum QueryResult<'a> {
         /// The OK packet's human readable trailer, such as the `Records: 3  Duplicates: 2
         /// Warnings: 2` summary of a multi-row INSERT.
         info: Box<[u8]>,
+        /// The GTIDs the OK packet reports for the transaction the statement committed.
+        session_gtids: Option<Box<[u8]>>,
     },
     ReadResult {
         stream: ReadResultStream<'a>,
@@ -193,6 +196,8 @@ pub enum QueryResult<'a> {
     Command {
         status_flags: StatusFlags,
         warnings: u16,
+        /// The GTIDs the OK packet reports for the transaction the command committed.
+        session_gtids: Option<Box<[u8]>>,
     },
 }
 
@@ -231,6 +236,7 @@ impl<'a> QueryResult<'a> {
             QueryResult::Command {
                 status_flags,
                 warnings,
+                ..
             } => {
                 let Some(writer) = writer else {
                     return Ok(None);
@@ -249,6 +255,7 @@ impl<'a> QueryResult<'a> {
                 status_flags,
                 warnings,
                 info,
+                ..
             } => {
                 let Some(writer) = writer else {
                     return Ok(None);
@@ -387,6 +394,9 @@ impl Refresh for QueryResult<'_> {
 pub struct MySqlUpstream {
     conn: Conn,
     prepared_statements: HashMap<StatementID, mysql_async::Statement>,
+    /// Whether the session has asked the upstream to report the GTIDs of its commits. A reset
+    /// of the session undoes that.
+    tracks_gtids: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -441,6 +451,7 @@ macro_rules! handle_query_result {
                 status_flags: ok_packet.status_flags(),
                 warnings: ok_packet.warnings(),
                 info: ok_packet.info_ref().unwrap_or_default().into(),
+                session_gtids: session_gtids(ok_packet),
             })
         }
     }};
@@ -491,6 +502,8 @@ impl MySqlUpstream {
         if interactive {
             builder = builder.add_capability(CapabilityFlags::CLIENT_INTERACTIVE);
         }
+        // Lets the upstream report the GTID of each transaction the session commits.
+        builder = builder.add_capability(CapabilityFlags::CLIENT_SESSION_TRACK);
         builder = with_startup_settings(builder, system_props(), interactive);
         let opts: Opts = builder.into();
         let span = info_span!(
@@ -626,6 +639,7 @@ impl UpstreamDatabase for MySqlUpstream {
         Ok(Self {
             conn,
             prepared_statements,
+            tracks_gtids: false,
         })
     }
 
@@ -644,6 +658,7 @@ impl UpstreamDatabase for MySqlUpstream {
 
     async fn reset(&mut self) -> Result<(), Self::Error> {
         self.conn.reset().await?;
+        self.tracks_gtids = false;
         Ok(())
     }
 
@@ -671,6 +686,7 @@ impl UpstreamDatabase for MySqlUpstream {
             )
             .await
             .map_err(Error::MySql)?;
+        self.tracks_gtids = false;
         Ok(())
     }
 
@@ -918,6 +934,7 @@ impl UpstreamDatabase for MySqlUpstream {
         Ok(QueryResult::Command {
             status_flags: self.conn.status(),
             warnings: self.conn.get_warnings(),
+            session_gtids: None,
         })
     }
 
@@ -931,6 +948,7 @@ impl UpstreamDatabase for MySqlUpstream {
         Ok(QueryResult::Command {
             status_flags: self.conn.status(),
             warnings: self.conn.get_warnings(),
+            session_gtids: self.conn.last_ok_packet().and_then(session_gtids),
         })
     }
 
@@ -945,7 +963,37 @@ impl UpstreamDatabase for MySqlUpstream {
         Ok(QueryResult::Command {
             status_flags: self.conn.status(),
             warnings: self.conn.get_warnings(),
+            session_gtids: None,
         })
+    }
+
+    async fn track_committed_writes(&mut self) {
+        // The upstream takes the setting only outside a transaction, so a session that starts to
+        // hold its writes inside one asks once that transaction has ended.
+        let in_trx = (self.conn.status()).contains(StatusFlags::SERVER_STATUS_IN_TRANS);
+        if !self.tracks_gtids && !in_trx {
+            track_own_gtids(&mut self.conn).await;
+            // An upstream that refuses is not asked again until the session is reset.
+            self.tracks_gtids = true;
+        }
+    }
+
+    fn committed_write(result: Option<&Self::QueryResult<'_>>) -> CommittedWrite {
+        let session_gtids = match result {
+            Some(QueryResult::WriteResult { session_gtids, .. })
+            | Some(QueryResult::Command { session_gtids, .. }) => session_gtids,
+            Some(QueryResult::ReadResult { .. }) | None => return CommittedWrite::NotTracked,
+        };
+        let Some(session_gtids) = session_gtids else {
+            return CommittedWrite::NotTracked;
+        };
+        match GtidSet::parse_session_track(session_gtids) {
+            Ok(gtids) => CommittedWrite::At(WritePosition::Gtids(gtids)),
+            Err(error) => {
+                warn!(%error, "Failed to read the GTIDs the upstream reported for a commit");
+                CommittedWrite::NotTracked
+            }
+        }
     }
 
     async fn fetch_warnings(&mut self, encoding: Encoding) -> Result<Vec<Warning>, Error> {
@@ -1050,6 +1098,27 @@ fn valid_mysql_name(name: &str) -> bool {
         && name
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+}
+
+/// The GTIDs `ok` reports for the transaction it committed, if the session tracks them. Session
+/// state that fails to parse carries none.
+fn session_gtids(ok: &OkPacket<'_>) -> Option<Box<[u8]>> {
+    ok.session_state_info()
+        .ok()?
+        .iter()
+        .find(|state| state.data_type() == SessionStateType::SESSION_TRACK_GTIDS)
+        .map(|state| state.data_ref().into())
+}
+
+/// Has the upstream report the GTID of each transaction the session commits, which a held write
+/// waits for. A session whose upstream refuses keeps working, without its writes tracked.
+async fn track_own_gtids(conn: &mut Conn) {
+    if let Err(error) = conn
+        .query_drop("SET SESSION session_track_gtids = OWN_GTID")
+        .await
+    {
+        debug!(%error, "The upstream does not report the GTIDs of the session's commits");
+    }
 }
 
 /// Apply settings read from the upstream at startup, so mysql_async does not query them again on

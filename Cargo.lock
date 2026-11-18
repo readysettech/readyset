@@ -6844,6 +6844,7 @@ dependencies = [
  "readyset-tracing",
  "readyset-util",
  "regex",
+ "replication-offset",
  "reqwest 0.13.5",
  "streaming-iterator",
  "test-discovery",

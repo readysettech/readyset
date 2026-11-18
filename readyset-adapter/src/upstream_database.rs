@@ -16,6 +16,7 @@ use readyset_sql::ast::{
     CommitStatement, Literal, Relation, RollbackStatement, SetStatement, SqlIdentifier,
 };
 use readyset_util::SizeOf;
+use replication_offset::WritePosition;
 use replication_offset::postgres::Lsn;
 
 use crate::shallow_key::ShallowKey;
@@ -85,6 +86,18 @@ pub trait IsFatalError {
 pub enum AclProbeOutcome {
     Authorized,
     Denied,
+}
+
+/// Where a write that just committed is in the upstream's change log
+/// ([`UpstreamDatabase::committed_write`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CommittedWrite {
+    /// The connection cannot tell; a write marker emitted after the commit follows it.
+    FollowWithMarker,
+    /// At this position.
+    At(WritePosition),
+    /// Nowhere the replicator applies, as for a statement that committed no write.
+    NotTracked,
 }
 
 /// Order-insensitive hash of engine-reported privilege rows, used as a grant
@@ -337,6 +350,18 @@ pub trait UpstreamDatabase: Sized + Send {
     async fn emit_write_marker(&mut self) -> Result<Option<Lsn>, Self::Error> {
         Ok(None)
     }
+
+    /// Return where the write that a statement committed is in the upstream's change log, given
+    /// the statement's `result` when the upstream ran it. The default implementation returns
+    /// [`CommittedWrite::FollowWithMarker`], for upstreams that locate writes with markers.
+    fn committed_write(_result: Option<&Self::QueryResult<'_>>) -> CommittedWrite {
+        CommittedWrite::FollowWithMarker
+    }
+
+    /// Have the upstream report where each write the session commits lands, for
+    /// [`Self::committed_write`], on an upstream that reports it only when asked. Called before
+    /// each statement of a session that holds its writes. The default implementation does nothing.
+    async fn track_committed_writes(&mut self) {}
 
     /// Return `SET` statements that give each setting in `names` the value it has on this
     /// connection. The default implementation returns none, for upstreams whose `SET` is not

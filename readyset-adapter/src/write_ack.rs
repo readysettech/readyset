@@ -1,9 +1,11 @@
 //! Holds the acknowledgement of a committed write until the replicator has applied it.
 //!
-//! One task serves every session. For each batch of waiting writes it emits a write marker on
-//! its own upstream connection, which lands in the upstream's change log after all of their
-//! commits, then asks the controller when the replicator has applied that marker. A few markers
-//! can wait for the replicator at once, so a write that commits during a wait gets the next one.
+//! One task serves every session. For each batch of waiting writes it asks the controller when
+//! the replicator has applied them: at their own positions when the upstream named them, as
+//! MySQL does with GTIDs, and otherwise at a write marker the task emits on its own upstream
+//! connection, which lands in the upstream's change log after all of their commits. A few
+//! batches can wait for the replicator at once, so a write that commits during a wait gets the
+//! next one.
 
 use std::mem;
 use std::sync::{Arc, OnceLock};
@@ -17,7 +19,7 @@ use readyset_client::consensus::Authority;
 use readyset_errors::ReadySetError;
 use readyset_util::logging::{ADAPTER_WRITE_ACK, rate_limit};
 use replication_offset::postgres::Lsn;
-use replication_offset::{WritePosition, WriteWait};
+use replication_offset::{GtidSet, WritePosition, WriteWait};
 use tokio::sync::{OwnedSemaphorePermit, RwLock, Semaphore, mpsc, oneshot};
 use tokio::time::timeout;
 use tracing::warn;
@@ -29,10 +31,10 @@ use crate::upstream_servers;
 /// its own limit.
 const QUEUE_CAPACITY: usize = 1024;
 
-/// How many markers can wait for the replicator at once. Markers go out one at a time, so this
-/// bounds the controller requests that wait at once rather than how often markers go out.
-/// Writes that commit while all of them are waiting share the next marker.
-const MAX_MARKERS_IN_FLIGHT: usize = 32;
+/// How many batches of writes can wait for the replicator at once. Batches start one at a time,
+/// so this bounds the controller requests that wait at once rather than how often batches start.
+/// Writes that commit while all of them are waiting share the next batch.
+const MAX_BATCHES_IN_FLIGHT: usize = 32;
 
 /// Program name of the task's upstream connection.
 const READYSET_WRITE_ACK: &str = "READYSET_WRITE_ACK";
@@ -69,6 +71,8 @@ struct Waiter {
     ack: oneshot::Sender<WriteAck>,
     /// How long the write can be held.
     limit: Duration,
+    /// Where the write is in the upstream's change log, when the upstream named it.
+    position: Option<WritePosition>,
 }
 
 /// The writes that wait on one marker.
@@ -77,7 +81,7 @@ struct Batch {
     waiters: Vec<Waiter>,
     /// Where the writes are in the upstream's change log.
     position: WritePosition,
-    /// Keeps one of the markers that can wait at once taken until the batch is released.
+    /// Keeps one of the batches that can wait at once taken until the batch is released.
     _slot: OwnedSemaphorePermit,
 }
 
@@ -102,13 +106,22 @@ impl WriteAcks {
         }
     }
 
-    /// Waits until the replicator has applied every write that committed before this call, for
-    /// at most `limit`.
-    pub(crate) async fn wait_applied(&self, limit: Duration) -> WriteAck {
+    /// Waits until the replicator has applied the write at `position`, or without one every
+    /// write that committed before this call, for at most `limit`.
+    pub(crate) async fn wait_applied(
+        &self,
+        limit: Duration,
+        position: Option<WritePosition>,
+    ) -> WriteAck {
         let start = Instant::now();
         let (ack, outcome) = oneshot::channel();
         let ack = timeout(limit, async {
-            self.waiters.send(Waiter { ack, limit }).await.ok()?;
+            let waiter = Waiter {
+                ack,
+                limit,
+                position,
+            };
+            self.waiters.send(waiter).await.ok()?;
             outcome.await.ok()
         })
         .await
@@ -132,14 +145,14 @@ async fn run<DB: UpstreamDatabase>(
 ) {
     let controller = ReadySetHandle::new(authority).await;
     let mut upstream: Option<DB> = None;
-    let slots = Arc::new(Semaphore::new(MAX_MARKERS_IN_FLIGHT));
-    let (overdue_tx, mut overdue_rx) = mpsc::channel(MAX_MARKERS_IN_FLIGHT);
+    let slots = Arc::new(Semaphore::new(MAX_BATCHES_IN_FLIGHT));
+    let (overdue_tx, mut overdue_rx) = mpsc::channel(MAX_BATCHES_IN_FLIGHT);
     let mut waiters = Vec::new();
     let mut batches: Vec<(Batch, Duration)> = Vec::new();
     loop {
         tokio::select! {
             // One more marker follows every batch whose own marker is overdue.
-            _ = overdue_rx.recv_many(&mut batches, MAX_MARKERS_IN_FLIGHT) => {
+            _ = overdue_rx.recv_many(&mut batches, MAX_BATCHES_IN_FLIGHT) => {
                 let patience = batches.iter().map(|(_, wait)| *wait).max().unwrap_or_default();
                 if let Some(conn) = upstream.as_mut()
                     && !matches!(timeout(patience, conn.emit_write_marker()).await, Ok(Ok(_)))
@@ -161,6 +174,15 @@ async fn run<DB: UpstreamDatabase>(
                     .map(|waiter| waiter.limit)
                     .max()
                     .unwrap_or_default();
+                if let Some(position) = named_position(&waiters) {
+                    let batch = Batch {
+                        waiters: mem::take(&mut waiters),
+                        position,
+                        _slot: slot,
+                    };
+                    tokio::spawn(confirm(controller.clone(), batch, limit, None));
+                    continue;
+                }
                 let marker = emit_marker(
                     &mut upstream,
                     &upstream_config,
@@ -266,6 +288,18 @@ fn release(waiters: impl IntoIterator<Item = Waiter>, ack: WriteAck) {
     }
 }
 
+/// The position of every write in `waiters`, when the upstream named each of them.
+fn named_position(waiters: &[Waiter]) -> Option<WritePosition> {
+    let mut gtids = GtidSet::new();
+    for waiter in waiters {
+        match waiter.position.as_ref()? {
+            WritePosition::Gtids(own) => gtids.union_with(own),
+            WritePosition::Lsn(_) => return None,
+        }
+    }
+    Some(WritePosition::Gtids(gtids))
+}
+
 /// How long to wait on the first marker and on the one that follows it. Together they last
 /// `limit`.
 fn marker_waits(limit: Duration) -> [Duration; 2] {
@@ -298,6 +332,27 @@ async fn emit_marker<DB: UpstreamDatabase>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn waiter(position: Option<&str>) -> Waiter {
+        Waiter {
+            ack: oneshot::channel().0,
+            limit: Duration::from_secs(1),
+            position: position.map(|gtids| WritePosition::Gtids(GtidSet::parse(gtids).unwrap())),
+        }
+    }
+
+    #[test]
+    fn named_position_covers_every_waiter_once_each_names_its_own() {
+        let uuid = "3E11FA47-71CA-11E1-9E33-C80AA9429562";
+        let (one, two) = (format!("{uuid}:1"), format!("{uuid}:5"));
+        assert_eq!(
+            named_position(&[waiter(Some(&one)), waiter(Some(&two))]),
+            Some(WritePosition::Gtids(
+                GtidSet::parse(&format!("{uuid}:1:5")).unwrap()
+            ))
+        );
+        assert_eq!(named_position(&[waiter(Some(&one)), waiter(None)]), None);
+    }
 
     #[test]
     fn second_marker_follows_at_half_of_the_limit() {

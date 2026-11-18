@@ -815,6 +815,7 @@ where
     ) -> Result<(QueryResult<'a, DB>, ProxyState), DB::Error> {
         Self::check_routing(&self.connectors, &mut self.state).await?;
         Self::reread_settings(&mut self.connectors, &self.settings, &mut self.state).await;
+        Self::track_committed_writes(&mut self.connectors, self.state.wait_on_write).await;
 
         let mut query_shallow = None;
         let mut event = QueryExecutionEvent::new(EventType::Query);
@@ -849,7 +850,7 @@ where
             self.settings.dialect,
         );
 
-        Self::hold_committed_write(&mut self.state, result.is_ok()).await;
+        Self::hold_committed_write(&mut self.state, &result).await;
         result.map(|r| (r, self.state.proxy_state))
     }
 }

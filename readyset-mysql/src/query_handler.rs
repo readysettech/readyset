@@ -1225,6 +1225,18 @@ impl QueryHandler for MySqlQueryHandler {
                                 }
                             }
                         }
+                        // The upstream session reports the GTID of each transaction it
+                        // commits, so that a held write can wait for its own transaction. Keep
+                        // that, and drop the client's setting from the upstream statement.
+                        "session_track_gtids"
+                            if matches!(
+                                variable.scope,
+                                VariableScope::Session | VariableScope::Local
+                            ) =>
+                        {
+                            keep_for_upstream = false;
+                            behavior
+                        }
                         p => behavior.unsupported(!ALLOWED_PARAMETERS_ANY_VALUE.contains(p)),
                     };
                     if keep_for_upstream {
@@ -1428,20 +1440,19 @@ mod tests {
         }
     }
 
+    /// A session `SET` of each variable allowed with any value, apart from `session_track_gtids`,
+    /// which the upstream statement drops.
+    fn allowed_variables() -> Vec<(Variable, Expr)> {
+        ALLOWED_PARAMETERS_ANY_VALUE
+            .iter()
+            .filter(|name| **name != "session_track_gtids")
+            .map(|name| (session_var(name), Expr::Literal(Literal::Null)))
+            .collect()
+    }
+
     #[test]
     fn multiple_allowed_variables() {
-        let variables: Vec<_> = ALLOWED_PARAMETERS_ANY_VALUE
-            .iter()
-            .map(|name| {
-                (
-                    Variable {
-                        scope: VariableScope::Session,
-                        name: name.into(),
-                    },
-                    Expr::Literal(Literal::Null),
-                )
-            })
-            .collect();
+        let variables = allowed_variables();
         let stmt = SetStatement::Variable(SetVariables { variables });
         assert_eq!(
             MySqlQueryHandler::handle_set_statement(&stmt),
@@ -1451,18 +1462,7 @@ mod tests {
 
     #[test]
     fn multiple_variables_one_disallowed() {
-        let mut variables: Vec<_> = ALLOWED_PARAMETERS_ANY_VALUE
-            .iter()
-            .map(|name| {
-                (
-                    Variable {
-                        scope: VariableScope::Session,
-                        name: name.into(),
-                    },
-                    Expr::Literal(Literal::Null),
-                )
-            })
-            .collect();
+        let mut variables = allowed_variables();
         variables.push((
             Variable {
                 scope: VariableScope::Session,
@@ -1481,18 +1481,7 @@ mod tests {
 
     #[test]
     fn multiple_allowed_variables_with_duplicate_overriding() {
-        let mut variables: Vec<_> = ALLOWED_PARAMETERS_ANY_VALUE
-            .iter()
-            .map(|name| {
-                (
-                    Variable {
-                        scope: VariableScope::Session,
-                        name: name.into(),
-                    },
-                    Expr::Literal(Literal::Null),
-                )
-            })
-            .collect();
+        let mut variables = allowed_variables();
         variables.push((
             Variable {
                 scope: VariableScope::Session,
@@ -1714,6 +1703,20 @@ mod tests {
                     .display(Dialect::MySQL)
                     .to_string()
                 ))
+        )
+    }
+
+    #[test]
+    fn set_session_track_gtids_skips_upstream() {
+        let stmt = SetStatement::Variable(SetVariables {
+            variables: vec![(
+                session_var("session_track_gtids"),
+                Expr::Column("OFF".into()),
+            )],
+        });
+        assert_eq!(
+            MySqlQueryHandler::handle_set_statement(&stmt),
+            SetBehavior::default().upstream_rewrite(UpstreamSetRewrite::Skip)
         )
     }
 
