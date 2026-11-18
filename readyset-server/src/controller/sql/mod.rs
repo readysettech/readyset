@@ -207,7 +207,7 @@ impl SqlIncorporator {
     /// Can optionally provide a mutable reference to a list of names of non-existent tables which,
     /// if created, should invalidate the query
     ///
-    /// Tables and custom types resolve in the catalog of `query_name`.
+    /// Tables and custom types resolve in `catalog`.
     // TODO(aspen): This should really be happening as part of the `add_<whatever>` methods (it was,
     // before this was made pub(crate)) but since the recipe expression registry stores expressions
     // we need it happening earlier. We should move it back to its rightful place once we can get
@@ -215,7 +215,8 @@ impl SqlIncorporator {
     pub(crate) fn rewrite<S>(
         &self,
         mut stmt: S,
-        query_name: Option<&Relation>,
+        catalog: Option<&SqlIdentifier>,
+        query_name: Option<&str>,
         search_path: &[SqlIdentifier],
         dialect: Dialect,
         invalidating_tables: Option<&RefCell<Vec<Relation>>>,
@@ -224,7 +225,6 @@ impl SqlIncorporator {
     where
         S: Rewrite,
     {
-        let catalog = query_name.and_then(|name| name.catalog.as_ref());
         stmt.rewrite(&SqlIncorporatorRewriteContext {
             this: self,
             base_schemas: self
@@ -252,7 +252,7 @@ impl SqlIncorporator {
             dialect,
             invalidating_tables,
             table_alias_rewrites,
-            query_name: query_name.map(|name| name.name.as_str()),
+            query_name,
         })?;
         Ok(stmt)
     }
@@ -283,7 +283,8 @@ impl SqlIncorporator {
                     statement: mut cts,
                     pg_meta,
                 } => {
-                    cts = self.rewrite(cts, None, &schema_search_path, dialect, None, None)?;
+                    cts =
+                        self.rewrite(cts, None, None, &schema_search_path, dialect, None, None)?;
 
                     if cts.if_not_exists
                         && matches!(
@@ -640,7 +641,8 @@ impl SqlIncorporator {
 
         let rewritten_definition = self.rewrite(
             definition.clone(),
-            Some(&name),
+            name.catalog.as_ref(),
+            Some(&name.name),
             &schema_search_path,
             self.dialect,
             None,
@@ -747,7 +749,8 @@ impl SqlIncorporator {
                 invalidating_tables.borrow_mut().clear();
                 let rewritten_stmt = next.rewrite(
                     stmt.clone(),
-                    Some(&name),
+                    name.catalog.as_ref(),
+                    Some(&name.name),
                     schema_search_path,
                     mig.dialect,
                     Some(&invalidating_tables),
@@ -1423,7 +1426,8 @@ impl SqlIncorporator {
         let table_alias_rewrites = RefCell::new(Vec::new());
         *stmt = self.rewrite(
             stmt.clone(),
-            Some(query_name),
+            query_name.catalog.as_ref(),
+            Some(&query_name.name),
             search_path,
             mig.dialect,
             invalidating_tables,
