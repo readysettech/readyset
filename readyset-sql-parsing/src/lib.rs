@@ -5,15 +5,16 @@ use std::time::Duration;
 use clap::ValueEnum;
 use readyset_errors::ReadySetError;
 use readyset_sql::ast::{
-    AddTablesStatement, AddUserStatement, AlterReadysetStatement, AlterTableStatement,
-    AutoparamControl, CacheInner, CacheType, ChangeCdcStatement, ChangeUpstreamStatement,
-    CreateCacheOptions, CreateCacheStatement, CreateTableStatement, CreateViewStatement,
-    DropCacheStatement, DropUserStatement, EvictionPolicy, Expr, FlushAllShallowCachesStatement,
-    FlushCacheStatement, ModifyUserAction, ModifyUserStatement, ReadysetHintDirective, Relation,
-    ResnapshotTableStatement, SelectStatement, SessionAuthorizationValue, SetEviction,
-    SetReplicationPositionStatement, SetSessionAuthorization, SetStatement,
-    ShallowCacheAllowlistChange, ShallowCacheAllowlistKind, ShallowCacheQuery, ShowLimit,
-    ShowStatement, ShutdownStatement, SqlIdentifier, SqlQuery, SqlType, TableKey, TrxCachePolicy,
+    AddDatabasesStatement, AddTablesStatement, AddUserStatement, AlterReadysetStatement,
+    AlterTableStatement, AutoparamControl, CacheInner, CacheType, ChangeCdcStatement,
+    ChangeUpstreamStatement, CreateCacheOptions, CreateCacheStatement, CreateTableStatement,
+    CreateViewStatement, DropCacheStatement, DropUserStatement, EvictionPolicy, Expr,
+    FlushAllShallowCachesStatement, FlushCacheStatement, ModifyUserAction, ModifyUserStatement,
+    ReadysetHintDirective, Relation, ResnapshotTableStatement, SelectStatement,
+    SessionAuthorizationValue, SetEviction, SetReplicationPositionStatement,
+    SetSessionAuthorization, SetStatement, ShallowCacheAllowlistChange, ShallowCacheAllowlistKind,
+    ShallowCacheQuery, ShowLimit, ShowStatement, ShutdownStatement, SqlIdentifier, SqlQuery,
+    SqlType, TableKey, TrxCachePolicy,
 };
 use readyset_sql::{Dialect, IntoDialect, TryIntoDialect};
 use readyset_util::logging::{PARSING_LOG_PARSING_MISMATCH_SQLPARSER_FAILED, rate_limit};
@@ -366,6 +367,7 @@ fn parse_readyset_keywords(parser: &mut Parser, keywords: &[ReadysetKeyword]) ->
 ///
 /// ALTER READYSET
 ///     | ADD TABLES
+///     | ADD DATABASES
 ///     | RESNAPSHOT TABLE
 ///     | SHUTDOWN [RESET]
 ///     | {ENTER | EXIT} MAINTENANCE MODE
@@ -393,6 +395,15 @@ fn parse_alter(parser: &mut Parser, dialect: Dialect) -> Result<SqlQuery, Readys
             Ok(SqlQuery::AlterReadySet(AlterReadysetStatement::AddTables(
                 AddTablesStatement { tables },
             )))
+        } else if parser.parse_keywords(&[Keyword::ADD, Keyword::DATABASES]) {
+            let databases = parser.parse_comma_separated(|p| p.parse_identifier())?;
+            let databases = databases
+                .into_iter()
+                .map(|id| id.into_dialect(dialect))
+                .collect();
+            Ok(SqlQuery::AlterReadySet(
+                AlterReadysetStatement::AddDatabases(AddDatabasesStatement { databases }),
+            ))
         } else if parse_readyset_keyword(parser, ReadysetKeyword::SHUTDOWN) {
             let reset = parse_readyset_keyword(parser, ReadysetKeyword::Standard(Keyword::RESET));
             Ok(SqlQuery::AlterReadySet(AlterReadysetStatement::Shutdown(

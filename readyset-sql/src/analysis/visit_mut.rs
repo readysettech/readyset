@@ -1279,6 +1279,10 @@ pub fn walk_alter_readyset_statement<'a, V: VisitorMut<'a>>(
             .tables
             .iter_mut()
             .try_for_each(|table| visitor.visit_table(table)),
+        AlterReadysetStatement::AddDatabases(stmt) => stmt
+            .databases
+            .iter_mut()
+            .try_for_each(|database| visitor.visit_sql_identifier(database)),
         AlterReadysetStatement::ShallowCacheAllowlistChange(stmt) => stmt
             .names
             .iter_mut()

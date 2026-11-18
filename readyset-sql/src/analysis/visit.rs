@@ -1293,6 +1293,10 @@ pub fn walk_alter_readyset_statement<'a, V: Visitor<'a>>(
             .tables
             .iter()
             .try_for_each(|table| visitor.visit_table(table)),
+        AlterReadysetStatement::AddDatabases(stmt) => stmt
+            .databases
+            .iter()
+            .try_for_each(|database| visitor.visit_sql_identifier(database)),
         AlterReadysetStatement::ShallowCacheAllowlistChange(stmt) => stmt
             .names
             .iter()
