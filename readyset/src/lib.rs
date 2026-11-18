@@ -6,7 +6,7 @@ pub mod verify;
 
 use std::cell::OnceCell;
 use std::collections::hash_map::Entry;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fs::remove_dir_all;
 use std::future::Future;
 use std::io::Read;
@@ -97,6 +97,7 @@ use readyset_util::retry_with_exponential_backoff;
 use readyset_util::shared_cache::SharedCache;
 use readyset_util::shutdown;
 use readyset_version::*;
+use replicators::verify_replication_catalogs;
 use schema_catalog::SchemaCatalogSynchronizer;
 
 // readyset_alloc initializes the global allocator
@@ -1227,35 +1228,8 @@ impl Options {
             !self.cache_mode.is_shallow(),
             "--replication-databases is not valid in shallow cache only mode"
         );
-        let servers = config.cdc_servers()?;
-        ensure!(
-            servers.database_type() == DatabaseType::PostgreSQL,
-            "--replication-databases requires a PostgreSQL upstream"
-        );
-        let mut catalogs = HashSet::new();
-        for catalog in &config.replication_catalogs {
-            ensure!(
-                !catalog.is_empty(),
-                "--replication-databases has an empty database"
-            );
-            ensure!(
-                Some(catalog.as_str()) != servers.db_name(),
-                "--replication-databases has the CDC URL's database {catalog}"
-            );
-            ensure!(
-                catalogs.insert(catalog),
-                "--replication-databases has database {catalog} more than once"
-            );
-        }
-        // The slots of these databases end in an underscore and an 8 character hash.
-        if let Some(server_id) = &config.replication_server_id {
-            ensure!(
-                server_id.0.len() <= 34,
-                "--replication-server-id must be 34 characters or fewer with \
-                 --replication-databases"
-            );
-        }
-        Ok(())
+        verify_replication_catalogs(config)
+            .map_err(|e| anyhow!("--replication-databases: {}", verify::check_message(e)))
     }
 
     /// The `(user, password)` from `--admin-credentials`.

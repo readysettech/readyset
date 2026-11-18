@@ -5,6 +5,7 @@ pub(crate) mod postgres_connector;
 pub mod replication_lag_reporter;
 pub(crate) mod row_diagnostics;
 pub mod table_filter;
+mod verify;
 pub mod write_watermark;
 
 use std::time::{Duration, Instant};
@@ -20,6 +21,7 @@ pub use replication_offset::postgres::PostgresPosition;
 use strum::EnumDiscriminants;
 use tokio::sync::mpsc::UnboundedSender;
 use tracing::{debug, info};
+pub use verify::{verify_replication_catalogs, verify_replication_limits, verify_replication_slot};
 
 /// Event notification sent from the replicator to the controller.
 /// Convert a binlog JSON value the way MySQL replication does. Exposed for benchmarks only.
