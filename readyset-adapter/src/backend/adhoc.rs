@@ -84,7 +84,10 @@ where
                 )
                 .await
             }
-            ShouldTrySelect::No { error } => {
+            ShouldTrySelect::No { error, skip_reason } => {
+                if skip_reason.is_some() {
+                    state.pending_proxy_reason = skip_reason;
+                }
                 if connectors.upstream.is_none() {
                     Err(error
                         .unwrap_or(ReadySetError::InvalidUpstreamDatabase)

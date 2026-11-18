@@ -2769,3 +2769,38 @@ async fn write_markers_carry_increasing_lsns() {
     let second = upstream.emit_write_marker().await.unwrap().unwrap();
     assert!(second > first);
 }
+
+/// An ad-hoc read that skips a deep cache reports why in EXPLAIN LAST STATEMENT.
+#[tokio::test(flavor = "multi_thread")]
+#[tags(serial, slow)]
+#[upstream(postgres)]
+async fn adhoc_read_reports_why_it_skipped_a_deep_cache() {
+    readyset_tracing::init_test_logging();
+    let (config, _handle, shutdown_tx) = setup().await;
+    let client = connect(config).await;
+
+    client.simple_query("CREATE TABLE t (x int)").await.unwrap();
+    eventually! {
+        client
+            .simple_query("CREATE CACHE FROM SELECT * FROM t")
+            .await
+            .is_ok()
+    };
+    eventually! {
+        client.simple_query("SELECT * FROM t").await.unwrap();
+        last_statement_matches("readyset", "^ok$", &client).await.0
+    }
+
+    client.simple_query("BEGIN").await.unwrap();
+    client.simple_query("SELECT * FROM t").await.unwrap();
+    assert_last_statement_matches!("t", "upstream", "^trx$", &client);
+    client.simple_query("COMMIT").await.unwrap();
+
+    client
+        .simple_query("SELECT /*rs+ SKIP CACHE */ * FROM t")
+        .await
+        .unwrap();
+    assert_last_statement_matches!("t", "upstream", "^hint$", &client);
+
+    shutdown_tx.shutdown().await;
+}

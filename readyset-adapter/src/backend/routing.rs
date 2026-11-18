@@ -439,7 +439,11 @@ pub(super) enum ShouldTrySelect {
     /// We should not attempt to select from ReadySet, and should proxy if there is an upstream. If
     /// there is no upstream, we should return an error. If there is no error, it is because we are
     /// in a proxying state (e.g. in transaction) and the cache was not marked `ALWAYS`.
-    No { error: Option<ReadySetError> },
+    No {
+        error: Option<ReadySetError>,
+        /// Why an existing cache was bypassed, for `EXPLAIN LAST STATEMENT`.
+        skip_reason: Option<&'static str>,
+    },
 }
 
 /// Decides whether a deep SELECT is served from Readyset or proxied upstream, rewriting the
@@ -502,18 +506,21 @@ impl<'session> SelectRouter<'session> {
                     %error,
                     "This statement could not be rewritten by Readyset",
                 );
-                return ShouldTrySelect::No { error: Some(error) };
+                return ShouldTrySelect::No {
+                    error: Some(error),
+                    skip_reason: None,
+                };
             }
         };
         let has_deep_cache = matches!(
             status.migration_state,
             MigrationState::Successful(CacheType::Deep)
         );
-        let should_try = if is_skip_cache {
+        let skip_reason = if is_skip_cache {
             if has_deep_cache {
                 record_skip_cache(QueryId::from(&*q).to_string(), "deep", "hint");
             }
-            false
+            Some("hint")
         } else {
             Self::cache_skip_reason(
                 self.proxy_state,
@@ -523,16 +530,17 @@ impl<'session> SelectRouter<'session> {
                 has_deep_cache,
                 || QueryId::from(&*q).to_string(),
             )
-            .is_none()
         };
-        if should_try {
-            ShouldTrySelect::Yes {
+        match skip_reason {
+            None => ShouldTrySelect::Yes {
                 status,
                 params,
                 schema_generation,
-            }
-        } else {
-            ShouldTrySelect::No { error: None }
+            },
+            Some(reason) => ShouldTrySelect::No {
+                error: None,
+                skip_reason: has_deep_cache.then_some(reason),
+            },
         }
     }
 

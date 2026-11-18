@@ -343,8 +343,6 @@ async fn a_session_returns_to_the_default_limit() {
 #[tags(serial, slow)]
 #[upstream(postgres, 15)]
 async fn reads_skip_the_caches_until_a_write_is_confirmed() {
-    // Reads go through the extended protocol, whose EXPLAIN LAST STATEMENT reports why a read
-    // skipped a cache.
     let mut s = setup("wait_on_write_unconfirmed", Some(300)).await;
     eventually! {
         s.readyset.query("SELECT v FROM t", &[]).await.unwrap();
