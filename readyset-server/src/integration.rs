@@ -38,7 +38,8 @@ use readyset_client::consensus::{Authority, LocalAuthority, LocalAuthorityStore}
 use readyset_client::internal::DomainIndex;
 use readyset_client::recipe::changelist::{Change, ChangeList, CreateCache};
 use readyset_client::{
-    KeyComparison, Modification, SchemaType, SingleKeyEviction, ViewPlaceholder, ViewQuery,
+    KeyComparison, Modification, SchemaType, SingleKeyEviction, ViewCreateRequest, ViewPlaceholder,
+    ViewQuery,
 };
 use readyset_data::{Bound, Collation, DfType, DfValue, Dialect, IntoBoundedRange, TinyText};
 use readyset_decimal::Decimal;
@@ -11133,10 +11134,22 @@ async fn cache_resolves_in_changelist_catalog() {
 
     let mut url_t = g.table(table.clone()).await.unwrap();
     url_t.insert(vec![DfValue::from(1)]).await.unwrap();
-    let mut db2_t = g.table(table.with_catalog(db2)).await.unwrap();
+    let mut db2_t = g.table(table.with_catalog(db2.clone())).await.unwrap();
     db2_t.insert(vec![DfValue::from(2)]).await.unwrap();
 
-    for (name, expected) in [("q", 1), ("q_db2", 2)] {
+    for (name, catalog, expected) in [("q", None, 1), ("q_db2", db2, 2)] {
+        let name = Relation::from(name);
+        let request = ViewCreateRequest::new(
+            parse_select(SqlDialect::PostgreSQL, "SELECT x FROM t").unwrap(),
+            search_path.clone(),
+        )
+        .with_catalog(catalog);
+        let info = g
+            .views_info(vec![request], Dialect::DEFAULT_POSTGRESQL)
+            .await
+            .unwrap();
+        assert_eq!(info[0].as_ref().map(|info| info.name()), Some(&name));
+
         let mut q = g.view(name).await.unwrap().into_reader_handle().unwrap();
         eventually!(run_test: {
             q.lookup(&[0.into()], Dialect::DEFAULT_POSTGRESQL)

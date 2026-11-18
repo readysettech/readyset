@@ -232,7 +232,7 @@ impl Recipe {
     ) -> ReadySetResult<Option<ExprInfo>> {
         let statement = self.inc.rewrite(
             query.statement,
-            None,
+            query.catalog.as_ref(),
             None,
             &query.schema_search_path,
             dialect,
