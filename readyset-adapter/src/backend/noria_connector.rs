@@ -1025,6 +1025,7 @@ impl NoriaConnector {
         if table.catalog.is_some() {
             unsupported!("database in table name");
         }
+        table.catalog = self.upstream_database.clone();
         if table.schema.is_none() {
             let schema = self.schema_search_path().to_vec();
             table.schema = schema.first().cloned();
@@ -1049,6 +1050,7 @@ impl NoriaConnector {
             if table.catalog.is_some() {
                 unsupported!("database in table name");
             }
+            table.catalog = self.upstream_database.clone();
             if table.schema.is_none() {
                 let schema = self.schema_search_path().to_vec();
                 table.schema = schema.first().cloned();

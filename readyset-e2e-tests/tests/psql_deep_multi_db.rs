@@ -192,6 +192,7 @@ async fn caches_each_database() {
         "UPDATE t SET b = 2; CREATE VIEW v AS SELECT a, b FROM t",
     )
     .await;
+    run_upstream(&url_db, "CREATE TABLE u (a INT PRIMARY KEY)").await;
 
     let (rs_opts, _handle, shutdown_tx) = TestBuilder::default()
         .recreate_database(false)
@@ -268,6 +269,31 @@ async fn caches_each_database() {
     let info = psql_helpers::last_query_info(&other_rs).await;
     assert_matches!(info.destination, QueryDestination::Upstream, "{info:?}");
     wait_for_cache_read(&url_rs, kept, "10").await;
+
+    // Resnapshotting a table drops the caches over the table in the session's database.
+    other_rs
+        .simple_query("ALTER READYSET RESNAPSHOT TABLE public.t")
+        .await
+        .unwrap();
+    eventually!(run_test: {
+        other_rs.simple_query(QUERY).await.unwrap();
+        psql_helpers::last_query_info(&other_rs).await
+    }, then_assert: |info| {
+        assert_matches!(info.destination, QueryDestination::Upstream, "{info:?}");
+    });
+    wait_for_cache_read(&url_rs, QUERY, "10").await;
+    wait_for_cache_read(&url_rs, "SELECT a FROM t WHERE b = 10", "1").await;
+    let create = "CREATE CACHE FROM SELECT b FROM t WHERE a = $1";
+    eventually!(other_rs.simple_query(create).await.is_ok());
+    wait_for_cache_read(&other_rs, QUERY, "20").await;
+
+    // `u` is replicated in the URL's database, and the other database has no such table.
+    other_rs
+        .simple_query("ALTER READYSET ADD TABLES public.u")
+        .await
+        .unwrap();
+    let add = "ALTER READYSET ADD TABLES public.u";
+    assert!(url_rs.simple_query(add).await.is_err());
 
     shutdown_tx.shutdown().await;
 }
