@@ -45,9 +45,9 @@ fn pairs() -> impl Iterator<Item = (&'static str, &'static str)> {
 }
 
 /// Fills the table `m` of [`COLUMNS`] with `rows`, and compares each list of expressions selected
-/// from it with Postgres.
-async fn compare(rows: &[&str], statements: Vec<Vec<String>>) {
-    oracle::postgres::compare(COLUMNS, rows, "m", statements).await
+/// from `from` with Postgres.
+async fn compare(rows: &[&str], from: &str, statements: Vec<Vec<String>>) {
+    oracle::postgres::compare(COLUMNS, rows, from, statements).await
 }
 
 #[tokio::test]
@@ -56,6 +56,7 @@ async fn compare(rows: &[&str], statements: Vec<Vec<String>>) {
 async fn arithmetic_on_a_numeric_matches_postgres() {
     compare(
         ROWS,
+        "m",
         pairs()
             .filter(|(a, b)| is_numeric(a) || is_numeric(b))
             .map(|(a, b)| {
@@ -81,6 +82,7 @@ async fn arithmetic_on_a_numeric_matches_postgres() {
 async fn greatest_and_least_of_numbers_match_postgres() {
     compare(
         ROWS,
+        "m",
         pairs()
             .map(|(a, b)| vec![format!("GREATEST({a}, {b})"), format!("LEAST({a}, {b})")])
             .collect(),
@@ -94,6 +96,7 @@ async fn greatest_and_least_of_numbers_match_postgres() {
 async fn round_of_a_numeric_matches_postgres() {
     compare(
         ROWS,
+        "m",
         COLUMNS
             .iter()
             .filter(|(column, _)| is_numeric(column))
@@ -110,9 +113,23 @@ async fn round_of_a_numeric_matches_postgres() {
 #[tokio::test]
 #[tags(serial)]
 #[upstream(postgres)]
+async fn a_values_column_of_mixed_types_matches_postgres() {
+    compare(
+        ROWS,
+        "m JOIN (VALUES ('0', 30, 2.5, NULL::int, 7, 1, 'a'), (1, 2.5, 30, 3, 2.25, '2', 'bb')) \
+         AS v(vid, a, b, d, f, g, h) ON v.vid = m.id",
+        vec!["abdfgh".chars().map(|c| format!("v.{c}")).collect()],
+    )
+    .await;
+}
+
+#[tokio::test]
+#[tags(serial)]
+#[upstream(postgres)]
 async fn arithmetic_on_integers_and_floats_matches_postgres() {
     compare(
         &ROWS[2..],
+        "m",
         pairs()
             .filter(|(a, b)| !is_numeric(a) && !is_numeric(b))
             .map(|(a, b)| {
@@ -140,6 +157,7 @@ async fn round_of_a_float_matches_postgres() {
             "0, 0, 0, 0, 0, 0, -0.4, -0.4",
             "0, 0, 0, 0, 0, 0, 1.5, 1.5",
         ],
+        "m",
         COLUMNS
             .iter()
             .filter(|(column, _)| is_float(column))
@@ -159,6 +177,7 @@ async fn greatest_and_least_skip_nulls_and_order_nan_as_postgres_does() {
             "NULL, -2, NULL, 1.5, NULL, 0.0625, NULL, 0.5",
             "1, -2, 3, 'NaN', 'NaN', NULL, 'NaN', -1",
         ],
+        "m",
         pairs()
             .map(|(a, b)| vec![format!("GREATEST({a}, {b})"), format!("LEAST({a}, {b})")])
             .collect(),

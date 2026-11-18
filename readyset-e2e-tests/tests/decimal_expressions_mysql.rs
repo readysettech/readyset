@@ -96,9 +96,9 @@ fn decimal_pairs() -> impl Iterator<Item = (&'static str, &'static str)> {
 }
 
 /// Fills the table `m` of [`COLUMNS`] with `rows`, and compares each list of expressions selected
-/// from it with MySQL.
-async fn compare(rows: &[&str], statements: Vec<Vec<String>>) {
-    oracle::mysql::compare(COLUMNS, rows, "m", statements).await
+/// from `from` with MySQL.
+async fn compare(rows: &[&str], from: &str, statements: Vec<Vec<String>>) {
+    oracle::mysql::compare(COLUMNS, rows, from, statements).await
 }
 
 #[tokio::test]
@@ -107,6 +107,7 @@ async fn compare(rows: &[&str], statements: Vec<Vec<String>>) {
 async fn arithmetic_on_a_decimal_matches_mysql() {
     compare(
         ROWS,
+        "m",
         decimal_pairs()
             .map(|(a, b)| {
                 ["+", "-", "*", "/", "%"]
@@ -125,6 +126,7 @@ async fn choosing_among_decimals_matches_mysql() {
     // MySQL chooses among a DECIMAL and a string as strings, so the test covers numbers only.
     compare(
         ROWS,
+        "m",
         decimal_pairs()
             .filter(|(a, b)| *a != "v" && *b != "v")
             .map(|(a, b)| {
@@ -152,6 +154,7 @@ async fn round_of_a_decimal_matches_mysql() {
     let mysql57 = upstream.server_version() < (8, 0, 0);
     compare(
         ROWS,
+        "m",
         COLUMNS
             .iter()
             .filter(|(column, _)| is_decimal(column))
@@ -187,6 +190,7 @@ async fn arithmetic_on_integers_matches_mysql() {
     let unsigned = |column: &str| column.starts_with('u');
     compare(
         INTEGER_ROWS,
+        "m",
         integers()
             .flat_map(|a| integers().map(move |b| (a, b)))
             .map(|(a, b)| {
@@ -219,6 +223,49 @@ async fn arithmetic_on_integers_matches_mysql() {
 #[tokio::test]
 #[tags(serial)]
 #[upstream(mysql)]
+async fn a_values_column_of_mixed_types_matches_mysql() {
+    let upstream = Conn::new(mysql_helpers::upstream_config()).await.unwrap();
+    if upstream.server_version() < (8, 0, 19) {
+        // MySQL takes a VALUES statement from 8.0.19.
+        return;
+    }
+    // The two values of each column, which join the rows of `m` with ids 0 and 1.
+    let columns = [
+        ("30", "2.5"),
+        ("2.5", "30"),
+        ("1", "1e0"),
+        ("NULL", "3"),
+        ("7", "2.25"),
+        ("-30", "2.5"),
+        ("18446744073709551615", "1.5"),
+        ("18446744073709551615", "30"),
+        ("TRUE", "30"),
+        ("1", "'2'"),
+        ("'a'", "'bb'"),
+        ("2.5", "'x'"),
+        ("X'61'", "1"),
+    ];
+    let row = |id, value: fn(&(&'static str, &'static str)) -> &'static str| {
+        let values: Vec<_> = columns.iter().map(value).collect();
+        format!("ROW({id}, {})", values.join(", "))
+    };
+    let names: Vec<_> = (0..columns.len()).map(|i| format!("c{i}")).collect();
+    compare(
+        ROWS,
+        &format!(
+            "m JOIN (VALUES {}, {}) AS v(vid, {}) ON v.vid = m.id",
+            row(0, |c| c.0),
+            row(1, |c| c.1),
+            names.join(", ")
+        ),
+        vec![names.iter().map(|name| format!("v.{name}")).collect()],
+    )
+    .await;
+}
+
+#[tokio::test]
+#[tags(serial)]
+#[upstream(mysql)]
 async fn arithmetic_on_a_string_matches_mysql() {
     // MySQL computes arithmetic on a string as doubles.
     let names = || {
@@ -230,6 +277,7 @@ async fn arithmetic_on_a_string_matches_mysql() {
     let rows: Vec<&str> = ROWS[2..].iter().chain(STRING_ROWS).copied().collect();
     compare(
         &rows,
+        "m",
         names()
             .flat_map(|a| names().map(move |b| (a, b)))
             .filter(|(a, b)| *a == "v" || *b == "v")
@@ -251,6 +299,7 @@ async fn arithmetic_on_a_string_matches_mysql() {
 async fn round_of_any_number_or_string_matches_mysql() {
     compare(
         ROUND_ROWS,
+        "m",
         COLUMNS
             .iter()
             .map(|(column, _)| {

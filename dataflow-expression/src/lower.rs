@@ -232,6 +232,186 @@ fn unify_postgres_types(types: Vec<&DfType>) -> ReadySetResult<DfType> {
     Ok((*first_known_type).clone())
 }
 
+/// The type of `lit`, whose value is `val`.
+pub fn literal_type(lit: &Literal, val: &DfValue, dialect: Dialect) -> DfType {
+    // TODO: Infer type from SQL
+    match (val, dialect.engine()) {
+        (_, SqlEngine::PostgreSQL) if lit.is_string() => DfType::Unknown,
+        (_, SqlEngine::MySQL) if matches!(lit, Literal::Boolean(_)) => DfType::BigInt,
+        // PostgreSQL treats unqualified integer literals as `integer` (INT4)
+        // when the value fits in 32 bits, otherwise `bigint`. Without this,
+        // all literals get BigInt (since DfValue::Int is i64), which causes
+        // type promotion mismatches -- e.g. array_agg(int4_col + 5) produces
+        // BigInt elements inside an Int4 array, breaking wire protocol
+        // deserialization (REA-6243).
+        (DfValue::Int(i), SqlEngine::PostgreSQL)
+            if *i >= i64::from(i32::MIN) && *i <= i64::from(i32::MAX) =>
+        {
+            DfType::Int
+        }
+        (DfValue::Numeric(_), SqlEngine::MySQL) => match lit {
+            Literal::Number(digits) => mysql_decimal_literal_type(digits),
+            _ => val.infer_dataflow_type(),
+        },
+        _ => val.infer_dataflow_type(),
+    }
+}
+
+/// The type of a VALUES column holding `values`, whose own types are `types`. Postgres unifies the
+/// types as it does for UNION. MySQL takes a VARBINARY with a binary string, and a VARCHAR with a
+/// string, as long as the longest value, or a BLOB or TEXT past 512; and for numbers, the type it
+/// gives a CASE over them.
+pub fn values_column_type(
+    values: &[&DfValue],
+    types: &[DfType],
+    dialect: Dialect,
+) -> ReadySetResult<DfType> {
+    if dialect.engine() == SqlEngine::PostgreSQL {
+        return unify_postgres_types(types.iter().collect());
+    }
+    let column: Vec<(&DfValue, &DfType)> = values
+        .iter()
+        .copied()
+        .zip(types)
+        .filter(|(_, ty)| ty.is_known())
+        .collect();
+    let any_value = |f: fn(&DfValue) -> bool| column.iter().any(|(val, _)| f(val));
+    let any_type = |f: fn(&DfType) -> bool| column.iter().any(|(_, ty)| f(ty));
+    let past_bigint =
+        |val: &DfValue| matches!(val, DfValue::UnsignedInt(u) if *u > i64::MAX as u64);
+    let digits = |val: &DfValue| val.to_string().trim_start_matches('-').len();
+
+    // MySQL reads a bit literal as a binary string, and Readyset reads it as bits, which it can't
+    // send to a MySQL client.
+    if any_value(|val| matches!(val, DfValue::BitVector(_))) {
+        unsupported!("bit literal in a VALUES list");
+    }
+    let binary = any_value(|val| matches!(val, DfValue::ByteArray(_)));
+    let collation = column.iter().find_map(|(_, ty)| ty.collation());
+    if binary || collation.is_some() {
+        // Beside a string MySQL writes a float in its own form, and beside a binary string as it
+        // was written.
+        if any_type(DfType::is_any_float) {
+            unsupported!("float beside a string in a VALUES list");
+        }
+        let len = column
+            .iter()
+            .map(|(val, ty)| match val {
+                DfValue::ByteArray(bytes) => bytes.len(),
+                // A binary column counts 4 bytes for each character of a string.
+                _ if ty.is_any_text() => {
+                    let chars = <&str>::try_from(*val).map_or(0, |s| s.chars().count());
+                    chars * if binary { 4 } else { 1 }
+                }
+                // A number counts a place for its sign.
+                _ if past_bigint(val) => 20,
+                _ => digits(val) + 1,
+            })
+            .max()
+            .unwrap_or(0);
+        // A binary column has no collation.
+        return Ok(match (collation.filter(|_| !binary), u16::try_from(len)) {
+            (None, Ok(len)) if len <= 512 => DfType::VarBinary(len),
+            (None, _) => DfType::Blob,
+            (Some(collation), Ok(len)) if len <= 512 => DfType::VarChar(len, collation),
+            (Some(collation), _) => DfType::Text(collation),
+        });
+    }
+    let literals: Vec<Expr> = column
+        .iter()
+        .map(|(val, ty)| Expr::Literal {
+            val: (*val).clone(),
+            ty: (*ty).clone(),
+        })
+        .collect();
+    Ok(mysql_arg_choice_type(&literals).unwrap_or(DfType::Unknown))
+}
+
+/// Returns the type MySQL gives a result that can come from any of `types`, as in COALESCE, IFNULL,
+/// CASE, GREATEST, LEAST and a VALUES column, when all of them are numbers, or `None` otherwise.
+fn mysql_number_choice_type<'a>(types: impl IntoIterator<Item = &'a DfType>) -> Option<DfType> {
+    let known: Vec<&DfType> = types.into_iter().filter(|ty| ty.is_known()).collect();
+    let is_number = |ty: &&DfType| ty.is_any_int() || ty.is_numeric() || ty.is_any_float();
+    if !known.iter().all(is_number) {
+        return None;
+    }
+    let (first, rest) = known.split_first()?;
+    Some(
+        rest.iter()
+            .fold((*first).clone(), |ty, next| mysql_merge_numbers(&ty, next)),
+    )
+}
+
+/// As [`mysql_number_choice_type`], for the types of `args`. Beside a DECIMAL, MySQL sizes an
+/// integer literal by its own digits, so `COALESCE(1.5, 2)` is DECIMAL(2,1).
+fn mysql_arg_choice_type<'a>(args: impl IntoIterator<Item = &'a Expr>) -> Option<DfType> {
+    let args: Vec<&Expr> = args.into_iter().collect();
+    let has_decimal = args.iter().any(|arg| arg.ty().is_numeric());
+    let types: Vec<DfType> = args
+        .iter()
+        .map(|arg| match (arg, has_decimal) {
+            (Expr::Literal { val, .. }, true) if val.is_integer() => DfType::Numeric {
+                prec: val.to_string().trim_start_matches('-').len() as u16,
+                scale: 0,
+            },
+            _ => arg.ty().clone(),
+        })
+        .collect();
+    mysql_number_choice_type(&types)
+}
+
+/// The type MySQL gives a result that can be either of two numbers: a DOUBLE with a DOUBLE; a FLOAT
+/// with a FLOAT, except that a FLOAT with an INT or a DECIMAL is a DOUBLE; a DECIMAL big enough for
+/// both with a DECIMAL; and otherwise the smallest integer that holds the values of both.
+fn mysql_merge_numbers(a: &DfType, b: &DfType) -> DfType {
+    use DfType::*;
+    match (a, b) {
+        (Double, _) | (_, Double) => Double,
+        (Float, other) | (other, Float) => match other {
+            Int | UnsignedInt | Numeric { .. } => Double,
+            _ => Float,
+        },
+        (Numeric { .. }, _) | (_, Numeric { .. }) => {
+            mysql_numerical_type_cvt(a, b).unwrap_or(DfType::DEFAULT_NUMERIC)
+        }
+        _ => {
+            // The width in bits of each integer type, and whether it's unsigned.
+            let width = |ty: &DfType| match ty {
+                TinyInt | UnsignedTinyInt => 8,
+                SmallInt | UnsignedSmallInt => 16,
+                MediumInt | UnsignedMediumInt => 24,
+                Int | UnsignedInt => 32,
+                _ => 64,
+            };
+            let signed = |width| match width {
+                8 => TinyInt,
+                16 => SmallInt,
+                24 => MediumInt,
+                32 => Int,
+                _ => BigInt,
+            };
+            match (a.is_any_unsigned_int(), b.is_any_unsigned_int()) {
+                (true, true) => {
+                    let wider = if width(a) >= width(b) { a } else { b };
+                    wider.clone()
+                }
+                (false, false) => signed(width(a).max(width(b))),
+                // A signed type holds an unsigned one's values only if it's wider.
+                (a_unsigned, _) => {
+                    let (unsigned, other) = if a_unsigned { (a, b) } else { (b, a) };
+                    let needed = match width(unsigned) {
+                        8 => 16,
+                        16 | 24 => width(unsigned) + 8,
+                        32 => 64,
+                        _ => return Numeric { prec: 20, scale: 0 },
+                    };
+                    signed(needed.max(width(other)))
+                }
+            }
+        }
+    }
+}
+
 /// Returns the type MySQL gives COALESCE, GREATEST and similar functions over numbers when one of
 /// them is a DECIMAL: a DOUBLE if any is a float, and otherwise a DECIMAL big enough for all of
 /// them. Returns `None` unless one is a DECIMAL and all are numbers.
@@ -2117,29 +2297,8 @@ impl Expr {
                 Sensitive(&call)
             ),
             AstExpr::Literal(lit) => {
-                let is_string_literal = lit.is_string();
                 let val: DfValue = (&lit).try_into_dialect(dialect.into())?;
-                // TODO: Infer type from SQL
-                let ty = match (&val, dialect.engine()) {
-                    (_, SqlEngine::PostgreSQL) if is_string_literal => DfType::Unknown,
-                    // PostgreSQL treats unqualified integer literals as `integer` (INT4)
-                    // when the value fits in 32 bits, otherwise `bigint`. Without this,
-                    // all literals get BigInt (since DfValue::Int is i64), which causes
-                    // type promotion mismatches -- e.g. array_agg(int4_col + 5) produces
-                    // BigInt elements inside an Int4 array, breaking wire protocol
-                    // deserialization (REA-6243).
-                    (DfValue::Int(i), SqlEngine::PostgreSQL)
-                        if *i >= i64::from(i32::MIN) && *i <= i64::from(i32::MAX) =>
-                    {
-                        DfType::Int
-                    }
-                    (DfValue::Numeric(_), SqlEngine::MySQL) => match &lit {
-                        Literal::Number(digits) => mysql_decimal_literal_type(digits),
-                        _ => val.infer_dataflow_type(),
-                    },
-                    _ => val.infer_dataflow_type(),
-                };
-
+                let ty = literal_type(&lit, &val, dialect);
                 Ok(Self::Literal { val, ty })
             }
             AstExpr::Column(col) => {
@@ -3398,6 +3557,65 @@ pub(crate) mod tests {
             Dialect::DEFAULT_MYSQL,
             MYSQL_TEXT,
         );
+    }
+
+    #[test]
+    fn values_column_type_follows_the_database() {
+        use readyset_sql_parsing::{parse_expr_with_config, ParsingPreset};
+        let column_type = |parser: ParserDialect, dialect: Dialect, sql: &[&str]| {
+            let lits: Vec<Literal> = sql
+                .iter()
+                .map(|sql| {
+                    match parse_expr_with_config(ParsingPreset::OnlySqlparser, parser, sql) {
+                        Ok(AstExpr::Literal(lit)) => lit,
+                        expr => panic!("{sql} is not a literal: {expr:?}"),
+                    }
+                })
+                .collect();
+            let values: Vec<DfValue> = lits
+                .iter()
+                .map(|lit| lit.try_into_dialect(dialect.into()).unwrap())
+                .collect();
+            let types: Vec<DfType> = lits
+                .iter()
+                .zip(&values)
+                .map(|(lit, val)| literal_type(lit, val, dialect))
+                .collect();
+            values_column_type(&values.iter().collect::<Vec<_>>(), &types, dialect)
+        };
+        let mysql = |sql: &[&str]| column_type(ParserDialect::MySQL, Dialect::DEFAULT_MYSQL, sql);
+        let decimal = |prec, scale| DfType::Numeric { prec, scale };
+        let varchar = |len| DfType::VarChar(len, Collation::Utf8AiCi);
+        let long = format!("'{}'", "a".repeat(513));
+        // What MySQL 8.0, 8.4 and 9.7 give each column of `CREATE TABLE t AS SELECT * FROM
+        // (VALUES ...)`.
+        for (sql, ty) in [
+            (["30", "2.5"], decimal(3, 1)),
+            (["-30", "2.5"], decimal(3, 1)),
+            (["18446744073709551615", "1.5"], decimal(21, 1)),
+            (["18446744073709551615", "30"], decimal(20, 0)),
+            (["18446744073709551615", "NULL"], DfType::UnsignedBigInt),
+            (["TRUE", "30"], DfType::BigInt),
+            (["30", "1e0"], DfType::Double),
+            (["1", "'2'"], varchar(2)),
+            (["2.5", "'x'"], varchar(4)),
+            (["'x'", "'éé'"], varchar(2)),
+            ([long.as_str(), "'x'"], DfType::Text(Collation::Utf8AiCi)),
+            (["X'61'", "1"], DfType::VarBinary(2)),
+            (["X'61'", "'x'"], DfType::VarBinary(4)),
+            (["NULL", "NULL"], DfType::Unknown),
+        ] {
+            assert_eq!(mysql(&sql).unwrap(), ty, "{sql:?}");
+        }
+        mysql(&["b'1'", "NULL"]).unwrap_err();
+        mysql(&["X'61'", "1e0"]).unwrap_err();
+        mysql(&["1e0", "'y'"]).unwrap_err();
+        let postgres = |sql: &[&str]| {
+            column_type(ParserDialect::PostgreSQL, Dialect::DEFAULT_POSTGRESQL, sql).unwrap()
+        };
+        assert_eq!(postgres(&["30", "2.5"]), DfType::DEFAULT_NUMERIC);
+        assert_eq!(postgres(&["'2'", "30"]), DfType::Int);
+        assert_eq!(postgres(&["'a'", "'b'"]), DfType::DEFAULT_TEXT);
     }
 
     #[test]

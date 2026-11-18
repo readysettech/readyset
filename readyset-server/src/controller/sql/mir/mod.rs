@@ -2402,7 +2402,7 @@ impl SqlToMirConverter {
                         // (Standalone VALUES are already rejected in query_graph.rs)
                         let sql_dialect: readyset_sql::Dialect = self.dialect.into();
 
-                        let rows: Vec<Vec<readyset_data::DfValue>> = values
+                        let mut rows: Vec<Vec<readyset_data::DfValue>> = values
                             .rows
                             .iter()
                             .map(|row| {
@@ -2412,23 +2412,45 @@ impl SqlToMirConverter {
                             })
                             .collect::<Result<Vec<_>, _>>()?;
 
-                        // Infer column types from the converted values, scanning all
-                        // rows to find the first non-Unknown type for each column.
+                        // Type each column from all of its rows, as the database does, and
+                        // convert every value to that type.
                         //
                         // Column aliases should have the exact same length as the
                         // actual data because of the rewrite pass and the invariant
                         // check in query_graph.rs.
                         let num_cols = values.column_names.len();
-                        let mut column_types = vec![readyset_data::DfType::Unknown; num_cols];
-                        for row in &rows {
-                            for (i, val) in row.iter().enumerate() {
-                                if matches!(column_types[i], readyset_data::DfType::Unknown) {
-                                    let inferred = val.infer_dataflow_type();
-                                    if !matches!(inferred, readyset_data::DfType::Unknown) {
-                                        column_types[i] = inferred;
-                                    }
+                        let mut column_types = Vec::with_capacity(num_cols);
+                        for i in 0..num_cols {
+                            let types: Vec<_> = values
+                                .rows
+                                .iter()
+                                .zip(&rows)
+                                .map(|(lits, row)| {
+                                    dataflow_expression::literal_type(
+                                        &lits[i],
+                                        &row[i],
+                                        self.dialect,
+                                    )
+                                })
+                                .collect();
+                            let column: Vec<_> = rows.iter().map(|row| &row[i]).collect();
+                            let ty = dataflow_expression::values_column_type(
+                                &column,
+                                &types,
+                                self.dialect,
+                            )?;
+                            for (row, from_ty) in rows.iter_mut().zip(&types) {
+                                // A Postgres string literal has no type until the column gives it
+                                // one, so it converts from text.
+                                let from_ty = match from_ty.is_known() {
+                                    true => from_ty.clone(),
+                                    false => row[i].infer_dataflow_type(),
+                                };
+                                if from_ty.is_known() && from_ty != ty {
+                                    row[i] = row[i].coerce_to(&ty, &from_ty)?;
                                 }
                             }
+                            column_types.push(ty);
                         }
 
                         let constant_node = MirNode::new(

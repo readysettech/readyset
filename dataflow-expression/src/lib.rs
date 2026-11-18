@@ -19,7 +19,7 @@ use strum::{EnumDiscriminants, EnumIter};
 use vec1::Vec1;
 
 pub use crate::binary_operator::*;
-pub use crate::lower::LowerContext;
+pub use crate::lower::{literal_type, values_column_type, LowerContext};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, EnumDiscriminants)]
 #[strum_discriminants(derive(Serialize, Deserialize, EnumIter))]
