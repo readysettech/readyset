@@ -235,6 +235,9 @@ pub(crate) struct MySqlBinlogConnector {
     /// pending rows. The pending rows are flushed first and this action is
     /// returned on the next call to `next_action_inner`.
     deferred_action: Option<ReplicationAction>,
+    /// Whether the stream is inside a transaction that a BEGIN opened. A statement outside one
+    /// is a transaction of its own.
+    in_trx: bool,
     /// Whether the upstream appends `.0` to JSON doubles that print as integers (MySQL 8.0+).
     json_double_dot_zero: bool,
 }
@@ -373,6 +376,7 @@ impl MySqlBinlogConnector {
         if let Some(set) = self.replication_offset.gtid_set_mut() {
             set.finalize_pending();
         }
+        self.in_trx = false;
     }
 
     /// Clear the pending GTID without finalizing (e.g., on ROLLBACK).
@@ -380,6 +384,7 @@ impl MySqlBinlogConnector {
         if let Some(set) = self.replication_offset.gtid_set_mut() {
             set.clear_pending();
         }
+        self.in_trx = false;
     }
 
     /// Advance the event index of the current GTID (called after each row event).
@@ -506,6 +511,7 @@ impl MySqlBinlogConnector {
             group_commit_deadline: None,
             group_commit_trx_count: 0,
             deferred_action: None,
+            in_trx: false,
             json_double_dot_zero,
         };
 
@@ -1147,7 +1153,10 @@ impl MySqlBinlogConnector {
             Dialect::DEFAULT_MYSQL.into(),
             q_event.query(),
         ) {
-            Ok(SqlQuery::StartTransaction(_)) => Err(ReadySetError::SkipEvent),
+            Ok(SqlQuery::StartTransaction(_)) => {
+                self.in_trx = true;
+                Err(ReadySetError::SkipEvent)
+            }
             Ok(SqlQuery::Commit(_)) if self.report_position_elapsed() || is_last => {
                 self.finalize_current_gtid();
                 Ok(ReplicationAction::LogPosition)
@@ -1161,7 +1170,7 @@ impl MySqlBinlogConnector {
             }
             Ok(SqlQuery::Commit(_)) => {
                 self.finalize_current_gtid();
-                Err(ReadySetError::SkipEvent)
+                Ok(ReplicationAction::Empty)
             }
             Ok(SqlQuery::Rollback(stmt)) if stmt.ends_transaction() => {
                 self.clear_current_gtid();
@@ -1548,6 +1557,13 @@ impl MySqlBinlogConnector {
             || self.pending_row_count >= self.replication_batch_size
     }
 
+    /// Whether a transaction just committed in GTID mode with no row actions left to apply,
+    /// as when it wrote only tables Readyset does not replicate. Returning its offset at once
+    /// lets the adapter publish the transaction as applied.
+    fn committed_with_nothing_pending(&self) -> bool {
+        self.replication_offset.is_gtid() && self.pending_row_count == 0
+    }
+
     /// Reset group commit state after a flush.
     fn reset_group_commit(&mut self) {
         self.group_commit_deadline = None;
@@ -1716,10 +1732,19 @@ impl MySqlBinlogConnector {
                     let action = match self.process_event_query(event, is_last).await {
                         Ok(action) => action,
                         Err(ReadySetError::SkipEvent) => {
-                            // SkipEvent is returned for BEGIN (no-op) and
-                            // COMMIT without pending actions. ROLLBACK discards
-                            // pending actions inside process_event_query.
-                            // COMMIT with pending actions returns LogPosition.
+                            // SkipEvent is returned for BEGIN (no-op). ROLLBACK
+                            // discards pending actions inside process_event_query.
+                            // COMMIT returns LogPosition or Empty.
+                            //
+                            // A skipped statement outside BEGIN .. COMMIT, such as a
+                            // DDL Readyset has no use for, is a transaction of its
+                            // own, which ends here.
+                            if !self.in_trx {
+                                self.finalize_current_gtid();
+                                if self.committed_with_nothing_pending() {
+                                    return Ok((Vec::new(), self.current_offset()));
+                                }
+                            }
                             continue;
                         }
                         Err(err) => return Err(binlog_err!(self, None, err)),
@@ -1749,6 +1774,9 @@ impl MySqlBinlogConnector {
                                 actions.push(action);
                                 return Ok((actions, self.current_offset()));
                             }
+                            if self.committed_with_nothing_pending() {
+                                return Ok((vec![action], self.current_offset()));
+                            }
                             // Continue — coalesce with next transaction
                             debug!(
                                 group_commit_trx_count = self.group_commit_trx_count,
@@ -1758,9 +1786,9 @@ impl MySqlBinlogConnector {
                             continue;
                         }
                         ReplicationAction::Empty => {
-                            // COMMIT with pending actions but no position report
-                            // due — apply group commit logic (same as LogPosition
-                            // path above, but without appending LogPosition).
+                            // COMMIT with no position report due — apply group
+                            // commit logic (same as LogPosition path above, but
+                            // without appending LogPosition).
                             self.advance_group_commit();
 
                             if is_last || self.should_flush_group() {
@@ -1768,6 +1796,9 @@ impl MySqlBinlogConnector {
                                 if !actions.is_empty() {
                                     return Ok((actions, self.current_offset()));
                                 }
+                            }
+                            if self.committed_with_nothing_pending() {
+                                return Ok((Vec::new(), self.current_offset()));
                             }
                             continue;
                         }
@@ -1860,6 +1891,9 @@ impl MySqlBinlogConnector {
                         }
                         return Ok((actions, self.current_offset()));
                     }
+                    if self.committed_with_nothing_pending() {
+                        return Ok((Vec::new(), self.current_offset()));
+                    }
                     continue;
                 }
 
@@ -1881,6 +1915,9 @@ impl MySqlBinlogConnector {
                             actions.push(ReplicationAction::LogPosition);
                         }
                         return Ok((actions, self.current_offset()));
+                    }
+                    if self.committed_with_nothing_pending() {
+                        return Ok((Vec::new(), self.current_offset()));
                     }
                     // Otherwise continue — coalesce with next transaction
                     continue;

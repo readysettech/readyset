@@ -16,8 +16,8 @@ use readyset_client::ReadySetHandle;
 use readyset_client::consensus::Authority;
 use readyset_errors::ReadySetError;
 use readyset_util::logging::{ADAPTER_WRITE_ACK, rate_limit};
-use replication_offset::WritePosition;
 use replication_offset::postgres::Lsn;
+use replication_offset::{WritePosition, WriteWait};
 use tokio::sync::{OwnedSemaphorePermit, RwLock, Semaphore, mpsc, oneshot};
 use tokio::time::timeout;
 use tracing::warn;
@@ -235,14 +235,17 @@ async fn confirm(
             .await,
         second_try,
     ) {
-        (Ok(false), Some((second, overdue_tx))) => match overdue_tx.send((batch, second)).await {
-            Ok(()) => return,
-            Err(mpsc::error::SendError((batch, _))) => {
-                return release(batch.waiters, WriteAck::Unconfirmed);
+        (Ok(WriteWait::TimedOut), Some((second, overdue_tx))) => {
+            match overdue_tx.send((batch, second)).await {
+                Ok(()) => return,
+                Err(mpsc::error::SendError((batch, _))) => {
+                    return release(batch.waiters, WriteAck::Unconfirmed);
+                }
             }
-        },
-        (Ok(true), _) => WriteAck::Applied,
-        (Ok(false), _) => WriteAck::Unconfirmed,
+        }
+        (Ok(WriteWait::Applied), _) => WriteAck::Applied,
+        (Ok(WriteWait::TimedOut), _) => WriteAck::Unconfirmed,
+        (Ok(WriteWait::Untracked), _) => WriteAck::NotHeld,
         (Err(error), _) => {
             rate_limit(
                 true,

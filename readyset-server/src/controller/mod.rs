@@ -2174,8 +2174,8 @@ async fn send_admin_command(
 }
 
 /// Waits for the replicator to apply the writes named in `body`, a serialized
-/// `(WritePosition, Duration)` of the writes and the longest time to wait. Answers whether it
-/// applied them.
+/// `(WritePosition, Duration)` of the writes and the longest time to wait. Answers with the
+/// `WriteWait` that ended the wait.
 async fn wait_for_write(body: &Bytes, write_watermark: &WriteWatermark) -> ReadySetResult<Vec<u8>> {
     let (position, timeout): (WritePosition, Duration) = bincode::deserialize(body)?;
     Ok(bincode::serialize(
@@ -2306,7 +2306,7 @@ mod tests {
     use readyset_sql_parsing::parse_select;
     use readyset_util::eventually;
     use replication_offset::postgres::{Lsn, PostgresPosition};
-    use replication_offset::{ReplicationOffset, WritePosition};
+    use replication_offset::{ReplicationOffset, WritePosition, WriteWait};
     use replicators::write_watermark::WriteWatermark;
     use replicators::MySqlPosition;
 
@@ -3459,7 +3459,7 @@ mod tests {
             .unwrap()
             .into();
         let reply = wait_for_write(&body, write_watermark).await.unwrap();
-        bincode::deserialize(&reply).unwrap()
+        bincode::deserialize::<WriteWait>(&reply).unwrap() == WriteWait::Applied
     }
 
     #[tokio::test]
@@ -3474,11 +3474,11 @@ mod tests {
     async fn wait_for_write_rpc_gives_up_without_a_marker() {
         let (mut noria, shutdown_tx) = start_simple("wait_for_write_rpc").await;
         noria.backend_ready().await;
-        let applied = noria
+        let wait = noria
             .wait_for_write(WritePosition::Lsn(Lsn::from(1)), Duration::from_millis(10))
             .await
             .unwrap();
-        assert!(!applied);
+        assert_eq!(wait, WriteWait::TimedOut);
         shutdown_tx.shutdown().await;
     }
 }

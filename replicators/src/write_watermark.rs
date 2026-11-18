@@ -1,7 +1,9 @@
-//! Write markers let a writer learn when the replicator has applied its commit. The writer emits
-//! a logical decoding message right after committing; the replicator meets that message in the
-//! WAL stream after the commit, and publishes its LSN once everything before it is applied and
-//! has reached the caches.
+//! The write watermark lets a writer learn when the replicator has applied its commit. On Postgres
+//! the writer emits a logical decoding message right after committing; the replicator meets that
+//! message in the WAL stream after the commit, and publishes its LSN once everything before it is
+//! applied and has reached the caches. On MySQL the writer learns its transaction's GTID from the
+//! upstream, and the replicator publishes the GTIDs it has applied once they have reached the
+//! caches.
 
 use std::collections::HashSet;
 use std::mem;
@@ -13,67 +15,84 @@ use readyset_client::ReadySetHandle;
 use readyset_sql::ast::Relation;
 use readyset_util::logging::{rate_limit, REPLICATOR_WRITE_BARRIER};
 use replication_offset::postgres::Lsn;
-use replication_offset::WritePosition;
+use replication_offset::{WritePosition, WriteWait};
 use tokio::sync::{watch, Notify};
 use tokio::task::JoinHandle;
 use tracing::warn;
 
-/// The writes the replicator has applied, with the caches over their tables current: the latest
-/// Postgres write marker, or the MySQL transactions. `None` until the stream applies a write.
-type Applied = Option<WritePosition>;
+/// The writes the replicator has applied, with the caches over their tables current.
+#[derive(Debug, Clone, Default)]
+struct Applied {
+    /// The latest Postgres write marker, or the MySQL transactions.
+    position: Option<WritePosition>,
+    /// Whether the replication stream publishes the MySQL transactions it applies.
+    tracks_gtids: bool,
+}
 
-/// Adds the writes at `position` to `applied`. Returns whether that added any. A position of the
-/// other kind replaces `applied`, as only a new replication stream can bring one.
-fn add(applied: &mut Applied, position: &WritePosition) -> bool {
-    match (applied.as_mut(), position) {
-        (Some(WritePosition::Lsn(cur)), WritePosition::Lsn(lsn)) if *cur >= *lsn => false,
-        (Some(WritePosition::Gtids(cur)), WritePosition::Gtids(gtids))
-            if cur.is_superset_of(gtids) =>
-        {
-            false
-        }
-        (Some(WritePosition::Gtids(cur)), WritePosition::Gtids(gtids)) => {
-            cur.union_with(gtids);
-            true
-        }
+impl Applied {
+    /// Whether every write at `position` is applied.
+    fn covers(&self, position: &WritePosition) -> bool {
+        self.position
+            .as_ref()
+            .is_some_and(|cur| cur.covers(position))
+    }
+}
+
+/// Adds the writes at `position` to `applied`. Returns whether that added any. A GTID stream
+/// reports every transaction it has applied, so its latest report replaces the ones before it. A
+/// position of the other kind replaces `applied`, as only a new replication stream can bring one.
+fn add(applied: &mut Option<WritePosition>, position: WritePosition) -> bool {
+    match (applied.as_ref(), &position) {
+        (Some(WritePosition::Lsn(cur)), WritePosition::Lsn(lsn)) if cur >= lsn => false,
+        (_, WritePosition::Gtids(gtids)) if gtids.is_empty() => false,
+        (Some(WritePosition::Gtids(cur)), WritePosition::Gtids(gtids)) if cur == gtids => false,
         _ => {
-            *applied = Some(position.clone());
+            *applied = Some(position);
             true
         }
     }
 }
 
-/// Whether `applied` holds every write at `position`.
-fn covers(applied: &Applied, position: &WritePosition) -> bool {
-    applied.as_ref().is_some_and(|cur| cur.covers(position))
-}
-
 /// The writes the replicator has applied. Shared between the replicator, which advances it, and
 /// the tasks that wait on it.
 #[derive(Debug, Clone)]
-pub struct WriteWatermark(watch::Sender<Applied>);
+pub struct WriteWatermark {
+    applied: watch::Sender<Applied>,
+    /// Woken when a writer starts to wait, so that writes reached while nobody waited get
+    /// published.
+    waiter_arrived: Arc<Notify>,
+}
 
 impl Default for WriteWatermark {
     fn default() -> Self {
-        Self(watch::Sender::new(Applied::default()))
+        Self {
+            applied: watch::Sender::new(Applied::default()),
+            waiter_arrived: Arc::default(),
+        }
     }
 }
 
 impl WriteWatermark {
     /// Records that every write at `position` is applied.
     pub fn advance(&self, position: &WritePosition) {
-        self.0.send_if_modified(|cur| add(cur, position));
+        self.applied
+            .send_if_modified(|cur| add(&mut cur.position, position.clone()));
     }
 
     /// Forgets the watermark. Positions of one upstream do not compare with those of another,
     /// so each replication stream starts from nothing.
     pub fn reset(&self) {
-        self.0.send_replace(None);
+        self.applied.send_replace(Applied::default());
+    }
+
+    /// Records that the replication stream publishes the MySQL transactions it applies.
+    pub fn track_gtids(&self) {
+        self.applied.send_modify(|cur| cur.tracks_gtids = true);
     }
 
     /// The LSN of the latest applied marker, if any.
     pub fn current_lsn(&self) -> Option<Lsn> {
-        match *self.0.borrow() {
+        match self.applied.borrow().position {
             Some(WritePosition::Lsn(lsn)) => Some(lsn),
             _ => None,
         }
@@ -81,23 +100,36 @@ impl WriteWatermark {
 
     /// Whether every write at `position` is applied.
     pub fn covers(&self, position: &WritePosition) -> bool {
-        covers(&self.0.borrow(), position)
+        self.applied.borrow().covers(position)
     }
 
-    /// Waits until every write at `position` is applied. Returns whether that happened within
-    /// `timeout`.
-    pub async fn wait_for(&self, position: &WritePosition, timeout: Duration) -> bool {
-        let mut rx = self.0.subscribe();
-        tokio::time::timeout(timeout, rx.wait_for(|cur| covers(cur, position)))
+    /// Whether a writer is waiting.
+    fn has_waiters(&self) -> bool {
+        self.applied.receiver_count() > 0
+    }
+
+    /// Waits until every write at `position` is applied, for at most `timeout`.
+    pub async fn wait_for(&self, position: &WritePosition, timeout: Duration) -> WriteWait {
+        if matches!(position, WritePosition::Gtids(_)) && !self.applied.borrow().tracks_gtids {
+            return WriteWait::Untracked;
+        }
+        let mut rx = self.applied.subscribe();
+        self.waiter_arrived.notify_one();
+        let applied = tokio::time::timeout(timeout, rx.wait_for(|cur| cur.covers(position)))
             .await
-            .is_ok_and(|reached| reached.is_ok())
+            .is_ok_and(|reached| reached.is_ok());
+        if applied {
+            WriteWait::Applied
+        } else {
+            WriteWait::TimedOut
+        }
     }
 }
 
-/// Publishes the write markers the replicator reaches. Applying a commit updates the base
-/// tables, and the caches over them follow a moment later, so a marker is published only after a
-/// write barrier over the tables written before it. Markers reached while a barrier is running
-/// share the next one.
+/// Publishes the writes the replicator applies. Applying a commit updates the base tables, and the
+/// caches over them follow a moment later, so writes are published only after a write barrier
+/// over the tables they wrote. Writes reached while a barrier is running share the next one, and
+/// barriers run only while a writer waits.
 #[derive(Debug)]
 pub(crate) struct WriteWatermarkPublisher {
     reached: Arc<Reached>,
@@ -108,7 +140,7 @@ pub(crate) struct WriteWatermarkPublisher {
 struct Reached {
     /// The writes waiting for a barrier, and the tables they wrote. The lock is a leaf, and is
     /// released before any `.await`.
-    pending: Mutex<(Applied, HashSet<Relation>)>,
+    pending: Mutex<(Option<WritePosition>, HashSet<Relation>)>,
     changed: Notify,
 }
 
@@ -123,7 +155,7 @@ impl WriteWatermarkPublisher {
     /// are the tables written since the position before it.
     pub(crate) fn reached(
         &self,
-        position: &WritePosition,
+        position: WritePosition,
         tables: impl IntoIterator<Item = Relation>,
     ) {
         {
@@ -145,7 +177,14 @@ async fn publish(mut noria: ReadySetHandle, watermark: WriteWatermark, reached: 
     // The tables of a failed barrier stay here, so the next barrier covers them again.
     let mut tables = HashSet::new();
     loop {
-        reached.changed.notified().await;
+        tokio::select! {
+            _ = reached.changed.notified() => {}
+            _ = watermark.waiter_arrived.notified() => {}
+        }
+        // Writes reached while nobody waits stay pending until a writer starts to wait.
+        if !watermark.has_waiters() {
+            continue;
+        }
         let applied = {
             let mut pending = reached.pending.lock();
             tables.extend(pending.1.drain());
@@ -196,7 +235,7 @@ mod tests {
         assert_eq!(waiter.as_mut().now_or_never(), None);
 
         watermark.advance(&lsn(25));
-        assert!(waiter.await);
+        assert_eq!(waiter.await, WriteWait::Applied);
     }
 
     #[tokio::test]
@@ -207,7 +246,7 @@ mod tests {
             watermark
                 .wait_for(&lsn(10), Duration::from_secs(30))
                 .now_or_never(),
-            Some(true)
+            Some(WriteWait::Applied)
         );
     }
 
@@ -215,10 +254,11 @@ mod tests {
     async fn wait_gives_up_after_the_timeout() {
         let watermark = WriteWatermark::default();
         watermark.advance(&lsn(10));
-        assert!(
-            !watermark
+        assert_eq!(
+            watermark
                 .wait_for(&lsn(11), Duration::from_millis(10))
-                .await
+                .await,
+            WriteWait::TimedOut
         );
     }
 
@@ -234,9 +274,36 @@ mod tests {
     fn gtids_are_covered_once_each_of_them_is_applied() {
         let watermark = WriteWatermark::default();
         watermark.advance(&gtids(&format!("{SOURCE}:1-5")));
-        watermark.advance(&gtids(&format!("{SOURCE}:8")));
+        watermark.advance(&gtids(&format!("{SOURCE}:1-5:8")));
         assert!(watermark.covers(&gtids(&format!("{SOURCE}:3:8"))));
         assert!(!watermark.covers(&gtids(&format!("{SOURCE}:5-6"))));
+    }
+
+    #[tokio::test]
+    async fn gtids_are_untracked_until_the_stream_tracks_them() {
+        let watermark = WriteWatermark::default();
+        let position = gtids(&format!("{SOURCE}:1"));
+        watermark.advance(&position);
+        assert_eq!(
+            watermark
+                .wait_for(&position, Duration::from_secs(30))
+                .now_or_never(),
+            Some(WriteWait::Untracked)
+        );
+        watermark.track_gtids();
+        assert_eq!(
+            watermark
+                .wait_for(&position, Duration::from_secs(30))
+                .now_or_never(),
+            Some(WriteWait::Applied)
+        );
+        watermark.reset();
+        assert_eq!(
+            watermark
+                .wait_for(&position, Duration::from_secs(30))
+                .now_or_never(),
+            Some(WriteWait::Untracked)
+        );
     }
 
     #[test]

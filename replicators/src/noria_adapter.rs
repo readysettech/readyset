@@ -685,6 +685,12 @@ impl<'a> NoriaAdapter<'a> {
             None,
         );
 
+        // A watermark left by an earlier stream may come from a different upstream.
+        write_watermark.reset();
+        if gtid_mode {
+            write_watermark.track_gtids();
+        }
+
         let mut adapter = NoriaAdapter {
             noria: noria.clone(),
             catalog: None,
@@ -1530,9 +1536,15 @@ impl<'a> NoriaAdapter<'a> {
                     }
                 }
                 ReplicationAction::WriteMarker { lsn } => (self.write_watermark)
-                    .reached(&WritePosition::Lsn(lsn), self.written_tables.drain()),
+                    .reached(WritePosition::Lsn(lsn), self.written_tables.drain()),
                 ReplicationAction::Empty => unreachable!("Should not have an empty action"),
             }
+        }
+        // A MySQL stream that tracks GTIDs has applied every transaction in its offset.
+        if let ReplicationOffset::Gtid(gtids) = &pos {
+            let applied = WritePosition::Gtids(gtids.clone());
+            self.write_watermark
+                .reached(applied, self.written_tables.drain());
         }
         Ok(())
     }
