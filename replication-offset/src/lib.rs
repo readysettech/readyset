@@ -3,9 +3,11 @@
 pub mod mysql;
 pub mod mysql_gtid;
 pub mod postgres;
+mod write_position;
 
 pub use mysql_gtid::{GtidEvent, GtidRange, GtidSet, GtidSource, looks_like_gtid};
 use strum::IntoStaticStr;
+pub use write_position::{WritePosition, WriteWait};
 
 use std::borrow::Borrow;
 use std::cmp::Ordering;

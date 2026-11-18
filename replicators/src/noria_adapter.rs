@@ -36,7 +36,7 @@ use readyset_telemetry_reporter::{TelemetryBuilder, TelemetryEvent, TelemetrySen
 use readyset_util::failpoints;
 use readyset_util::{retry_with_exponential_backoff, select};
 use replication_offset::postgres::Lsn;
-use replication_offset::{ReplicationOffset, ReplicationOffsets};
+use replication_offset::{ReplicationOffset, ReplicationOffsets, WritePosition};
 
 use crate::db_util::{CreateSchema, DatabaseSchemas};
 use crate::mysql_connector::{is_gtid_mode_enabled, MySqlBinlogConnector, MySqlReplicator};
@@ -1529,9 +1529,8 @@ impl<'a> NoriaAdapter<'a> {
                         self.handle_log_position(&pos).await?;
                     }
                 }
-                ReplicationAction::WriteMarker { lsn } => {
-                    (self.write_watermark).reached(lsn, self.written_tables.drain())
-                }
+                ReplicationAction::WriteMarker { lsn } => (self.write_watermark)
+                    .reached(&WritePosition::Lsn(lsn), self.written_tables.drain()),
                 ReplicationAction::Empty => unreachable!("Should not have an empty action"),
             }
         }

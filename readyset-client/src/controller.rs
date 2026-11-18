@@ -17,8 +17,8 @@ use readyset_errors::{
 };
 use readyset_sql::ast::{NonReplicatedRelation, Relation, SqlIdentifier};
 use readyset_sql_passes::adapter_rewrites::AdapterRewriteParams;
-use replication_offset::postgres::Lsn;
 use replication_offset::ReplicationOffsets;
+use replication_offset::WritePosition;
 use reqwest::StatusCode;
 use schema_catalog::SchemaCatalog;
 use serde::de::DeserializeOwned;
@@ -607,16 +607,16 @@ impl ReadySetHandle {
         start_replication(channel: Option<String>) -> ()
     );
 
-    /// Waits until the replicator has applied the write marker at `lsn`, for at most `timeout`.
-    /// Returns whether it was applied.
+    /// Waits until the replicator has applied the writes at `position`, for at most `timeout`.
+    /// Returns whether it applied them.
     pub fn wait_for_write(
         &mut self,
-        lsn: Lsn,
+        position: WritePosition,
         timeout: Duration,
     ) -> impl Future<Output = ReadySetResult<bool>> + '_ {
         // The controller answers within `timeout`; the margin leaves room for the round trip.
         let request_timeout = timeout.saturating_add(WRITE_WAIT_RPC_MARGIN);
-        self.rpc("wait_for_write", (lsn, timeout), Some(request_timeout))
+        self.rpc("wait_for_write", (position, timeout), Some(request_timeout))
     }
 
     simple_request!(

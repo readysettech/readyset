@@ -16,6 +16,7 @@ use readyset_client::ReadySetHandle;
 use readyset_client::consensus::Authority;
 use readyset_errors::ReadySetError;
 use readyset_util::logging::{ADAPTER_WRITE_ACK, rate_limit};
+use replication_offset::WritePosition;
 use replication_offset::postgres::Lsn;
 use tokio::sync::{OwnedSemaphorePermit, RwLock, Semaphore, mpsc, oneshot};
 use tokio::time::timeout;
@@ -74,8 +75,8 @@ struct Waiter {
 #[derive(Debug)]
 struct Batch {
     waiters: Vec<Waiter>,
-    /// Where the marker landed in the upstream's change log.
-    lsn: Lsn,
+    /// Where the writes are in the upstream's change log.
+    position: WritePosition,
     /// Keeps one of the markers that can wait at once taken until the batch is released.
     _slot: OwnedSemaphorePermit,
 }
@@ -172,7 +173,7 @@ async fn run<DB: UpstreamDatabase>(
                         let [first, second] = marker_waits(limit);
                         let batch = Batch {
                             waiters: mem::take(&mut waiters),
-                            lsn,
+                            position: WritePosition::Lsn(lsn),
                             _slot: slot,
                         };
                         let second_try = Some((second, overdue_tx.clone()));
@@ -228,7 +229,12 @@ async fn confirm(
     wait: Duration,
     second_try: Option<(Duration, mpsc::Sender<(Batch, Duration)>)>,
 ) {
-    let ack = match (controller.wait_for_write(batch.lsn, wait).await, second_try) {
+    let ack = match (
+        controller
+            .wait_for_write(batch.position.clone(), wait)
+            .await,
+        second_try,
+    ) {
         (Ok(false), Some((second, overdue_tx))) => match overdue_tx.send((batch, second)).await {
             Ok(()) => return,
             Err(mpsc::error::SendError((batch, _))) => {

@@ -351,6 +351,13 @@ impl GtidSet {
         self.advance(gtid.key.clone(), gtid.sequence_number);
     }
 
+    /// Adds every committed GTID of `other` to `self`. The pending GTID of `self` is kept.
+    pub fn union_with(&mut self, other: &Self) {
+        for (key, ranges) in &other.entries {
+            self.merge_sorted_ranges(key.clone(), ranges.clone());
+        }
+    }
+
     /// Merge adjacent ranges in a sorted list of ranges (in-place, O(n))
     fn merge_adjacent_ranges(ranges: &mut Vec<GtidRange>) {
         if ranges.len() <= 1 {
@@ -546,6 +553,22 @@ impl GtidSet {
         }
 
         Ok(entries)
+    }
+
+    /// Parse the GTIDs of a `SESSION_TRACK_GTIDS` session state change in a MySQL OK packet: an
+    /// encoding byte, 0 for the only encoding there is, then the GTID set as a length-encoded
+    /// string.
+    pub fn parse_session_track(data: &[u8]) -> ReadySetResult<Self> {
+        let (len, rest) = match data {
+            [0, n @ 0..=0xfa, rest @ ..] => (usize::from(*n), rest),
+            [0, 0xfc, a, b, rest @ ..] => (usize::from(u16::from_le_bytes([*a, *b])), rest),
+            [0, 0xfd, a, b, c, rest @ ..] => (u32::from_le_bytes([*a, *b, *c, 0]) as usize, rest),
+            _ => replication_failed!("Malformed session-tracked GTIDs: {data:?}"),
+        };
+        let text = rest
+            .get(..len)
+            .ok_or_else(|| replication_failed_err!("Truncated session-tracked GTIDs: {data:?}"))?;
+        Self::parse(std::str::from_utf8(text).map_err(|e| replication_failed_err!("{e}"))?)
     }
 
     /// Parse a single GTID entry, adding it to the set.
@@ -963,6 +986,31 @@ mod tests {
 
     mod gtid_set {
         use super::*;
+
+        #[test]
+        fn parse_session_track_reads_the_length_encoded_gtids() {
+            let gtid = "3E11FA47-71CA-11E1-9E33-C80AA9429562:23";
+            let want = GtidSet::parse(gtid).unwrap();
+            let mut data = vec![0, gtid.len() as u8];
+            data.extend_from_slice(gtid.as_bytes());
+            assert_eq!(GtidSet::parse_session_track(&data).unwrap(), want);
+            assert!(GtidSet::parse_session_track(gtid.as_bytes()).is_err());
+            assert!(GtidSet::parse_session_track(&data[..10]).is_err());
+        }
+
+        #[test]
+        fn union_with_merges_the_ranges_of_each_source() {
+            let a = "3E11FA47-71CA-11E1-9E33-C80AA9429562";
+            let b = "4E11FA47-71CA-11E1-9E33-C80AA9429562";
+            let mut set = GtidSet::parse(&format!("{a}:1-3:7")).unwrap();
+            set.set_pending(gtid(uuid(), None, 42));
+            set.union_with(&GtidSet::parse(&format!("{a}:4-5,{b}:9")).unwrap());
+            assert_eq!(set, {
+                let mut want = GtidSet::parse(&format!("{a}:1-5:7,{b}:9")).unwrap();
+                want.set_pending(gtid(uuid(), None, 42));
+                want
+            });
+        }
 
         #[test]
         fn pending_workflow() {

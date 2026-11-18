@@ -35,6 +35,7 @@ use readyset_util::failpoints;
 use readyset_util::shutdown::ShutdownSender;
 use readyset_util::{eventually, retry_with_exponential_backoff};
 use replication_offset::postgres::{Lsn, PostgresPosition, WRITE_MARKER_PREFIX};
+use replication_offset::WritePosition;
 use replicators::table_filter::TableFilter;
 use replicators::write_watermark::WriteWatermark;
 use replicators::{
@@ -7373,7 +7374,7 @@ async fn pgsql_transactional_write_marker_waits_for_the_interval() {
     let marker_lsn = emit_write_marker(pg, true).await;
     assert!(
         ctx.write_watermark
-            .wait_for(marker_lsn, Duration::from_secs(30))
+            .wait_for(&WritePosition::Lsn(marker_lsn), Duration::from_secs(30))
             .await
     );
     assert_eq!(table_offset(&ctx, "offset_idle").await, recorded);
@@ -7423,11 +7424,11 @@ async fn write_marker_follows_pending_commits(transactional: bool) {
 
     assert!(
         ctx.write_watermark
-            .wait_for(marker_lsn, Duration::from_secs(30))
+            .wait_for(&WritePosition::Lsn(marker_lsn), Duration::from_secs(30))
             .await
     );
     // The stream carries the marker at the LSN Postgres returned to the writer.
-    assert_eq!(ctx.write_watermark.current(), Some(marker_lsn));
+    assert_eq!(ctx.write_watermark.current_lsn(), Some(marker_lsn));
 
     let offsets = ctx
         .controller()
@@ -7503,7 +7504,7 @@ async fn pgsql_write_marker_waits_for_caches() {
         let marker_lsn = emit_write_marker(pg, false).await;
         assert!(
             ctx.write_watermark
-                .wait_for(marker_lsn, Duration::from_secs(30))
+                .wait_for(&WritePosition::Lsn(marker_lsn), Duration::from_secs(30))
                 .await
         );
         let rows = getter

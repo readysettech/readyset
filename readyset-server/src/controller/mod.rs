@@ -34,8 +34,7 @@ use readyset_util::redacted::RedactedString;
 use readyset_util::retry_with_exponential_backoff;
 use readyset_util::select;
 use readyset_util::shutdown::ShutdownReceiver;
-use replication_offset::postgres::Lsn;
-use replication_offset::ReplicationOffset;
+use replication_offset::{ReplicationOffset, WritePosition};
 use replicators::write_watermark::WriteWatermark;
 use replicators::ControllerMessage;
 use table_status::TableStatusState;
@@ -2174,12 +2173,13 @@ async fn send_admin_command(
     Ok(bincode::serialize(&())?)
 }
 
-/// Waits for the replicator to apply the write marker named in `body`, a serialized
-/// `(Lsn, Duration)` of the marker and the longest time to wait. Answers whether it was applied.
+/// Waits for the replicator to apply the writes named in `body`, a serialized
+/// `(WritePosition, Duration)` of the writes and the longest time to wait. Answers whether it
+/// applied them.
 async fn wait_for_write(body: &Bytes, write_watermark: &WriteWatermark) -> ReadySetResult<Vec<u8>> {
-    let (lsn, timeout): (Lsn, Duration) = bincode::deserialize(body)?;
+    let (position, timeout): (WritePosition, Duration) = bincode::deserialize(body)?;
     Ok(bincode::serialize(
-        &write_watermark.wait_for(lsn, timeout).await,
+        &write_watermark.wait_for(&position, timeout).await,
     )?)
 }
 
@@ -2306,7 +2306,7 @@ mod tests {
     use readyset_sql_parsing::parse_select;
     use readyset_util::eventually;
     use replication_offset::postgres::{Lsn, PostgresPosition};
-    use replication_offset::ReplicationOffset;
+    use replication_offset::{ReplicationOffset, WritePosition};
     use replicators::write_watermark::WriteWatermark;
     use replicators::MySqlPosition;
 
@@ -3454,7 +3454,8 @@ mod tests {
     }
 
     async fn marker_applied(write_watermark: &WriteWatermark, lsn: i64) -> bool {
-        let body = bincode::serialize(&(Lsn::from(lsn), Duration::from_millis(10)))
+        let position = WritePosition::Lsn(Lsn::from(lsn));
+        let body = bincode::serialize(&(position, Duration::from_millis(10)))
             .unwrap()
             .into();
         let reply = wait_for_write(&body, write_watermark).await.unwrap();
@@ -3464,7 +3465,7 @@ mod tests {
     #[tokio::test]
     async fn wait_for_write_answers_whether_the_marker_was_applied() {
         let write_watermark = WriteWatermark::default();
-        write_watermark.advance(Lsn::from(10));
+        write_watermark.advance(&WritePosition::Lsn(Lsn::from(10)));
         assert!(marker_applied(&write_watermark, 10).await);
         assert!(!marker_applied(&write_watermark, 11).await);
     }
@@ -3474,7 +3475,7 @@ mod tests {
         let (mut noria, shutdown_tx) = start_simple("wait_for_write_rpc").await;
         noria.backend_ready().await;
         let applied = noria
-            .wait_for_write(Lsn::from(1), Duration::from_millis(10))
+            .wait_for_write(WritePosition::Lsn(Lsn::from(1)), Duration::from_millis(10))
             .await
             .unwrap();
         assert!(!applied);
