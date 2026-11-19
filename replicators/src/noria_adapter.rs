@@ -117,22 +117,18 @@ pub(crate) trait Connector {
 /// Cleans up replication related assets on the upstream database as supplied by the
 /// UpstreamConfig, in the URL's database and in each database in `replication_catalogs`.
 pub async fn cleanup(config: UpstreamConfig) -> ReadySetResult<()> {
-    if let DatabaseURL::PostgreSQL(options) = config.preferred_cdc_url()? {
+    let url = config.preferred_cdc_url()?;
+    if let DatabaseURL::PostgreSQL(options) = &url {
         if options.get_dbname().is_none() {
             return Err(ReadySetError::ReplicationFailed(
                 "No database specified for replication".to_string(),
             ));
         }
 
-        let verification = ServerCertVerification::from(&config).await?;
-        let connector = get_tls_connector(&verification)?;
-        let tls = MakeTlsConnector::new(connector);
-
         let mut result = Ok(());
         let catalogs = config.replication_catalogs.iter();
         for catalog in iter::once(None).chain(catalogs.map(|c| Some(c.as_str().into()))) {
-            let res = cleanup_catalog(&config, options.clone(), catalog.clone(), tls.clone()).await;
-            if let Err(error) = res {
+            if let Err(error) = cleanup_catalog(&config, &url, catalog.clone()).await {
                 error!(%error, ?catalog, "Failed to clean up replication assets");
                 result = result.and(Err(error));
             }
@@ -143,13 +139,17 @@ pub async fn cleanup(config: UpstreamConfig) -> ReadySetResult<()> {
     Ok(())
 }
 
-/// Drop the replication slots, publication and `readyset` schema of `catalog`.
-async fn cleanup_catalog(
+/// Drop the replication slots, publication and `readyset` schema of `catalog` on the server at
+/// `url`. This is a no-op for upstreams without replication slots.
+pub async fn cleanup_catalog(
     config: &UpstreamConfig,
-    mut options: pgsql::Config,
+    url: &DatabaseURL,
     catalog: Option<SqlIdentifier>,
-    tls: MakeTlsConnector,
 ) -> ReadySetResult<()> {
+    let DatabaseURL::PostgreSQL(options) = url else {
+        return Ok(());
+    };
+    let mut options = options.clone();
     let repl_slot_name = replication_slot_name(config, catalog.as_ref());
     let resnapshot_slot_name = resnapshot_slot_name(&repl_slot_name);
 
@@ -157,6 +157,9 @@ async fn cleanup_catalog(
         options.dbname(catalog.as_str());
     }
     options.set_replication_database();
+
+    let verification = ServerCertVerification::from(config).await?;
+    let tls = MakeTlsConnector::new(get_tls_connector(&verification)?);
 
     let (mut client, connection) = options.connect(tls).await?;
     let _connection_handle = tokio::spawn(connection);
