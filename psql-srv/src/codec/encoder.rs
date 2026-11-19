@@ -5,7 +5,7 @@ use eui48::MacAddressFormat;
 use geo_types::{Point, Rect};
 use postgres::error::ErrorPosition;
 use postgres_protocol::types::box_to_sql;
-use postgres_types::{Kind, ToSql, Type};
+use postgres_types::{Date, Kind, Timestamp, ToSql, Type};
 use readyset_data::{format_interval, PostgresPath};
 use readyset_util::fmt::FastEncode;
 use tokio_util::codec::Encoder;
@@ -411,6 +411,26 @@ fn encode(message: BackendMessage, dst: &mut BytesMut) -> Result<(), Error> {
     Ok(())
 }
 
+/// Writes a timestamp in PostgreSQL's text format, which spells the infinite values
+/// `infinity` and `-infinity`.
+fn put_text_timestamp<T: FastEncode>(val: Timestamp<T>, dst: &mut BytesMut) {
+    match val {
+        Timestamp::Value(v) => v.put(dst),
+        Timestamp::PosInfinity => dst.put_slice(b"infinity"),
+        Timestamp::NegInfinity => dst.put_slice(b"-infinity"),
+    }
+}
+
+/// Writes a date in PostgreSQL's text format, which spells the infinite values
+/// `infinity` and `-infinity`.
+fn put_text_date<T: FastEncode>(val: Date<T>, dst: &mut BytesMut) {
+    match val {
+        Date::Value(v) => v.put(dst),
+        Date::PosInfinity => dst.put_slice(b"infinity"),
+        Date::NegInfinity => dst.put_slice(b"-infinity"),
+    }
+}
+
 /// Writes a float in PostgreSQL's text format, which spells non-finite values `Infinity`,
 /// `-Infinity` and `NaN`, where Rust's `Display` produces `inf` and `-inf`.
 fn write_float<T>(val: T, dst: &mut BytesMut) -> Result<(), Error>
@@ -578,10 +598,10 @@ fn put_binary_value(val: &PsqlValue, dst: &mut BytesMut) -> Result<(), Error> {
             v.as_bytes().to_sql(&Type::TEXT, dst)?;
         }
         PsqlValue::Timestamp(v) => {
-            v.to_sql(&Type::TIMESTAMP, dst)?;
+            (*v).to_sql(&Type::TIMESTAMP, dst)?;
         }
         PsqlValue::TimestampTz(v) => {
-            v.to_sql(&Type::TIMESTAMPTZ, dst)?;
+            (*v).to_sql(&Type::TIMESTAMPTZ, dst)?;
         }
         PsqlValue::Date(v) => {
             v.to_sql(&Type::DATE, dst)?;
@@ -717,16 +737,16 @@ fn put_text_payload(val: &PsqlValue, dst: &mut BytesMut) -> Result<(), Error> {
         }
         PsqlValue::Timestamp(v) => {
             // TODO: Does not correctly handle all valid timestamp representations. For example,
-            // 8601/SQL timestamp format is assumed; infinity/-infinity are not supported.
-            v.put(dst);
+            // 8601/SQL timestamp format is assumed.
+            put_text_timestamp(*v, dst);
         }
         PsqlValue::TimestampTz(v) => {
             // TODO: Does not correctly handle all valid timestamp representations. For example,
-            // 8601/SQL timestamp format is assumed; infinity/-infinity are not supported.
-            v.put(dst);
+            // 8601/SQL timestamp format is assumed.
+            put_text_timestamp(*v, dst);
         }
         PsqlValue::Date(v) => {
-            v.put(dst);
+            put_text_date(*v, dst);
         }
         PsqlValue::Time(v) => {
             v.put(dst);
@@ -1554,7 +1574,7 @@ mod tests {
             .unwrap()
             .naive_utc();
         let mut buf = BytesMut::new();
-        put_binary_value(&PsqlValue::Timestamp(dt), &mut buf).unwrap();
+        put_binary_value(&PsqlValue::Timestamp(Timestamp::Value(dt)), &mut buf).unwrap();
         let mut exp = BytesMut::new();
         exp.put_i32(8); // length
         dt.to_sql(&Type::TIMESTAMP, &mut exp).unwrap(); // value
@@ -1733,7 +1753,7 @@ mod tests {
                 NaiveTime::from_hms_milli_opt(3, 4, 5, 660).unwrap(),
             ));
         let mut buf = BytesMut::new();
-        put_binary_value(&PsqlValue::TimestampTz(dt), &mut buf).unwrap();
+        put_binary_value(&PsqlValue::TimestampTz(Timestamp::Value(dt)), &mut buf).unwrap();
         let mut exp = BytesMut::new();
         exp.put_i32(-1); // size (placeholder)
         dt.to_sql(&Type::TIMESTAMPTZ, &mut exp).unwrap(); // add value
@@ -2014,6 +2034,55 @@ mod tests {
             exp.put_i32(text.len() as i32); // size
             exp.extend_from_slice(text);
             assert_eq!(buf, exp);
+        }
+    }
+
+    #[test]
+    fn test_encode_infinite_dates_and_timestamps() {
+        fn inf_ts<T>(pos: bool) -> Timestamp<T> {
+            if pos {
+                Timestamp::PosInfinity
+            } else {
+                Timestamp::NegInfinity
+            }
+        }
+
+        fn inf_dt<T>(pos: bool) -> Date<T> {
+            if pos {
+                Date::PosInfinity
+            } else {
+                Date::NegInfinity
+            }
+        }
+
+        for (pos, text, date_sentinel, ts_sentinel) in [
+            (true, "infinity", i32::MAX, i64::MAX),
+            (false, "-infinity", i32::MIN, i64::MIN),
+        ] {
+            for value in [
+                PsqlValue::Date(inf_dt(pos)),
+                PsqlValue::Timestamp(inf_ts(pos)),
+                PsqlValue::TimestampTz(inf_ts(pos)),
+            ] {
+                let mut buf = BytesMut::new();
+                put_text_value(&value, &mut buf).unwrap();
+                let mut exp = BytesMut::new();
+                exp.put_i32(text.len() as i32);
+                exp.extend_from_slice(text.as_bytes());
+                assert_eq!(buf, exp, "{value:?}");
+
+                let mut buf = BytesMut::new();
+                put_binary_value(&value, &mut buf).unwrap();
+                let mut exp = BytesMut::new();
+                if matches!(value, PsqlValue::Date(_)) {
+                    exp.put_i32(4);
+                    exp.put_i32(date_sentinel);
+                } else {
+                    exp.put_i32(8);
+                    exp.put_i64(ts_sentinel);
+                }
+                assert_eq!(buf, exp, "{value:?}");
+            }
         }
     }
 

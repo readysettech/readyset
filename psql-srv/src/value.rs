@@ -6,7 +6,7 @@ use cidr::{IpCidr, IpInet};
 use eui48::MacAddress;
 use geo_types::{Point, Rect};
 use pg_interval::Interval;
-use postgres_types::{FromSql, Kind, Type};
+use postgres_types::{Date, FromSql, Kind, Timestamp, Type};
 use readyset_data::{Array, PassThroughFormat, PostgresPath, Text, TinyText};
 use readyset_decimal::Decimal;
 use uuid::Uuid;
@@ -29,9 +29,9 @@ pub enum PsqlValue {
     Numeric(Decimal),
     Text(Text),
     TinyText(TinyText),
-    Timestamp(NaiveDateTime),
-    TimestampTz(DateTime<FixedOffset>),
-    Date(NaiveDate),
+    Timestamp(Timestamp<NaiveDateTime>),
+    TimestampTz(Timestamp<DateTime<FixedOffset>>),
+    Date(Date<NaiveDate>),
     Time(NaiveTime),
     ByteArray(Vec<u8>),
     MacAddress(MacAddress),
@@ -88,10 +88,12 @@ impl<'a> FromSql<'a> for PsqlValue {
                 Type::FLOAT4 => f32::from_sql(ty, raw).map(PsqlValue::Float),
                 Type::NUMERIC => Decimal::from_sql(ty, raw).map(PsqlValue::Numeric),
                 Type::TEXT => <&str>::from_sql(ty, raw).map(|s| PsqlValue::Text(s.into())),
-                Type::TIMESTAMP => NaiveDateTime::from_sql(ty, raw).map(PsqlValue::Timestamp),
-                Type::TIMESTAMPTZ => <chrono::DateTime<chrono::FixedOffset>>::from_sql(ty, raw)
+                Type::TIMESTAMP => {
+                    Timestamp::<NaiveDateTime>::from_sql(ty, raw).map(PsqlValue::Timestamp)
+                }
+                Type::TIMESTAMPTZ => Timestamp::<DateTime<FixedOffset>>::from_sql(ty, raw)
                     .map(PsqlValue::TimestampTz),
-                Type::DATE => NaiveDate::from_sql(ty, raw).map(PsqlValue::Date),
+                Type::DATE => Date::<NaiveDate>::from_sql(ty, raw).map(PsqlValue::Date),
                 Type::TIME => NaiveTime::from_sql(ty, raw).map(PsqlValue::Time),
                 Type::BYTEA => <Vec<u8>>::from_sql(ty, raw).map(PsqlValue::ByteArray),
                 Type::MACADDR => MacAddress::from_sql(ty, raw).map(PsqlValue::MacAddress),

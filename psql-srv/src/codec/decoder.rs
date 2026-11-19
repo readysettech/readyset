@@ -9,10 +9,11 @@ use cidr::{IpCidr, IpInet};
 use eui48::MacAddress;
 use geo_types::{Point, Rect};
 use pg_interval::Interval;
-use postgres_types::{FromSql, Kind, Type};
+use postgres_types::{Date, FromSql, Kind, Timestamp, Type};
 use readyset_data::{
-    parse_box, parse_interval, parse_path, parse_point, Array, Collation, PassThroughFormat,
-    PostgresPath, DATE_FORMAT, ISO_TIMESTAMP_PARSE_FORMAT, TIMESTAMP_PARSE_FORMAT,
+    parse_box, parse_infinity, parse_interval, parse_path, parse_point, Array, Collation,
+    PassThroughFormat, PostgresPath, DATE_FORMAT, ISO_TIMESTAMP_PARSE_FORMAT,
+    TIMESTAMP_PARSE_FORMAT,
 };
 use readyset_decimal::Decimal;
 use tokio_util::codec::Decoder;
@@ -425,12 +426,14 @@ fn get_binary_value(src: &mut Bytes, t: &Type) -> Result<PsqlValue, Error> {
             Type::FLOAT4 => Ok(PsqlValue::Float(f32::from_sql(t, buf)?)),
             Type::NUMERIC => Ok(PsqlValue::Numeric(Decimal::from_sql(t, buf)?)),
             Type::TEXT => Ok(PsqlValue::Text(<&str>::from_sql(t, buf)?.into())),
-            Type::DATE => Ok(PsqlValue::Date(NaiveDate::from_sql(t, buf)?)),
+            Type::DATE => Ok(PsqlValue::Date(Date::<NaiveDate>::from_sql(t, buf)?)),
             Type::TIME => Ok(PsqlValue::Time(NaiveTime::from_sql(t, buf)?)),
-            Type::TIMESTAMP => Ok(PsqlValue::Timestamp(NaiveDateTime::from_sql(t, buf)?)),
-            Type::TIMESTAMPTZ => Ok(PsqlValue::TimestampTz(DateTime::<FixedOffset>::from_sql(
+            Type::TIMESTAMP => Ok(PsqlValue::Timestamp(Timestamp::<NaiveDateTime>::from_sql(
                 t, buf,
             )?)),
+            Type::TIMESTAMPTZ => Ok(PsqlValue::TimestampTz(
+                Timestamp::<DateTime<FixedOffset>>::from_sql(t, buf)?,
+            )),
             Type::BYTEA => Ok(PsqlValue::ByteArray(<Vec<u8>>::from_sql(t, buf)?)),
             Type::MACADDR => Ok(PsqlValue::MacAddress(MacAddress::from_sql(t, buf)?)),
             Type::INET => Ok(PsqlValue::Inet(IpInet::from_sql(t, buf)?)),
@@ -549,8 +552,9 @@ fn get_text_value(src: &mut Bytes, t: &Type) -> Result<PsqlValue, Error> {
         Type::NUMERIC => Ok(PsqlValue::Numeric(Decimal::from_str(text_str)?)),
         Type::TEXT => Ok(PsqlValue::Text(text_str.into())),
         Type::TIMESTAMP => {
-            // TODO: Does not correctly handle all valid timestamp representations. For example,
-            // infinity/-infinity are not supported.
+            if let Some(ts) = parse_infinity(text_str) {
+                return Ok(PsqlValue::Timestamp(ts));
+            }
             let (datetime, timezone_tag) = parse_timestamp_text(text_str)?;
             // PostgreSQL silently ignores any timezone offset for TIMESTAMP WITHOUT TIME ZONE,
             // keeping only the literal datetime. We validate the offset (so malformed input
@@ -558,17 +562,20 @@ fn get_text_value(src: &mut Bytes, t: &Type) -> Result<PsqlValue, Error> {
             if !timezone_tag.is_empty() {
                 let _ = parse_timezone_offset(timezone_tag)?;
             }
-            Ok(PsqlValue::Timestamp(datetime))
+            Ok(PsqlValue::Timestamp(Timestamp::Value(datetime)))
         }
         Type::TIMESTAMPTZ => {
+            if let Some(ts) = parse_infinity(text_str) {
+                return Ok(PsqlValue::TimestampTz(ts));
+            }
             let (datetime, timezone_tag) = parse_timestamp_text(text_str)?;
             let offset = parse_timezone_offset(timezone_tag)?;
-            Ok(PsqlValue::TimestampTz(
+            Ok(PsqlValue::TimestampTz(Timestamp::Value(
                 offset
                     .from_local_datetime(&datetime)
                     .single()
                     .expect("FixedOffset cannot produce ambiguous local times"),
-            ))
+            )))
         }
         Type::BYTEA => parse_bytea_text(text_str).map(PsqlValue::ByteArray),
         Type::MACADDR => MacAddress::parse_str(text_str)
@@ -679,6 +686,64 @@ mod tests {
         let mut buf = BytesMut::new();
         buf.extend_from_slice(s.as_bytes());
         BytesStr::try_from(buf.freeze()).unwrap()
+    }
+
+    #[test]
+    fn test_decode_infinite_dates_and_timestamps() {
+        fn inf_timestamp<T>(pos: bool) -> Timestamp<T> {
+            if pos {
+                Timestamp::PosInfinity
+            } else {
+                Timestamp::NegInfinity
+            }
+        }
+
+        fn inf_date<T>(pos: bool) -> Date<T> {
+            if pos {
+                Date::PosInfinity
+            } else {
+                Date::NegInfinity
+            }
+        }
+
+        for (text, pos) in [
+            (&b"infinity"[..], true),
+            (b"+infinity", true),
+            (b"-Infinity", false),
+        ] {
+            assert_eq!(
+                decode_text_timestamp(text),
+                PsqlValue::Timestamp(inf_timestamp(pos))
+            );
+            assert_eq!(
+                decode_text_timestamptz(text),
+                PsqlValue::TimestampTz(inf_timestamp(pos))
+            );
+        }
+
+        for (date_sentinel, ts_sentinel, pos) in
+            [(i32::MAX, i64::MAX, true), (i32::MIN, i64::MIN, false)]
+        {
+            let mut buf = BytesMut::new();
+            buf.put_i32(4);
+            buf.put_i32(date_sentinel);
+            assert_eq!(
+                get_binary_value(&mut buf.freeze(), &Type::DATE).unwrap(),
+                PsqlValue::Date(inf_date(pos))
+            );
+            for (ty, expected) in [
+                (Type::TIMESTAMP, PsqlValue::Timestamp(inf_timestamp(pos))),
+                (
+                    Type::TIMESTAMPTZ,
+                    PsqlValue::TimestampTz(inf_timestamp(pos)),
+                ),
+            ] {
+                let mut buf = BytesMut::new();
+                buf.put_i32(8);
+                buf.put_i64(ts_sentinel);
+                assert_eq!(get_binary_value(&mut buf.freeze(), &ty).unwrap(), expected);
+            }
+        }
     }
 
     #[test]
@@ -1338,7 +1403,7 @@ mod tests {
         dt.to_sql(&Type::TIMESTAMP, &mut buf).unwrap(); // value
         assert_eq!(
             get_binary_value(&mut buf.freeze(), &Type::TIMESTAMP).unwrap(),
-            PsqlValue::Timestamp(dt)
+            PsqlValue::Timestamp(Timestamp::Value(dt))
         );
     }
 
@@ -1532,7 +1597,7 @@ mod tests {
         window.put_i32(value_len as i32); // put the actual length
         assert_eq!(
             get_binary_value(&mut buf.freeze(), &Type::TIMESTAMPTZ).unwrap(),
-            PsqlValue::TimestampTz(dt)
+            PsqlValue::TimestampTz(Timestamp::Value(dt))
         );
     }
 
@@ -1674,10 +1739,10 @@ mod tests {
         buf.extend_from_slice(b"2020-01-02T03:04:05.66"); // value
         assert_eq!(
             get_text_value(&mut buf.freeze(), &Type::TIMESTAMP).unwrap(),
-            PsqlValue::Timestamp(
+            PsqlValue::Timestamp(Timestamp::Value(
                 NaiveDateTime::parse_from_str("2020-01-02 03:04:05.66", TIMESTAMP_PARSE_FORMAT)
                     .unwrap()
-            )
+            ))
         );
     }
 
@@ -1688,10 +1753,10 @@ mod tests {
         buf.extend_from_slice(b"2020-01-02 03:04:05.66"); // value
         assert_eq!(
             get_text_value(&mut buf.freeze(), &Type::TIMESTAMP).unwrap(),
-            PsqlValue::Timestamp(
+            PsqlValue::Timestamp(Timestamp::Value(
                 NaiveDateTime::parse_from_str("2020-01-02 03:04:05.66", TIMESTAMP_PARSE_FORMAT)
                     .unwrap()
-            )
+            ))
         );
     }
     #[test]
@@ -1704,7 +1769,7 @@ mod tests {
         );
         assert_eq!(
             decode_text_timestamp(b"2020-01-02 03:04:05.66-0800"),
-            PsqlValue::Timestamp(expected)
+            PsqlValue::Timestamp(Timestamp::Value(expected))
         );
     }
 
@@ -1717,7 +1782,7 @@ mod tests {
         );
         assert_eq!(
             decode_text_timestamp(b"2020-01-02 03:04:05.66-08"),
-            PsqlValue::Timestamp(expected)
+            PsqlValue::Timestamp(Timestamp::Value(expected))
         );
     }
 
@@ -1954,7 +2019,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             decode_text_timestamptz(b"2020-01-02 08:04:05.660 +05:00"),
-            PsqlValue::TimestampTz(expected)
+            PsqlValue::TimestampTz(Timestamp::Value(expected))
         );
     }
 
@@ -1975,7 +2040,7 @@ mod tests {
         buf.extend_from_slice(b"2020-01-02 03:04:05.66-08"); // value
         assert_eq!(
             get_text_value(&mut buf.freeze(), &Type::TIMESTAMPTZ).unwrap(),
-            PsqlValue::TimestampTz(expected)
+            PsqlValue::TimestampTz(Timestamp::Value(expected))
         );
     }
 
@@ -1990,7 +2055,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             decode_text_timestamptz(b"2025-01-01T00:00:00.000+00:00"),
-            PsqlValue::TimestampTz(utc_midnight)
+            PsqlValue::TimestampTz(Timestamp::Value(utc_midnight))
         );
     }
 
@@ -2004,7 +2069,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             decode_text_timestamptz(b"2025-01-01T00:00:00.000Z"),
-            PsqlValue::TimestampTz(utc_midnight)
+            PsqlValue::TimestampTz(Timestamp::Value(utc_midnight))
         );
     }
 
@@ -2018,7 +2083,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             decode_text_timestamptz(b"2024-12-31T19:00:00.000-05:00"),
-            PsqlValue::TimestampTz(expected)
+            PsqlValue::TimestampTz(Timestamp::Value(expected))
         );
     }
 
@@ -2031,7 +2096,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             decode_text_timestamptz(b"2025-01-01"),
-            PsqlValue::TimestampTz(utc_midnight)
+            PsqlValue::TimestampTz(Timestamp::Value(utc_midnight))
         );
     }
 
@@ -2045,7 +2110,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             decode_text_timestamptz(b"2025-01-01 00:00:00"),
-            PsqlValue::TimestampTz(utc_midnight)
+            PsqlValue::TimestampTz(Timestamp::Value(utc_midnight))
         );
     }
 
@@ -2058,7 +2123,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             decode_text_timestamp(b"2025-01-01T00:00:00.000Z"),
-            PsqlValue::Timestamp(midnight)
+            PsqlValue::Timestamp(Timestamp::Value(midnight))
         );
     }
 
@@ -2071,7 +2136,7 @@ mod tests {
         );
         assert_eq!(
             decode_text_timestamp(b"2024-12-31T19:00:00.000-05:00"),
-            PsqlValue::Timestamp(expected)
+            PsqlValue::Timestamp(Timestamp::Value(expected))
         );
     }
 
@@ -2083,7 +2148,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             decode_text_timestamp(b"2025-01-01"),
-            PsqlValue::Timestamp(midnight)
+            PsqlValue::Timestamp(Timestamp::Value(midnight))
         );
     }
 
