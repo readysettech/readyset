@@ -737,6 +737,12 @@ impl Leader {
             }
             (&Method::POST, "/resnapshot_table") => {
                 let table: Relation = bincode::deserialize(&body)?;
+                if !self.dataflow_state_handle.read().await.has_table(&table) {
+                    return Err(ReadySetError::TableNotFound {
+                        name: table.name.into(),
+                        schema: table.schema.map(Into::into),
+                    });
+                }
                 if let Some(channel) = self.replication_channels.get(&table.catalog) {
                     let _ = channel
                         .tx
@@ -746,6 +752,13 @@ impl Leader {
             }
             (&Method::POST, "/add_filter_tables") => {
                 let tables: Vec<Relation> = bincode::deserialize(&body)?;
+                let ds = self.dataflow_state_handle.read().await;
+                if let Some(table) = tables.iter().find(|table| ds.has_table(table)) {
+                    return Err(ReadySetError::TableAlreadyExists {
+                        name: table.name.to_string(),
+                        schema: table.schema.clone().map(Into::into),
+                    });
+                }
                 let mut tables_by_catalog: HashMap<Option<SqlIdentifier>, Vec<Relation>> =
                     HashMap::new();
                 for table in tables {

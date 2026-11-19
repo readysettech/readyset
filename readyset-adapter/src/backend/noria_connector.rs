@@ -1030,14 +1030,6 @@ impl NoriaConnector {
             let schema = self.schema_search_path().to_vec();
             table.schema = schema.first().cloned();
         }
-        // check if table exists in ReadySet
-        if (self.inner.get_noria_table(table).await).is_err() {
-            return Err(ReadySetError::TableNotFound {
-                name: table.name.to_string(),
-                schema: table.schema.clone().map(Into::into),
-            });
-        }
-
         self.inner.noria.resnapshot_table(table).await?;
         Ok(QueryResult::Empty)
     }
@@ -1054,13 +1046,6 @@ impl NoriaConnector {
             if table.schema.is_none() {
                 let schema = self.schema_search_path().to_vec();
                 table.schema = schema.first().cloned();
-            }
-            // check if table exists in ReadySet
-            if (self.inner.get_noria_table(table).await).is_ok() {
-                return Err(ReadySetError::TableAlreadyExists {
-                    name: table.name.to_string(),
-                    schema: table.schema.clone().map(Into::into),
-                });
             }
         }
         self.inner

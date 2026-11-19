@@ -645,6 +645,11 @@ impl DfState {
         self.table_builder_by_index(ni)
     }
 
+    /// Return whether `name` is a base table.
+    pub(super) fn has_table(&self, name: &Relation) -> bool {
+        matches!(self.table_builder(name), Ok(Some(_)))
+    }
+
     pub(super) fn table_builder_by_index(
         &self,
         ni: NodeIndex,
