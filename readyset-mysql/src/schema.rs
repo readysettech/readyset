@@ -90,12 +90,12 @@ pub(crate) fn convert_column(
         // BIGINT
         DfType::BigInt => (MYSQL_TYPE_LONGLONG, DEFAULT_COLLATION_NUMERIC, 0, 20),
 
-        // DECIMAL / NUMERIC
+        // DECIMAL / NUMERIC: the digits, a decimal point if there are digits after it, and a sign
         DfType::Numeric { prec, scale } => (
             MYSQL_TYPE_NEWDECIMAL,
             DEFAULT_COLLATION_NUMERIC,
             scale,
-            (prec + scale as u16) as u32,
+            u32::from(prec) + u32::from(scale > 0) + 1,
         ),
 
         // FLOAT / DOUBLE / REAL

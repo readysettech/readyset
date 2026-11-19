@@ -3067,6 +3067,9 @@ async fn populate_all_data_types(direct_mysql: &mut Conn, table_name: &str, add_
 
         col_decimal DECIMAL(12,2) NOT NULL,             -- Fixed-point exact decimal (e.g., 99999999.99)
         col_numeric NUMERIC(10,2) NOT NULL,             -- Synonym for DECIMAL
+        col_decimal_10_0 DECIMAL(10,0) NOT NULL,        -- No digits after the point
+        col_decimal_2_1 DECIMAL(2,1) NOT NULL,
+        col_decimal_8_4 DECIMAL(8,4) NOT NULL,
 
         col_float FLOAT NOT NULL,                       -- 32-bit floating point (approximate value)
         col_double DOUBLE NOT NULL,                     -- 64-bit floating point (approximate value)
@@ -3113,6 +3116,7 @@ col_int, col_int_unsigned,
 col_bigint, col_bigint_unsigned,
 
 col_decimal, col_numeric,
+col_decimal_10_0, col_decimal_2_1, col_decimal_8_4,
 col_float, col_double, col_real,
 col_bit, col_boolean,
 
@@ -3135,6 +3139,7 @@ col_enum, col_json
 
 -- Fixed-point and floating types
 1234567890.12, 98765.43,
+3, 1.5, 0.0625,
 3.14, 2.71828, 1.618,
 
 -- Bit and boolean
