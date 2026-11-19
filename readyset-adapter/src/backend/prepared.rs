@@ -473,11 +473,10 @@ where
         // Update noria migration state for query
         match &noria_res {
             Some(Ok(noria_connector::PrepareResult::Select { .. })) => {
-                self.state.query_status_cache.update_query_migration_state(
-                    &select_meta.view_request,
-                    MigrationState::Successful(CacheType::Deep),
-                    None,
-                );
+                self.connectors
+                    .noria
+                    .mark_cached(self.state.query_status_cache, &select_meta.view_request)
+                    .await;
             }
             Some(Err(e)) => {
                 if e.caused_by_view_not_found() {

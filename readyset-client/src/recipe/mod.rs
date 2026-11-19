@@ -180,4 +180,14 @@ impl ExprInfo {
             | ExprInfo::Table(name) => name,
         }
     }
+
+    /// The transaction cache policy of a cache, or the default for any other expression.
+    pub fn trx_cache_policy(&self) -> TrxCachePolicy {
+        match self {
+            ExprInfo::Cache(CacheInfo {
+                trx_cache_policy, ..
+            }) => *trx_cache_policy,
+            ExprInfo::View(_) | ExprInfo::Table(_) => TrxCachePolicy::default(),
+        }
+    }
 }

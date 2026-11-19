@@ -654,7 +654,7 @@ where
             None => {
                 if connectors
                     .noria
-                    .get_view_name(deep.clone())
+                    .get_view_info(deep.clone())
                     .await
                     .is_ok_and(|r| r.is_some())
                 {

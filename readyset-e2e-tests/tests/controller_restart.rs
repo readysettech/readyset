@@ -360,6 +360,140 @@ async fn transaction_policy_survives_restart() {
     shutdown_tx.shutdown().await;
 }
 
+/// The first read after a restart finds a restored cache, even inside a transaction.
+#[tokio::test(flavor = "multi_thread")]
+#[tags(serial)]
+#[upstream(mysql, modern)]
+async fn first_read_in_transaction_after_restart_uses_cache() {
+    readyset_tracing::init_test_logging();
+    let db_name = derive_test_name();
+    mysql_helpers::recreate_database(&db_name).await;
+
+    let upstream_opts = mysql_helpers::upstream_config().db_name(Some(&db_name));
+    let mut upstream_conn = mysql_async::Conn::new(upstream_opts).await.unwrap();
+    upstream_conn
+        .query_drop("CREATE TABLE t (id INT PRIMARY KEY, val INT)")
+        .await
+        .unwrap();
+    upstream_conn
+        .query_drop("INSERT INTO t VALUES (1, 10), (2, 20)")
+        .await
+        .unwrap();
+
+    let (rs_opts, handle, shutdown_tx) = TestBuilder::default()
+        .recreate_database(false)
+        .replicate_db(&db_name)
+        .migration_mode(MigrationMode::OutOfBand)
+        .migration_style(MigrationStyle::Explicit)
+        .fallback(true)
+        .build::<MySQLAdapter>()
+        .await;
+    let mut rs_conn = mysql_async::Conn::new(rs_opts).await.unwrap();
+    eventually!(run_test: {
+        readyset_status(&mut rs_conn).await
+    }, then_assert: |status| {
+        assert_eq!(status, "Online");
+    });
+    rs_conn
+        .query_drop("CREATE CACHE UNTIL WRITE FROM SELECT val FROM t WHERE id = ?")
+        .await
+        .unwrap();
+    drop(rs_conn);
+
+    let (rs_opts, _handle, shutdown_tx) = shutdown_tx.restart(handle).await;
+    let mut rs_conn = mysql_async::Conn::new(rs_opts).await.unwrap();
+    eventually! {
+        cache_names(&mut rs_conn).await.len() == 1
+    }
+    // Leave the views synchronizer, which polls once a second here, the time for a poll.
+    tokio::time::sleep(std::time::Duration::from_millis(2500)).await;
+
+    rs_conn.query_drop("BEGIN").await.unwrap();
+    let val: Option<i32> = rs_conn
+        .query_first("SELECT val FROM t WHERE id = 1")
+        .await
+        .unwrap();
+    assert_eq!(val, Some(10));
+    assert_matches!(
+        last_query_info(&mut rs_conn).await.destination,
+        QueryDestination::Readyset(_)
+    );
+    rs_conn.query_drop("ROLLBACK").await.unwrap();
+
+    shutdown_tx.shutdown().await;
+}
+
+/// A cache keeps its `UNTIL WRITE` policy when a schema change drops the status of its query and a
+/// prepare is the first to find the cache again.
+#[tokio::test(flavor = "multi_thread")]
+#[tags(serial)]
+#[upstream(mysql, modern)]
+async fn transaction_policy_survives_schema_change() {
+    readyset_tracing::init_test_logging();
+    let db_name = derive_test_name();
+    mysql_helpers::recreate_database(&db_name).await;
+
+    let upstream_opts = mysql_helpers::upstream_config().db_name(Some(&db_name));
+    let mut upstream_conn = mysql_async::Conn::new(upstream_opts).await.unwrap();
+    upstream_conn
+        .query_drop("CREATE TABLE t (id INT PRIMARY KEY, val INT)")
+        .await
+        .unwrap();
+    upstream_conn
+        .query_drop("INSERT INTO t VALUES (1, 10), (2, 20)")
+        .await
+        .unwrap();
+
+    let (rs_opts, mut handle, shutdown_tx) = TestBuilder::default()
+        .recreate_database(false)
+        .replicate_db(&db_name)
+        .migration_mode(MigrationMode::OutOfBand)
+        .migration_style(MigrationStyle::Explicit)
+        .fallback(true)
+        .build::<MySQLAdapter>()
+        .await;
+    let mut rs_conn = mysql_async::Conn::new(rs_opts).await.unwrap();
+    eventually!(run_test: {
+        readyset_status(&mut rs_conn).await
+    }, then_assert: |status| {
+        assert_eq!(status, "Online");
+    });
+
+    let query = "SELECT val FROM t WHERE id = ?";
+    rs_conn
+        .query_drop(format!("CREATE CACHE UNTIL WRITE FROM {query}"))
+        .await
+        .unwrap();
+
+    // The views synchronizer polls once a second here. Let it see the cached query first.
+    tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+
+    let generation = handle.schema_catalog().await.unwrap().generation;
+    upstream_conn
+        .query_drop("ALTER TABLE t ADD INDEX val_idx (val)")
+        .await
+        .unwrap();
+    eventually!(handle.schema_catalog().await.unwrap().generation > generation);
+
+    // Prepare anew until the views synchronizer has polled, so that a prepare comes first.
+    let start = std::time::Instant::now();
+    while start.elapsed() < std::time::Duration::from_secs(2) {
+        let stmt = rs_conn.prep(query).await.unwrap();
+        let _: Option<i32> = rs_conn.exec_first(&stmt, (1,)).await.unwrap();
+        rs_conn.close(stmt).await.unwrap();
+    }
+
+    rs_conn.query_drop("BEGIN").await.unwrap();
+    eventually!(run_test: {
+        exec_destination(&mut rs_conn, query, 1).await
+    }, then_assert: |destination| {
+        assert_matches!(destination, QueryDestination::Readyset(_));
+    });
+    rs_conn.query_drop("ROLLBACK").await.unwrap();
+
+    shutdown_tx.shutdown().await;
+}
+
 /// The schema replication offset for a `Some` catalog survives a controller restart.
 #[tokio::test(flavor = "multi_thread")]
 #[tags(serial)]

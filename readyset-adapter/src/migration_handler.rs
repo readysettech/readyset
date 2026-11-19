@@ -15,7 +15,6 @@ use readyset_client::recipe::changelist::{Change, ChangeList};
 use readyset_client::{PlaceholderIdx, ReadySetHandle, ViewCreateRequest};
 use readyset_data::DfValue;
 use readyset_errors::{ReadySetResult, internal_err};
-use readyset_sql::ast::CacheType;
 use readyset_sql::ast::SqlIdentifier;
 use readyset_sql::ast::TrxCachePolicy;
 use readyset_sql::{DialectDisplay, ast::Literal};
@@ -279,11 +278,9 @@ impl MigrationHandler {
             Ok(_) => {
                 counter!(metric::MIGRATION_HANDLER_ALLOWED).increment(1);
                 self.start_time.remove(view_request);
-                self.query_status_cache.update_query_migration_state(
-                    view_request,
-                    MigrationState::Successful(CacheType::Deep),
-                    None,
-                );
+                self.noria
+                    .mark_cached(self.query_status_cache, view_request)
+                    .await;
             }
             Err(e) if e.is_transient() => {
                 debug!(

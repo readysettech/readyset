@@ -7,9 +7,9 @@ use std::time::Instant;
 use itertools::Itertools;
 use readyset_client::internal::LocalNodeIndex;
 use readyset_client::post_processing::{ResultIterator, Results};
-use readyset_client::query::QueryId;
-use readyset_client::recipe::CacheExpr;
+use readyset_client::query::{MigrationState, QueryId};
 use readyset_client::recipe::changelist::{Change, ChangeList, IntoChanges};
+use readyset_client::recipe::{CacheExpr, ExprInfo};
 use readyset_client::schema::{ColumnSchema, SchemaType, SelectSchema};
 use readyset_client::{
     GraphvizOptions, ReaderHandle, ReadySetHandle, Table, TableOperation, View, ViewCreateRequest,
@@ -24,8 +24,8 @@ use readyset_errors::{
 use readyset_server::NodeIndex;
 use readyset_server::worker::readers::ReadRequestHandler;
 use readyset_sql::ast::{
-    self, ColumnConstraint, CreateViewStatement, DeleteStatement, Expr, InsertStatement, Literal,
-    Relation, SelectStatement, SetStatement, SqlIdentifier, SqlQuery, TruncateStatement,
+    self, CacheType, ColumnConstraint, CreateViewStatement, DeleteStatement, Expr, InsertStatement,
+    Literal, Relation, SelectStatement, SetStatement, SqlIdentifier, SqlQuery, TruncateStatement,
     TrxCachePolicy, UnaryOperator, UpdateStatement,
 };
 use readyset_sql::{DialectDisplay, TryFromDialect as _, TryIntoDialect as _};
@@ -38,6 +38,7 @@ use tokio::sync::RwLock;
 use tracing::{error, info, trace, warn};
 
 use crate::query_handler::SessionTimezone;
+use crate::query_status_cache::QueryStatusCache;
 use crate::utils;
 
 #[derive(Clone, Debug)]
@@ -1847,19 +1848,42 @@ impl NoriaConnector {
         Ok(())
     }
 
-    /// Queries the server for the view name if a view exists for the given query and `None`
-    /// otherwise.
-    pub(crate) async fn get_view_name(
+    /// Queries the server for the view that serves the given query, if one exists.
+    pub(crate) async fn get_view_info(
         &mut self,
         query: ViewCreateRequest,
-    ) -> ReadySetResult<Option<Relation>> {
-        Ok(self
-            .inner
-            .noria
-            .views_info(vec![query], self.dialect)
-            .await
-            .map(|names| names.into_iter().nth(0).unwrap())?
-            .map(|info| info.name().clone()))
+    ) -> ReadySetResult<Option<ExprInfo>> {
+        let infos = noria_await!(
+            self.inner,
+            self.inner.noria.views_info(vec![query], self.dialect)
+        )?;
+        Ok(infos.into_iter().next().flatten())
+    }
+
+    /// Marks `query` as served by a deep cache, along with the transaction cache policy the server
+    /// holds for that cache.
+    ///
+    /// A status is only marked together with its policy, so a query whose policy cannot be loaded
+    /// keeps the state it had and is tried again later.
+    pub(crate) async fn mark_cached(
+        &mut self,
+        query_status_cache: &QueryStatusCache,
+        query: &ViewCreateRequest,
+    ) {
+        if let (_, Some(MigrationState::Successful(CacheType::Deep) | MigrationState::Inlined(_))) =
+            query_status_cache.try_query_migration_state(query)
+        {
+            return;
+        }
+        match self.get_view_info(query.clone()).await {
+            Ok(Some(info)) => query_status_cache.update_query_migration_state(
+                query,
+                MigrationState::Successful(CacheType::Deep),
+                Some(info.trx_cache_policy()),
+            ),
+            Ok(None) => {}
+            Err(error) => warn!(%error, "Could not load the transaction cache policy of a cache"),
+        }
     }
 }
 

@@ -1221,6 +1221,9 @@ async fn a_kept_literal_cache_survives_a_schema_change_that_keeps_it() {
     let rows: Vec<i32> = eventually_readyset(&mut rs_conn, read, served.clone()).await;
     assert_eq!(rows, vec![10]);
 
+    // The views synchronizer polls once a second here. Let it see the cached query first.
+    tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+
     let filed = query_status_cache.inline_literal_caches_generation();
     let generation = handle.schema_catalog().await.unwrap().generation;
     upstream_conn

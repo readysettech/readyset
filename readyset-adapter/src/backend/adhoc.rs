@@ -116,6 +116,29 @@ where
         // (text protocol) queries would never store their generation in the QSC.
         status.schema_generation = Some(schema_generation);
 
+        // A read can be the first to find a cache that this adapter did not create. The query is
+        // only marked as cached once the policy of that cache is known.
+        let mut policy_known = true;
+        if settings.migration_mode == MigrationMode::InRequestPath
+            && (status.migration_state.is_pending() || status.migration_state.is_supported())
+        {
+            match connectors.noria.get_view_info(view_request.clone()).await {
+                Ok(Some(info)) => {
+                    status.trx_cache_policy = info.trx_cache_policy();
+                    state.query_status_cache.update_query_migration_state(
+                        &view_request,
+                        status.migration_state.clone(),
+                        Some(status.trx_cache_policy),
+                    );
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    warn!(%error, "Could not load the transaction cache policy of a cache");
+                    policy_known = false;
+                }
+            }
+        }
+
         let original_status = status.clone();
         let did_work = if let Some(ref mut i) = status.execution_info {
             i.reset_if_exceeded_recovery(
@@ -181,7 +204,9 @@ where
         match res {
             Ok(noria_ok) => {
                 // We managed to select on ReadySet, good for us.
-                status.migration_state = MigrationState::Successful(CacheType::Deep);
+                if policy_known {
+                    status.migration_state = MigrationState::Successful(CacheType::Deep);
+                }
                 if let Some(i) = status.execution_info.as_mut() {
                     i.execute_succeeded()
                 }

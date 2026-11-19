@@ -3104,19 +3104,19 @@ fn recover_inline_literal_cache(
     // cache was created with.
     let mut rewrite_params = rewrite_params;
     rewrite_params.autoparameterize = create.autoparam.autoparameterize();
-    // Such a cache is reached by the shape a read hashes to on its own, so recovery has nothing
-    // to file for it and no reason to rewrite it.
-    if rewrite_params.autoparameterize {
-        return Ok(false);
-    }
     let stmt = deep.map_err(ReadySetError::UnparseableQuery)?;
 
-    let (_, registration) = inline_literal_cache_form(
+    let (request, registration) = inline_literal_cache_form(
         &stmt,
         rewrite_params,
         &context,
         req.schema_search_path.clone(),
     )?;
+    // List the query as pending, so that the views synchronizer looks its cache up, and loads the
+    // transaction cache policy with it, before the first read arrives.
+    query_status_cache.query_status(&request, context.schema_generation());
+    // A cache that parameterizes its literals is reached by the shape a read hashes to on its own,
+    // so there is nothing to file for it.
     let Some(registration) = registration else {
         return Ok(false);
     };
