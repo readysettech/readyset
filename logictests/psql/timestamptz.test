@@ -74,3 +74,16 @@ query Z
 select * from t2 where c1 = '2023-04-25 21:23:26 +01:23'
 ----
 2023-04-25 20:00:26+00
+
+-- Casting text with an offset to DATE keeps the calendar day as written.
+statement ok
+create table tz_date(id int primary key, s text);
+
+statement ok
+insert into tz_date values (1, '2024-01-01 16:00:00 -04:00'), (2, '2024-01-01 23:30:00 +05:00');
+
+query D nosort
+select s::date from tz_date order by id
+----
+2024-01-01
+2024-01-01

@@ -81,6 +81,23 @@ fn get_json_value_type(json: &serde_json::Value) -> &'static str {
     }
 }
 
+/// True if `v` is the invalid MySQL zero date/datetime (`0000-00-00`[` 00:00:00`]).
+fn is_zero_date(v: &DfValue) -> bool {
+    matches!(v, DfValue::TimestampTz(ts) if ts.is_zero())
+}
+
+/// The instant `v` holds, for arithmetic that computes through the zero date rather than
+/// rejecting it (TIMEDIFF: MySQL subtracts through it and lets the result saturate to the TIME
+/// type's bound, the same as for any other out-of-range difference). Returns
+/// `NaiveDateTime::MIN` for the zero date instead of erroring. Verified against MySQL:
+/// `TIMEDIFF('0000-00-00 00:00:00', '2020-01-01 00:00:00')` -> -838:59:59.
+fn naive_datetime_for_arithmetic(v: &DfValue) -> ReadySetResult<NaiveDateTime> {
+    if is_zero_date(v) {
+        return Ok(NaiveDateTime::MIN);
+    }
+    NaiveDateTime::try_from(v)
+}
+
 /// Attempts to coerce the value to `Timestamp` or `Time`, otherwise defaults to null on failure.
 fn get_time_or_default(value: &DfValue, from_ty: &DfType) -> DfValue {
     // Default to 0 for consistency rather than rely on type dialect.
@@ -584,6 +601,9 @@ fn extract_from_timestamptz(field: TimestampField, tz: &TimestampTz) -> ReadySet
         };
     }
 
+    if tz.is_zero() {
+        return Ok((0_i32).into());
+    }
     let dt_utc = tz.to_chrono().naive_utc();
     let result: DfValue = match field {
         TimestampField::Millennium => years_term(dt_utc.year(), 1000).into(),
@@ -995,8 +1015,12 @@ impl BuiltinFunction {
     {
         match self {
             BuiltinFunction::ConvertTZ([arg1, arg2, arg3]) => {
+                let dt_val = non_null!(arg1.eval(record)?);
+                if is_zero_date(&dt_val) {
+                    return Ok(DfValue::None);
+                }
                 match convert_tz(
-                    &(&non_null!(arg1.eval(record)?)).try_into()?,
+                    &(&dt_val).try_into()?,
                     (&non_null!(arg2.eval(record)?)).try_into()?,
                     (&non_null!(arg3.eval(record)?)).try_into()?,
                 ) {
@@ -1004,9 +1028,13 @@ impl BuiltinFunction {
                     Err(_) => Ok(DfValue::None),
                 }
             }
-            BuiltinFunction::DayOfWeek(arg) => Ok(DfValue::Int(day_of_week(
-                &(NaiveDate::try_from(&non_null!(arg.eval(record)?))?),
-            ) as i64)),
+            BuiltinFunction::DayOfWeek(arg) => {
+                let v = non_null!(arg.eval(record)?);
+                if is_zero_date(&v) {
+                    return Ok(DfValue::None);
+                }
+                Ok(DfValue::Int(day_of_week(&(NaiveDate::try_from(&v)?)) as i64))
+            }
             BuiltinFunction::IfNull(arg1, arg2) => {
                 let param1 = arg1.eval(record)?;
                 let param2 = arg2.eval(record)?;
@@ -1016,9 +1044,15 @@ impl BuiltinFunction {
                     Ok(param1)
                 }
             }
-            BuiltinFunction::Month(arg) => Ok(DfValue::UnsignedInt(month(
-                &(NaiveDate::try_from(non_null!(&arg.eval(record)?))?),
-            ) as u64)),
+            BuiltinFunction::Month(arg) => {
+                let v = non_null!(arg.eval(record)?);
+                if is_zero_date(&v) {
+                    return Ok(DfValue::UnsignedInt(0));
+                }
+                Ok(DfValue::UnsignedInt(
+                    month(&(NaiveDate::try_from(&v)?)) as u64
+                ))
+            }
             BuiltinFunction::Timediff(arg1, arg2) => {
                 let beside_a_date = [arg1.ty(), arg2.ty()]
                     .into_iter()
@@ -1034,8 +1068,8 @@ impl BuiltinFunction {
                 }
                 let time = if kind1 != TimediffKind::Time {
                     timediff_datetimes(
-                        &(NaiveDateTime::try_from(&time_param1)?),
-                        &(NaiveDateTime::try_from(&time_param2)?),
+                        &naive_datetime_for_arithmetic(&time_param1)?,
+                        &naive_datetime_for_arithmetic(&time_param2)?,
                     )
                 } else {
                     timediff_times(
@@ -1048,6 +1082,9 @@ impl BuiltinFunction {
             BuiltinFunction::Addtime(arg1, arg2) => {
                 let param1 = arg1.eval(record)?;
                 let param2 = arg2.eval(record)?;
+                if is_zero_date(&param1) || is_zero_date(&param2) {
+                    return Ok(DfValue::None);
+                }
                 if param1.is_none() || param2.is_none() {
                     return Ok(DfValue::None);
                 }
@@ -2120,6 +2157,53 @@ mod tests {
         ] {
             assert_eq!(eval(expr, arg).to_string(), expected, "{expr}");
         }
+    }
+
+    #[test]
+    fn eval_zero_date_builtins_return_null_or_the_stored_component() {
+        let eval = |expr: &str| parse_and_lower(expr, MySQL).eval::<DfValue>(&[]).unwrap();
+
+        // Functions that need a real instant return NULL on the zero date, matching MySQL.
+        for expr in [
+            "convert_tz('0000-00-00 00:00:00', '+00:00', '+05:00')",
+            "dayofweek('0000-00-00')",
+        ] {
+            assert_eq!(eval(expr), DfValue::None, "{expr}");
+        }
+
+        // TIMEDIFF doesn't special-case the zero date at all: it treats it as an extremely
+        // early point in time, computes a huge duration, and that saturates to the TIME type's
+        // bound the same way it would for any other out-of-range difference. Verified against
+        // MySQL: `SELECT timediff('0000-00-00 00:00:00', '2020-01-01 00:00:00')` -> -838:59:59.
+        assert_eq!(
+            eval("timediff('0000-00-00 00:00:00', '2020-01-01 00:00:00')").to_string(),
+            "-838:59:59"
+        );
+        assert_eq!(
+            eval("timediff('2020-01-01 00:00:00', '0000-00-00 00:00:00')").to_string(),
+            "838:59:59"
+        );
+
+        // Functions that read a stored component directly return it as-is (0), like
+        // YEAR()/MONTH()/DAY() and EXTRACT() do in MySQL.
+        assert_eq!(eval("month('0000-00-00')"), DfValue::UnsignedInt(0));
+        for field in ["year", "month", "day", "hour", "minute", "second"] {
+            assert_eq!(
+                eval(&format!(
+                    "extract({field} from cast('0000-00-00 00:00:00' as datetime))"
+                )),
+                DfValue::Int(0),
+                "{field}"
+            );
+        }
+
+        // Unlike a non-zero DATE, EXTRACT of a time field from a DATE-only zero value doesn't
+        // error: MySQL returns 0 for it too. Verified against MySQL:
+        // `SELECT extract(hour from d) FROM zero_date_test WHERE id = <a zero date>` -> 0.
+        assert_eq!(
+            eval("extract(hour from cast('0000-00-00' as date))"),
+            DfValue::Int(0)
+        );
     }
 
     #[test]

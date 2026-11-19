@@ -679,13 +679,17 @@ pub(crate) trait TextCoerce: Sized + Clone + Into<DfValue> {
                 ))
             }
 
+            // The date keeps the calendar day as written and drops any offset, matching Postgres.
             DfType::Date => str
                 .trim()
                 .parse::<crate::TimestampTz>()
                 .map_err(|e| Self::coerce_err(to_ty, e))
-                .map(|tmz| {
-                    // Make TimestampTz object with date only internals
-                    DfValue::TimestampTz(crate::TimestampTz::from(tmz.to_chrono().date_naive()))
+                .and_then(|ts| {
+                    if ts.is_zero() {
+                        ts.coerce_to(to_ty)
+                    } else {
+                        Ok(DfValue::TimestampTz(ts.to_chrono().date_naive().into()))
+                    }
                 }),
 
             DfType::Timestamp { .. } | DfType::DateTime { .. } => str
