@@ -57,8 +57,8 @@ use readyset_adapter::rls_coordinator::{RlsCatalog, RlsCatalogs};
 use readyset_adapter::shallow_refresh_pool::ShallowRefreshPool;
 use readyset_adapter::views_synchronizer::ViewsSynchronizer;
 use readyset_adapter::{
-    Backend, BackendBuilder, ConnectionInfo, DeploymentMode, QueryHandler, ReadySetStatusReporter,
-    SharedWriteAcks, UpstreamDatabase,
+    Backend, BackendBuilder, ConnectionInfo, DeploymentMode, Hold, QueryHandler,
+    ReadySetStatusReporter, SharedWriteAcks, UpstreamDatabase, WaitOn,
 };
 use readyset_alloc::{StdThreadBuildWrapper, ThreadBuildWrapper};
 use readyset_alloc_metrics::report_allocator_metrics;
@@ -785,6 +785,21 @@ pub struct Options {
     #[arg(long, env = "WAIT_ON_WRITE_MS")]
     wait_on_write_ms: Option<u64>,
 
+    /// After a session commits a write, have its next read from a deep cache wait until
+    /// Readyset has replicated that write, for at most this many milliseconds. The write is
+    /// acknowledged once Readyset knows where it is in the upstream's log, so only the session
+    /// that wrote waits, and only when it reads.
+    ///
+    /// A read whose wait reaches the limit goes to the upstream, and so do the session's later
+    /// reads until the read after another write finds that write replicated. Has the same
+    /// requirements as `--wait-on-write-ms`, and cannot be used with it.
+    ///
+    /// Unset (the default) waits for nothing; a value of 0 does the same. A session sets its
+    /// own limit with `SET readyset.wait_on_read_ms`, which replaces the session's
+    /// `readyset.wait_on_write_ms`, and the other way round.
+    #[arg(long, env = "WAIT_ON_READ_MS", conflicts_with = "wait_on_write_ms")]
+    wait_on_read_ms: Option<u64>,
+
     /// Specifies the name for Readyset's virtual schema.
     ///
     /// Make sure this database/schema does not exist on your upstream.
@@ -818,6 +833,25 @@ pub struct Options {
 }
 
 impl Options {
+    /// How sessions wait for their committed writes unless they set their own wait. A MySQL
+    /// upstream names a write by its GTID, which only a replicator that tracks GTIDs confirms.
+    fn wait_on(&self, database_type: DatabaseType) -> anyhow::Result<Option<Hold>> {
+        let wait_on = match (self.wait_on_write_ms, self.wait_on_read_ms) {
+            (Some(millis), _) => Hold::from_millis(millis, WaitOn::Write),
+            (None, Some(millis)) => Hold::from_millis(millis, WaitOn::Read),
+            (None, None) => None,
+        };
+        let config = &self.server_worker_options.replicator_config;
+        let tracks_gtids = config.require_gtid
+            || config
+                .cdc_servers()
+                .is_ok_and(|servers| !servers.is_single());
+        if wait_on.is_some() && database_type == DatabaseType::MySQL && !tracks_gtids {
+            bail!("--wait-on-write-ms and --wait-on-read-ms require --require-gtid on MySQL");
+        }
+        Ok(wait_on)
+    }
+
     /// Apply the `--auto-cache` shorthand: when set, force `cache_mode` to
     /// [`CacheMode::Shallow`] and `query_caching` to
     /// [`MigrationStyle::InRequestPath`].  Conflicts with the underlying flags
@@ -1647,6 +1681,7 @@ where
         let view_cache = SharedCache::new();
         let connections: Arc<SkipSet<ConnectionInfo>> = Arc::default();
         let write_acks = SharedWriteAcks::default();
+        let wait_on = options.wait_on(self.database_type)?;
         let mut health_reporter = AdapterHealthReporter::new();
 
         let rs_connect = span!(Level::INFO, "Connecting to RS server");
@@ -2600,7 +2635,7 @@ where
                 .default_ttl_ms(options.default_ttl_ms)
                 .default_coalesce_ms(options.default_coalesce_ms)
                 .opportunistic_ryw_ms(options.opportunistic_ryw_ms)
-                .wait_on_write_ms(options.wait_on_write_ms)
+                .wait_on(wait_on)
                 .write_acks(write_acks.clone())
                 .query_max_failure_seconds(options.query_max_failure_seconds)
                 .telemetry_sender(telemetry_sender.clone())
@@ -3084,6 +3119,47 @@ mod tests {
         let mut with_flag = base;
         with_flag.push("--rls-poll-interval-secs=5");
         assert_eq!(Options::parse_from(with_flag).rls_poll_interval_secs, 5);
+    }
+
+    #[test]
+    fn wait_on_write_and_wait_on_read_exclude_each_other() {
+        let opts = |args: &[&str]| {
+            let base = [
+                "readyset",
+                "--database-type",
+                "postgresql",
+                "--deployment",
+                "test",
+            ];
+            Options::try_parse_from(base.iter().chain(args))
+        };
+        assert!(opts(&["--wait-on-write-ms", "100", "--wait-on-read-ms", "100"]).is_err());
+        let read = opts(&["--wait-on-read-ms", "100"]).unwrap();
+        let wait_on = read.wait_on(DatabaseType::PostgreSQL).unwrap();
+        assert_eq!(wait_on, Hold::from_millis(100, WaitOn::Read));
+    }
+
+    #[test]
+    fn waiting_on_mysql_requires_gtid_replication() {
+        let opts = |args: &[&str]| {
+            let base = [
+                "readyset",
+                "--database-type",
+                "mysql",
+                "--deployment",
+                "test",
+            ];
+            Options::try_parse_from(base.iter().chain(args)).unwrap()
+        };
+        for wait in ["--wait-on-write-ms", "--wait-on-read-ms"] {
+            opts(&[wait, "100"])
+                .wait_on(DatabaseType::MySQL)
+                .unwrap_err();
+            let gtid = opts(&[wait, "100", "--require-gtid"]).wait_on(DatabaseType::MySQL);
+            assert!(gtid.unwrap().is_some());
+        }
+        let off = opts(&["--wait-on-read-ms", "0"]).wait_on(DatabaseType::MySQL);
+        assert_eq!(off.unwrap(), None);
     }
 
     #[test]
