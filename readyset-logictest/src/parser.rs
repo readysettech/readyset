@@ -23,6 +23,7 @@ use nom::combinator::{complete, eof, map, map_opt, map_parser, map_res, opt, pee
 use nom::multi::{count, fold_many1, many0, many1, many_till};
 use nom::sequence::{delimited, pair, preceded, terminated, tuple};
 use nom::IResult;
+use postgres_types::Timestamp;
 use readyset_data::TimestampTz;
 use readyset_decimal::Decimal;
 
@@ -245,16 +246,16 @@ fn value(i: &[u8]) -> IResult<&[u8], Value> {
             map_opt(not_line_ending, |s: &[u8]| {
                 let ts = String::from_utf8_lossy(s);
                 // TimestampTz::from_str() will handle BC dates correctly
-                match TimestampTz::from_str(ts.as_ref()) {
-                    Ok(ts) => {
-                        if ts.has_timezone() {
-                            Some(Value::TimestampTz(ts.to_chrono().ok()?))
-                        } else {
-                            Some(Value::DateTime(ts.to_chrono().ok()?.naive_utc()))
-                        }
+                let ts = TimestampTz::from_str(ts.as_ref()).ok()?;
+                Some(match ts.to_chrono_or_infinity() {
+                    Timestamp::Value(dt) if ts.has_timezone() => {
+                        Value::TimestampTz(Timestamp::Value(dt))
                     }
-                    Err(_) => None,
-                }
+                    Timestamp::Value(dt) => Value::DateTime(Timestamp::Value(dt.naive_utc())),
+                    // `infinity` is also a float, so it stays text until the column type converts
+                    // it.
+                    _ => return None,
+                })
             }),
             line_ending,
         ),
@@ -971,7 +972,7 @@ SELECT * FROM t2
                     column_types: Some(vec![Type::TimestampTz]),
                     sort_mode: Some(SortMode::NoSort),
                     query: "SELECT * FROM t2".to_string(),
-                    results: QueryResults::Results(vec![Value::TimestampTz(
+                    results: QueryResults::Results(vec![Value::TimestampTz(Timestamp::Value(
                         FixedOffset::from_str("-0800")
                             .unwrap()
                             .from_local_datetime(
@@ -983,7 +984,7 @@ SELECT * FROM t2
                             )
                             .single()
                             .unwrap()
-                    )]),
+                    ))]),
                     ..Default::default()
                 }),
             ]

@@ -20,7 +20,8 @@ use itertools::Itertools;
 use mysql_common::chrono::NaiveDateTime;
 use mysql_time::MySqlTime;
 use pgsql::types::to_sql_checked;
-use readyset_data::{DfValue, TIMESTAMP_FORMAT};
+use postgres_types::{Date, Timestamp};
+use readyset_data::{map_timestamp, parse_infinity, DfValue, TIMESTAMP_FORMAT};
 use readyset_decimal::Decimal;
 use readyset_sql::ast::{Literal, SqlQuery};
 use serde_json::Value as JsonValue;
@@ -218,9 +219,9 @@ pub enum Value {
     Text(String),
     Integer(i64),
     UnsignedInteger(u64),
-    DateTime(NaiveDateTime),
+    DateTime(Timestamp<NaiveDateTime>),
     Time(MySqlTime),
-    TimestampTz(DateTime<FixedOffset>),
+    TimestampTz(Timestamp<DateTime<FixedOffset>>),
     ByteArray(Vec<u8>),
     Numeric(Decimal),
     Null,
@@ -250,12 +251,12 @@ impl TryFrom<mysql_async::Value> for Value {
             UInt(i) => Ok(Self::UnsignedInteger(i)),
             Float(f) => Ok(Self::from(f)),
             Double(f) => Ok(Self::from(f)),
-            Date(y, mo, d, h, min, s, us) => Ok(Self::DateTime(
+            Date(y, mo, d, h, min, s, us) => Ok(Self::DateTime(Timestamp::Value(
                 NaiveDate::from_ymd_opt(y.into(), mo.into(), d.into())
                     .unwrap()
                     .and_hms_micro_opt(h.into(), min.into(), s.into(), us)
                     .unwrap(),
-            )),
+            ))),
             Time(neg, d, h, m, s, us) => Ok(Self::Time(MySqlTime::from_hmsus(
                 !neg,
                 (d * 24 + (h as u32))
@@ -310,7 +311,11 @@ impl From<Value> for mysql_async::Value {
             Value::UnsignedInteger(x) => x.into(),
             Value::Numeric(d) => d.to_string().into(),
             Value::Null => mysql_async::Value::NULL,
-            Value::DateTime(dt) => mysql_async::Value::from(dt),
+            Value::DateTime(dt) => match dt {
+                Timestamp::Value(dt) => mysql_async::Value::from(dt),
+                // MySQL has no infinite DATE or DATETIME.
+                _ => mysql_async::Value::NULL,
+            },
             Value::Time(t) => mysql_async::Value::Time(
                 !t.is_positive(),
                 (t.hour() / 24).into(),
@@ -498,19 +503,25 @@ impl<'a> pgsql::types::FromSql<'a> for Value {
                 // This is a hack to work around the fact that we don't have
                 // a distinct 'Date' type, and that the existing 'Date' is
                 // actually a 'DateTime' (a/k/a Timestamp)
-                let val = match NaiveDateTime::from_sql(ty, raw) {
+                let val = match Timestamp::<NaiveDateTime>::from_sql(ty, raw) {
                     Ok(datetime) => datetime,
-                    Err(_) => NaiveDate::from_sql(ty, raw)?.and_hms_opt(0, 0, 0).unwrap(),
+                    Err(_) => match Date::<NaiveDate>::from_sql(ty, raw)? {
+                        Date::Value(date) => Timestamp::Value(
+                            date.and_hms_opt(0, 0, 0).expect("midnight is always valid"),
+                        ),
+                        Date::PosInfinity => Timestamp::PosInfinity,
+                        Date::NegInfinity => Timestamp::NegInfinity,
+                    },
                 };
                 Ok(Self::DateTime(val))
             }
             Type::TIME => Ok(Self::Time(NaiveTime::from_sql(ty, raw)?.into())),
-            Type::TIMESTAMP => Ok(Self::TimestampTz(DateTime::<FixedOffset>::from_sql(
-                ty, raw,
-            )?)),
-            Type::TIMESTAMPTZ => Ok(Self::TimestampTz(DateTime::<FixedOffset>::from_sql(
-                ty, raw,
-            )?)),
+            Type::TIMESTAMP => Ok(Self::TimestampTz(
+                Timestamp::<DateTime<FixedOffset>>::from_sql(ty, raw)?,
+            )),
+            Type::TIMESTAMPTZ => Ok(Self::TimestampTz(
+                Timestamp::<DateTime<FixedOffset>>::from_sql(ty, raw)?,
+            )),
             Type::BIT | Type::VARBIT => Ok(Self::BitVector(BitVec::from_sql(ty, raw)?)),
             Type::JSON | Type::JSONB | Type::JSONB_ARRAY | Type::JSON_ARRAY => {
                 Ok(Self::Json(Self::parse_json_value(str::from_utf8(raw)?)?))
@@ -563,6 +574,39 @@ impl<'a> pgsql::types::FromSql<'a> for Value {
     }
 }
 
+/// Parses a date or datetime as a test file spells it: `infinity`, `-infinity`, or a finite value
+/// with or without a time.
+fn parse_text_date(txt: &str) -> anyhow::Result<Timestamp<NaiveDateTime>> {
+    if let Some(ts) = parse_infinity(txt) {
+        return Ok(ts);
+    }
+    let dt = NaiveDateTime::parse_from_str(txt, "%Y-%m-%d %H:%M:%S").or_else(|_| {
+        NaiveDate::parse_from_str(txt, "%Y-%m-%d")
+            .map(|nd| nd.and_hms_opt(0, 0, 0).expect("midnight is always valid"))
+    })?;
+    Ok(Timestamp::Value(dt))
+}
+
+/// Parses a UTC timestamp as a test file spells it: `infinity`, `-infinity`, or a finite value.
+fn parse_text_timestamptz(txt: &str) -> anyhow::Result<Timestamp<DateTime<FixedOffset>>> {
+    if let Some(ts) = parse_infinity(txt) {
+        return Ok(ts);
+    }
+    let dt = NaiveDateTime::parse_from_str(txt, "%Y-%m-%d %H:%M:%S%.f")?;
+    Ok(Timestamp::Value(
+        FixedOffset::east_opt(0).unwrap().from_utc_datetime(&dt),
+    ))
+}
+
+/// Displays the finite value as-is, and the infinities as PostgreSQL spells them.
+fn timestamp_to_string<T: Display>(ts: &Timestamp<T>) -> String {
+    match ts {
+        Timestamp::Value(v) => v.to_string(),
+        Timestamp::PosInfinity => "infinity".to_owned(),
+        Timestamp::NegInfinity => "-infinity".to_owned(),
+    }
+}
+
 impl TryFrom<DfValue> for Value {
     type Error = anyhow::Error;
 
@@ -574,7 +618,10 @@ impl TryFrom<DfValue> for Value {
             DfValue::Float(f) => Ok(f.into()),
             DfValue::Double(f) => Ok(f.into()),
             DfValue::Text(_) | DfValue::TinyText(_) => Ok(Value::Text(value.try_into()?)),
-            DfValue::TimestampTz(ref ts) => Ok(Value::DateTime(ts.to_chrono()?.naive_utc())),
+            DfValue::TimestampTz(ref ts) => Ok(Value::DateTime(map_timestamp(
+                ts.to_chrono_or_infinity(),
+                |dt| dt.naive_utc(),
+            ))),
             DfValue::Time(t) => Ok(Value::Time(t)),
             DfValue::ByteArray(t) => Ok(Value::ByteArray(t.as_ref().clone())),
             DfValue::Numeric(ref d) => Ok(Value::Numeric(d.as_ref().clone())),
@@ -611,7 +658,8 @@ impl Display for Value {
                 //  so we can display it correctly.
                 write!(f, "{d}")
             }
-            Self::DateTime(dt) => write!(f, "{}", dt.format(TIMESTAMP_FORMAT)),
+            Self::DateTime(Timestamp::Value(dt)) => write!(f, "{}", dt.format(TIMESTAMP_FORMAT)),
+            Self::DateTime(dt) => f.write_str(&timestamp_to_string(dt)),
             Self::Null => write!(f, "NULL"),
             Self::Time(t) => write!(f, "{t}"),
             Self::ByteArray(a) => {
@@ -625,7 +673,7 @@ impl Display for Value {
                     b.iter().map(|bit| if bit { "1" } else { "0" }).join("")
                 )
             }
-            Self::TimestampTz(ts) => write!(f, "{ts}"),
+            Self::TimestampTz(ts) => f.write_str(&timestamp_to_string(ts)),
             Self::Json(json) => write!(f, "{json}"),
         }
     }
@@ -804,7 +852,9 @@ impl Value {
                 ),
                 _ => bail!("Could not convert {:?} to Numeric", val),
             })),
-            Type::Date => Ok(Self::DateTime(mysql_async::from_value_opt(val)?)),
+            Type::Date => Ok(Self::DateTime(Timestamp::Value(
+                mysql_async::from_value_opt(val)?,
+            ))),
             Type::Time => Ok(Self::Time(match val {
                 mysql_async::Value::Bytes(s) => {
                     MySqlTime::from_str(std::str::from_utf8(&s)?).map_err(|e| anyhow!("{}", e))?
@@ -868,23 +918,20 @@ impl Value {
             (Self::UnsignedInteger(u), Type::Integer) => {
                 Ok(Cow::Owned(Self::Integer((*u).try_into()?)))
             }
-            (Self::TimestampTz(ts), Type::Date) => Ok(Cow::Owned(Self::DateTime(ts.naive_local()))),
+            (Self::TimestampTz(ts), Type::Date) => {
+                Ok(Cow::Owned(Self::DateTime(map_timestamp(*ts, |dt| {
+                    dt.naive_local()
+                }))))
+            }
             (Self::Text(txt), Type::Integer) => Ok(Cow::Owned(Self::Integer(txt.parse()?))),
             (Self::Text(txt), Type::UnsignedInteger) => {
                 Ok(Cow::Owned(Self::UnsignedInteger(txt.parse()?)))
             }
             (Self::Text(txt), Type::Real) => Ok(Cow::Owned(Self::from(txt.parse::<f64>()?))),
-            (Self::Text(txt), Type::Date) => Ok(Cow::Owned(Self::DateTime(
-                NaiveDateTime::parse_from_str(txt, "%Y-%m-%d %H:%M:%S").or_else(|_| {
-                    NaiveDate::parse_from_str(txt, "%Y-%m-%d")
-                        .map(|nd| nd.and_hms_opt(0, 0, 0).unwrap())
-                })?,
-            ))),
-            (Self::Text(txt), Type::TimestampTz) => Ok(Cow::Owned(Self::TimestampTz(
-                FixedOffset::east_opt(0).unwrap().from_utc_datetime(
-                    &NaiveDateTime::parse_from_str(txt, "%Y-%m-%d %H:%M:%S%.f")?,
-                ),
-            ))),
+            (Self::Text(txt), Type::Date) => Ok(Cow::Owned(Self::DateTime(parse_text_date(txt)?))),
+            (Self::Text(txt), Type::TimestampTz) => {
+                Ok(Cow::Owned(Self::TimestampTz(parse_text_timestamptz(txt)?)))
+            }
             (Self::Text(txt), Type::Time) => Ok(Cow::Owned(Self::Time(txt.parse()?))),
             (Self::Text(txt), Type::BitVec) => Ok(Cow::Owned(Self::BitVector(BitVec::from_bytes(
                 txt.as_bytes(),
@@ -920,25 +967,29 @@ impl Value {
             (Self::Numeric(dec), Type::Json) => Ok(Cow::Owned(Self::Json(Self::parse_json_value(
                 &dec.to_string(),
             )?))),
-            (Self::DateTime(ndt), Type::Json) => {
-                Ok(Cow::Owned(Self::Json(JsonValue::String(ndt.to_string()))))
-            }
+            (Self::DateTime(ndt), Type::Json) => Ok(Cow::Owned(Self::Json(JsonValue::String(
+                timestamp_to_string(ndt),
+            )))),
             (Self::Time(time), Type::Json) => {
                 Ok(Cow::Owned(Self::Json(JsonValue::String(time.to_string()))))
             }
-            (Self::TimestampTz(ts), Type::Json) => {
-                Ok(Cow::Owned(Self::Json(JsonValue::String(ts.to_string()))))
-            }
+            (Self::TimestampTz(ts), Type::Json) => Ok(Cow::Owned(Self::Json(JsonValue::String(
+                timestamp_to_string(ts),
+            )))),
             (Self::Integer(i), Type::Text) => Ok(Cow::Owned(Self::Text(i.to_string()))),
-            (Self::DateTime(ndt), Type::Text) => Ok(Cow::Owned(Self::Text(ndt.to_string()))),
-            (Self::DateTime(ndt), Type::TimestampTz) => Ok(Cow::Owned(Self::TimestampTz(
-                FixedOffset::east_opt(0).unwrap().from_utc_datetime(ndt),
-            ))),
+            (Self::DateTime(ndt), Type::Text) => {
+                Ok(Cow::Owned(Self::Text(timestamp_to_string(ndt))))
+            }
+            (Self::DateTime(ndt), Type::TimestampTz) => {
+                Ok(Cow::Owned(Self::TimestampTz(map_timestamp(*ndt, |ndt| {
+                    FixedOffset::east_opt(0).unwrap().from_utc_datetime(&ndt)
+                }))))
+            }
             (Self::Numeric(dec), Type::Text) => Ok(Cow::Owned(Self::Text(dec.to_string()))),
             (Self::Json(json), Type::Text) => Ok(Cow::Owned(Self::Text(json.to_string()))),
-            (Self::TimestampTz(ts), Type::Text) => {
-                Ok(Cow::Owned(Self::Text(ts.naive_local().to_string())))
-            }
+            (Self::TimestampTz(ts), Type::Text) => Ok(Cow::Owned(Self::Text(timestamp_to_string(
+                &map_timestamp(*ts, |dt| dt.naive_local()),
+            )))),
             (v, t) => {
                 bail!("Conversion from {v:?} to {t:?} is not supported")
             }
@@ -966,6 +1017,15 @@ impl Value {
             // (the conversions in either direction panic). Direct equality is what
             // the round-trip is approximating anyway, so short-circuit here.
             Some(Type::TimestampTz | Type::ByteArray) => self == other,
+            // MySQL has no infinite date, so the round-trip below would turn one into NULL.
+            Some(Type::Date)
+                if matches!(
+                    other,
+                    Value::DateTime(Timestamp::PosInfinity | Timestamp::NegInfinity)
+                ) =>
+            {
+                self.convert_type(&Type::Date).is_ok_and(|v| *v == *other)
+            }
             Some(typ) => Self::from_mysql_value_with_type(mysql_async::Value::from(self), &typ)
                 .is_ok_and(|v| v == *other),
         }
@@ -1263,13 +1323,30 @@ mod tests {
     // round-trip is `unimplemented!()`. Direct equality is the right semantics.
     #[test]
     fn compare_type_insensitive_timestamptz() {
-        let ts = DateTime::parse_from_rfc3339("2020-01-19T17:00:00+00:00").unwrap();
+        let ts =
+            Timestamp::Value(DateTime::parse_from_rfc3339("2020-01-19T17:00:00+00:00").unwrap());
         let a = Value::TimestampTz(ts);
         let b = Value::TimestampTz(ts);
         assert!(a.compare_type_insensitive(&b));
 
-        let other = DateTime::parse_from_rfc3339("2020-01-19T18:00:00+00:00").unwrap();
+        let other =
+            Timestamp::Value(DateTime::parse_from_rfc3339("2020-01-19T18:00:00+00:00").unwrap());
         assert!(!a.compare_type_insensitive(&Value::TimestampTz(other)));
+    }
+
+    #[test]
+    fn compare_type_insensitive_infinite_date() {
+        for (inf, text) in [
+            (Timestamp::PosInfinity, "infinity"),
+            (Timestamp::NegInfinity, "-infinity"),
+        ] {
+            let expected = Value::DateTime(inf);
+            assert!(Value::DateTime(inf).compare_type_insensitive(&expected));
+            assert!(Value::Text(text.to_owned()).compare_type_insensitive(&expected));
+            assert!(!Value::Null.compare_type_insensitive(&expected));
+        }
+        assert!(!Value::DateTime(Timestamp::PosInfinity)
+            .compare_type_insensitive(&Value::DateTime(Timestamp::NegInfinity)));
     }
 
     #[test]

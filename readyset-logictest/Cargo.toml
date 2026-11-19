@@ -24,6 +24,7 @@ md5 = { workspace = true }
 mysql_async = { workspace = true }
 mysql_common = { workspace = true, features = ["chrono"] }
 nom = { workspace = true }
+postgres-types = { workspace = true }
 pretty_assertions = { workspace = true }
 proptest = { workspace = true }
 regex = { workspace = true }

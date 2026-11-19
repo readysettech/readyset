@@ -6707,6 +6707,7 @@ dependencies = [
  "mysql_async",
  "mysql_common",
  "nom 7.1.3",
+ "postgres-types",
  "pretty_assertions",
  "proptest",
  "psql-srv",

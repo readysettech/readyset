@@ -53,6 +53,14 @@ SELECT DATE_TRUNC('millennium', ts) from trunc_test_ts where id = 3
 ----
 1000-01-01 00:00:00 BC
 
+statement ok
+INSERT INTO trunc_test_ts values(4, 'infinity')
+
+query Z nosort
+SELECT DATE_TRUNC('century', ts) from trunc_test_ts where id = 4
+----
+infinity
+
 
 # `timestamptz` type conversions
 statement ok
@@ -65,6 +73,14 @@ query Z nosort
 SELECT DATE_TRUNC('week', ts) from trunc_test_tstz where id = 1
 ----
 2004-02-23 00:00:00-0000
+
+statement ok
+INSERT INTO trunc_test_tstz values(2, 'infinity')
+
+query Z nosort
+SELECT DATE_TRUNC('week', ts) from trunc_test_tstz where id = 2
+----
+infinity
 
 
 # `date` type conversions
@@ -107,5 +123,13 @@ query D nosort
 SELECT DATE_TRUNC('decade', d) from trunc_test_date where id = 4
 ----
 1990-01-01 00:00:00
+
+statement ok
+INSERT INTO trunc_test_date values(5, 'infinity')
+
+query Z nosort
+SELECT DATE_TRUNC('decade', d) from trunc_test_date where id = 5
+----
+infinity
 
 
