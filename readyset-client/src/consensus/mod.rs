@@ -63,8 +63,10 @@ const NON_REPLICATED_RELATIONS_PATH: &str = "non_replicated_relations";
 pub struct CacheDDLRequest {
     pub unparsed_stmt: String,
     pub schema_search_path: Vec<SqlIdentifier>,
-    /// The upstream database the cache uses, if different from that of the upstream URL.
-    pub database: Option<SqlIdentifier>,
+    /// The catalog the cache uses, if different from that of the upstream URL. Earlier versions
+    /// stored this key as `database`.
+    #[serde(alias = "database")]
+    pub catalog: Option<SqlIdentifier>,
     pub dialect: Dialect,
     #[serde(default)]
     pub cache_name: Option<Relation>,
@@ -785,7 +787,7 @@ mod cache_ddl_tests {
         CacheDDLRequest {
             unparsed_stmt: stmt.to_string(),
             schema_search_path: vec![],
-            database: None,
+            catalog: None,
             dialect: Dialect::DEFAULT_POSTGRESQL,
             cache_name: name.map(Relation::from),
         }
@@ -795,7 +797,7 @@ mod cache_ddl_tests {
     fn legacy_entry(req: &CacheDDLRequest) -> String {
         let mut value = serde_json::to_value(req).unwrap();
         let map = value.as_object_mut().unwrap();
-        map.remove("database");
+        map.remove("catalog");
         map.remove("cache_name");
         value.to_string()
     }
@@ -837,28 +839,28 @@ mod cache_ddl_tests {
     }
 
     #[tokio::test]
-    async fn remove_shallow_cache_ddl_request_keeps_other_database() {
+    async fn remove_shallow_cache_ddl_request_keeps_other_catalog() {
         let authority = LocalAuthority::new();
-        let url_db = req("CREATE SHALLOW CACHE FROM SELECT 1", None);
-        let other_db = CacheDDLRequest {
-            database: Some("db2".into()),
-            ..url_db.clone()
+        let url_catalog = req("CREATE SHALLOW CACHE FROM SELECT 1", None);
+        let other_catalog = CacheDDLRequest {
+            catalog: Some("db2".into()),
+            ..url_catalog.clone()
         };
         authority
-            .add_shallow_cache_ddl_request(url_db.clone())
+            .add_shallow_cache_ddl_request(url_catalog.clone())
             .await
             .unwrap();
         authority
-            .add_shallow_cache_ddl_request(other_db.clone())
+            .add_shallow_cache_ddl_request(other_catalog.clone())
             .await
             .unwrap();
         authority
-            .remove_shallow_cache_ddl_request(url_db)
+            .remove_shallow_cache_ddl_request(url_catalog)
             .await
             .unwrap();
         assert_eq!(
             authority.shallow_cache_ddl_requests().await.unwrap(),
-            vec![other_db]
+            vec![other_catalog]
         );
     }
 

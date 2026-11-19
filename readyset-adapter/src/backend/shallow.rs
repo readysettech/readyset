@@ -257,7 +257,7 @@ where
         let ddl_req = CacheDDLRequest {
             unparsed_stmt: create,
             schema_search_path: connectors.noria.schema_search_path().to_owned(),
-            database: shallow.database.clone(),
+            catalog: shallow.database.clone(),
             dialect: settings.dialect.into(),
             cache_name: None,
         };

@@ -3040,7 +3040,7 @@ fn recover_inline_literal_cache(
         req.dialect,
         catalog.clone(),
         req.schema_search_path.clone(),
-        req.database.clone(),
+        req.catalog.clone(),
     )
     .with_url_database(url_database.cloned());
     let parsed = readyset_sql_parsing::parse_query_with_config(
@@ -3211,16 +3211,16 @@ where
     let Some(rls_catalogs) = rls_catalogs else {
         return Ok((None, None));
     };
-    if let Some(database) = &req.database
+    if let Some(database) = &req.catalog
         && let Some(e) = failures.get(database)
     {
         return Err(e.clone());
     }
     let catalog = rls_catalogs
-        .get(req.database.as_deref())
+        .get(req.catalog.as_deref())
         .await
         .inspect_err(|e| {
-            if let Some(database) = &req.database {
+            if let Some(database) = &req.catalog {
                 failures.insert(database.clone(), e.clone());
             }
         })?;
@@ -3388,7 +3388,7 @@ where
     let query_orig = query.clone();
     rewrite_shallow(&mut query, rewrite_params)?;
     let request = ShallowViewRequest::new(query, schema_search_path, query_orig)
-        .with_database(ddl_req.database.clone());
+        .with_database(ddl_req.catalog.clone());
 
     let query_id = request.query_id();
     let name = stmt.name.unwrap_or_else(|| query_id.into());

@@ -1669,7 +1669,7 @@ where
         deep: &ReadySetResult<ViewCreateRequest>,
         shallow: &ReadySetResult<ShallowViewRequest>,
     ) -> Option<CacheDDLRequest> {
-        let (unparsed_stmt, schema_search_path, database) = match (&create.inner, deep, shallow) {
+        let (unparsed_stmt, schema_search_path, catalog) = match (&create.inner, deep, shallow) {
             (CacheInner::Id(..), Ok(deep), _) => (
                 create_cache_statement(
                     DB::SQL_DIALECT,
@@ -1703,7 +1703,7 @@ where
         Some(CacheDDLRequest {
             unparsed_stmt,
             schema_search_path,
-            database,
+            catalog,
             dialect: DB::SQL_DIALECT.into(),
             cache_name: None,
         })
@@ -1947,7 +1947,7 @@ where
                             let marker = CacheDDLRequest {
                                 unparsed_stmt: drop_cache.display_unquoted().to_string(),
                                 schema_search_path: vec![],
-                                database: None,
+                                catalog: None,
                                 dialect: settings.dialect.into(),
                                 cache_name: None,
                             };
