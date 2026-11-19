@@ -126,6 +126,16 @@ async fn last_target(client: &Client) -> (QueryDestination, String) {
     (destination, row.get(1).unwrap_or_default().to_owned())
 }
 
+/// Asserts that a read on `client` is served from a cache.
+async fn assert_reads_cache(client: &Client) {
+    client.query("SELECT v FROM t", &[]).await.unwrap();
+    let (destination, reason) = last_target(client).await;
+    assert!(
+        matches!(destination, QueryDestination::Readyset(_)),
+        "{destination:?}: {reason}"
+    );
+}
+
 /// Runs `statements` in order on `readyset`, and returns the upstream's WAL position from before
 /// the first of them.
 async fn run(s: &Setup, statements: &[&str]) -> Lsn {
@@ -299,6 +309,14 @@ async fn a_session_sets_its_own_limit() {
     .await;
     assert_not_applied_past(&mut s.handle, before).await;
 
+    // A value Readyset cannot use is an error, and the session goes on reading from its caches.
+    let set = "SET readyset.wait_on_write_ms = '1s'";
+    assert!(s.readyset.simple_query(set).await.is_err());
+    eventually! {
+        s.readyset.query("SELECT v FROM t", &[]).await.unwrap();
+        matches!(last_target(&s.readyset).await.0, QueryDestination::Readyset(_))
+    }
+
     s.shutdown_tx.shutdown().await;
 }
 
@@ -372,12 +390,7 @@ async fn reads_skip_the_caches_until_a_write_is_confirmed() {
         ],
     )
     .await;
-    s.readyset.query("SELECT v FROM t", &[]).await.unwrap();
-    let (destination, reason) = last_target(&s.readyset).await;
-    assert!(
-        matches!(destination, QueryDestination::Readyset(_)),
-        "{destination:?}: {reason}"
-    );
+    assert_reads_cache(&s.readyset).await;
 
     // A session that stops holding its writes reads from the caches again.
     s.handle.stop_replication(None).await.unwrap();
@@ -395,12 +408,17 @@ async fn reads_skip_the_caches_until_a_write_is_confirmed() {
         .simple_query("SET readyset.wait_on_write_ms = 0")
         .await
         .unwrap();
-    s.readyset.query("SELECT v FROM t", &[]).await.unwrap();
-    let (destination, reason) = last_target(&s.readyset).await;
-    assert!(
-        matches!(destination, QueryDestination::Readyset(_)),
-        "{destination:?}: {reason}"
-    );
+    assert_reads_cache(&s.readyset).await;
+
+    // So does one that held a single transaction, once that transaction has ended.
+    let statements = [
+        "BEGIN",
+        "SET LOCAL readyset.wait_on_write_ms = 300",
+        "INSERT INTO t VALUES (5, 50)",
+        "COMMIT",
+    ];
+    run(&s, &statements).await;
+    assert_reads_cache(&s.readyset).await;
 
     s.shutdown_tx.shutdown().await;
 }
@@ -430,6 +448,8 @@ async fn mysql_setup(db: &str, wait_on_write_ms: u64, require_gtid: bool) -> MyS
         .recreate_database(false)
         .replicate_db(db)
         .fallback(true)
+        // Only the production preset parses a dotted setting name.
+        .parsing_preset(ParsingPreset::for_prod())
         .require_gtid(require_gtid)
         .build::<MySQLAdapter>()
         .await;
@@ -573,6 +593,55 @@ async fn mysql_writes_are_not_held_without_gtid_replication() {
         .unwrap();
     assert!(start.elapsed() < Duration::from_secs(10));
     assert_cached(&mut s.readyset, 1, 10).await;
+
+    s.shutdown_tx.shutdown().await;
+}
+
+/// Runs `statements` in order on `readyset`, and returns whether the last of them was held for
+/// at least `limit`.
+async fn mysql_held(
+    readyset: &mut mysql_async::Conn,
+    statements: &[&str],
+    limit: Duration,
+) -> bool {
+    let (last, rest) = statements.split_last().expect("a statement");
+    for statement in rest {
+        readyset.query_drop(*statement).await.unwrap();
+    }
+    let start = Instant::now();
+    readyset.query_drop(*last).await.unwrap();
+    start.elapsed() >= limit
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[tags(serial, slow)]
+#[upstream(mysql, modern, gtid)]
+async fn mysql_a_session_sets_its_own_limit() {
+    let limit = Duration::from_millis(1000);
+    let mut s = mysql_setup("wait_on_write_mysql_session", 0, true).await;
+    // With replication stopped, a held write waits for the whole limit.
+    s.handle.stop_replication(None).await.unwrap();
+    let rs = &mut s.readyset;
+
+    let set = "SET readyset.wait_on_write_ms = 1000";
+    assert!(mysql_held(rs, &[set, "INSERT INTO t VALUES (2, 20)"], limit).await);
+    let set = "SET readyset.wait_on_write_ms = 0";
+    assert!(!mysql_held(rs, &[set, "INSERT INTO t VALUES (3, 30)"], limit).await);
+
+    // A limit set in a transaction that rolls back is gone with it.
+    let statements = [
+        "BEGIN",
+        "SET readyset.wait_on_write_ms = 1000",
+        "ROLLBACK",
+        "INSERT INTO t VALUES (4, 40)",
+    ];
+    assert!(!mysql_held(rs, &statements, limit).await);
+
+    // The setting can share a SET with upstream variables.
+    let set = "SET autocommit = 1, readyset.wait_on_write_ms = 1000";
+    assert!(mysql_held(rs, &[set, "INSERT INTO t VALUES (5, 50)"], limit).await);
+    let set = "SET readyset.wait_on_write_ms = DEFAULT";
+    assert!(!mysql_held(rs, &[set, "INSERT INTO t VALUES (6, 60)"], limit).await);
 
     s.shutdown_tx.shutdown().await;
 }

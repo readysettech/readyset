@@ -389,6 +389,9 @@ pub struct Variable {
     pub name: SqlIdentifier,
 }
 
+/// The qualifier of Readyset's own MySQL variables.
+const READYSET_QUALIFIER: &str = "readyset";
+
 fn split_variable(value: String) -> (Option<VariableScope>, SqlIdentifier) {
     let lowered = value[..(10.min(value.len()))].to_lowercase();
     if lowered.starts_with("@@local.") {
@@ -447,6 +450,26 @@ impl TryFromDialect<Vec<sqlparser::ast::Ident>> for Variable {
             .ok_or_else(|| failed_err!("Empty variable name"))?
             .value
             .to_lowercase();
+        // Readyset's own settings, such as `readyset.wait_on_write_ms`, are dotted names under
+        // the `readyset` qualifier, which Readyset handles without the upstream.
+        if value
+            .last()
+            .is_some_and(|qualifier| qualifier.value.eq_ignore_ascii_case(READYSET_QUALIFIER))
+        {
+            value.pop();
+            let scope = match value.pop() {
+                Some(scope) => scope.value.parse()?,
+                None => VariableScope::Local,
+            };
+            return if value.is_empty() {
+                Ok(Self {
+                    scope,
+                    name: format!("{READYSET_QUALIFIER}.{name}").into(),
+                })
+            } else {
+                failed!("Invalid variable name remainder {value:?} (name: {name:?})")
+            };
+        }
         if value.is_empty() {
             Ok(name.try_into_dialect(dialect)?)
         } else if value.len() == 1 {

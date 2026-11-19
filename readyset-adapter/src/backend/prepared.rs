@@ -1407,7 +1407,8 @@ where
     ) -> Result<(QueryResult<'a, DB>, ProxyState), DB::Error> {
         Self::check_routing(&self.connectors, &mut self.state).await?;
         Self::reread_settings(&mut self.connectors, &self.settings, &mut self.state).await;
-        Self::track_committed_writes(&mut self.connectors, self.state.wait_on_write).await;
+        let wait_on_write = Self::statement_wait_on_write(&mut self.state);
+        Self::track_committed_writes(&mut self.connectors, wait_on_write).await;
         self.state.last_query = None;
         self.state.pending_proxy_reason = None;
         if self
@@ -1841,7 +1842,9 @@ where
             && (matches!(q, SqlQuery::ResetAll)
                 || matches!(q, SqlQuery::Discard(d) if d.object_type == DiscardObject::All))
         {
-            self.state.transaction_settings.record_reset::<Handler>();
+            self.state
+                .transaction_settings
+                .record_reset::<Handler>(self.state.proxy_state);
         }
 
         if let Some(q) = &cached_statement.parsed_query {
@@ -1883,7 +1886,7 @@ where
             prepare_proxy_reason,
         );
 
-        Self::hold_committed_write(&mut self.state, &result).await;
+        Self::hold_committed_write(&mut self.state, wait_on_write, &result).await;
         let proxy_state = self.state.proxy_state;
         result.map(|r| (r, proxy_state))
     }

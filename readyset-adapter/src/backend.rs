@@ -595,9 +595,8 @@ impl BackendBuilder {
                 write_tracker: SessionWriteTracker::new(
                     self.opportunistic_ryw_ms.map(Duration::from_millis),
                 ),
-                wait_on_write: self.wait_on_write,
                 write_acks: self.write_acks,
-                transaction_settings: TransactionSettings::default(),
+                transaction_settings: TransactionSettings::new(self.wait_on_write),
                 last_query: None,
                 pending_proxy_reason: None,
                 preserve_last_query: false,
@@ -648,7 +647,6 @@ impl BackendBuilder {
                 cache_mode: self.cache_mode,
                 default_ttl_ms: self.default_ttl_ms,
                 default_coalesce_ms: self.default_coalesce_ms,
-                wait_on_write: self.wait_on_write,
                 allow_cache_ddl: self.allow_cache_ddl,
                 admin: self.admin,
                 storage_dir: self.storage_dir.clone(),
@@ -1081,9 +1079,6 @@ where
     /// Tracks when the last write on this session happened, driving
     /// [`TrxCachePolicy::UntilWrite`] (in-txn) and read-your-own-writes (cross-txn).
     write_tracker: SessionWriteTracker,
-    /// How long this session holds a committed write while the replicator applies it. `None`
-    /// acknowledges writes at once.
-    wait_on_write: Option<Duration>,
     /// The write acknowledgement task shared by all sessions, once one of them has started it.
     write_acks: Arc<OnceLock<WriteAcks>>,
     /// Session settings the open transaction changed, and the ones to read back from upstream
@@ -1661,9 +1656,6 @@ struct BackendSettings {
     default_ttl_ms: u64,
     /// Specifies the default coalesce interval for shallow caches when none is specified.
     default_coalesce_ms: u64,
-    /// How long a session holds a committed write for the replicator when it has not set its own
-    /// limit.
-    wait_on_write: Option<Duration>,
     /// Whether or not to allow cache ddl statements to be executed. If false, cache ddl statements
     /// received will instead return an error prompting the user to use Readyset cloud to manage
     /// their caches.
@@ -2091,6 +2083,7 @@ where
             self.state.proxy_state = ProxyState::Fallback;
             self.state.write_tracker.on_session_reset();
             self.seed_session_vars();
+            self.state.transaction_settings.reset_wait_on_write();
             Ok(())
         } else {
             // proxy_state is already Never when no upstream exists
@@ -2321,6 +2314,7 @@ where
             upstream.change_user(user, password, database).await?;
             self.state.write_tracker.on_session_reset();
         }
+        self.state.transaction_settings.reset_wait_on_write();
         if !database.is_empty() {
             self.connectors
                 .noria
@@ -2722,6 +2716,17 @@ where
         self.state.proxy_state.in_transaction_or_implicit()
     }
 
+    /// The limit under which the statement about to run holds the write it commits. A session
+    /// with none reads from the caches again after an unconfirmed write, however it came to have
+    /// none: a `SET`, a reset, or the end of the transaction that set it.
+    fn statement_wait_on_write(state: &mut BackendState<DB>) -> Option<Duration> {
+        let wait_on_write = state.transaction_settings.wait_on_write();
+        if wait_on_write.is_none() {
+            state.write_tracker.forget_unconfirmed_write();
+        }
+        wait_on_write
+    }
+
     /// Has the upstream report where the session's writes land, when the session holds them for
     /// `wait_on_write`. Runs before every statement, so that a statement that commits a write
     /// reports it.
@@ -2736,16 +2741,17 @@ where
         }
     }
 
-    /// Holds a write that has just committed until the replicator has applied it, when the
-    /// session is configured to. Runs after every statement, with its `result`.
+    /// Holds a write that has just committed until the replicator has applied it, for at most
+    /// `wait_on_write`, the limit in effect when the statement started. Runs after every
+    /// statement, with its `result`.
     async fn hold_committed_write(
         state: &mut BackendState<DB>,
+        wait_on_write: Option<Duration>,
         result: &Result<QueryResult<'_, DB>, DB::Error>,
     ) {
         let committed = state.write_tracker.take_committed_write(state.proxy_state);
         let Ok(result) = result else { return };
-        let (Some(limit), Some(upstream_config)) = (state.wait_on_write, &state.upstream_config)
-        else {
+        let (Some(limit), Some(upstream_config)) = (wait_on_write, &state.upstream_config) else {
             return;
         };
         let upstream_result = match result {

@@ -4,7 +4,11 @@ use std::time::Duration;
 use chrono::FixedOffset;
 use readyset_data::TimestampTz;
 use readyset_errors::ReadySetResult;
-use readyset_sql::ast::{Literal, SetStatement, SqlIdentifier, SqlQuery};
+use readyset_sql::ast::{
+    Column, Expr, Literal, PostgresParameterScope, PostgresParameterValue,
+    PostgresParameterValueInner, SetPostgresParameter, SetPostgresParameterValue, SetStatement,
+    SetVariables, SqlIdentifier, SqlQuery, Variable, VariableScope,
+};
 
 use crate::backend::noria_connector;
 
@@ -132,6 +136,87 @@ pub enum WaitOnWrite {
     Limit(Duration),
 }
 
+/// A `SET` of [`WAIT_ON_WRITE_SETTING`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WaitOnWriteSet {
+    pub wait: WaitOnWrite,
+    /// Whether the change lasts only until the open transaction ends, as with a Postgres
+    /// `SET LOCAL`.
+    pub local: bool,
+}
+
+/// Splits the assignment of [`WAIT_ON_WRITE_SETTING`] out of `set`, which Readyset handles
+/// itself for every upstream. Returns `None` when `set` does not assign it, and otherwise the
+/// change, `None` for a value that is not a whole number of milliseconds, with the rest of `set`
+/// for the upstream, if any.
+pub(crate) fn split_wait_on_write(
+    set: &SetStatement,
+) -> Option<(Option<WaitOnWriteSet>, Option<SetStatement>)> {
+    match set {
+        SetStatement::PostgresParameter(SetPostgresParameter { scope, name, value })
+            if name.eq_ignore_ascii_case(WAIT_ON_WRITE_SETTING) =>
+        {
+            let local = *scope == Some(PostgresParameterScope::Local);
+            let change = postgres_wait_on_write(value).map(|wait| WaitOnWriteSet { wait, local });
+            Some((change, None))
+        }
+        SetStatement::Variable(SetVariables { variables }) => {
+            let is_setting = |(var, _): &&(Variable, Expr)| {
+                (var.as_non_user_var())
+                    .is_some_and(|name| name.eq_ignore_ascii_case(WAIT_ON_WRITE_SETTING))
+            };
+            let (var, value) = variables.iter().rfind(is_setting)?;
+            // A MySQL `SET LOCAL` is a session change. The setting has no global value.
+            let change = (var.scope != VariableScope::Global)
+                .then(|| mysql_wait_on_write(value))
+                .flatten()
+                .map(|wait| WaitOnWriteSet { wait, local: false });
+            let rest: Vec<_> = variables
+                .iter()
+                .filter(|v| !is_setting(v))
+                .cloned()
+                .collect();
+            let rest = (!rest.is_empty())
+                .then(|| SetStatement::Variable(SetVariables { variables: rest }));
+            Some((change, rest))
+        }
+        _ => None,
+    }
+}
+
+/// The change a Postgres `value` makes to the write hold limit.
+fn postgres_wait_on_write(value: &SetPostgresParameterValue) -> Option<WaitOnWrite> {
+    match value {
+        SetPostgresParameterValue::Default => Some(WaitOnWrite::Default),
+        SetPostgresParameterValue::Value(PostgresParameterValue::Single(
+            PostgresParameterValueInner::Literal(literal),
+        )) => literal_wait_on_write(literal),
+        _ => None,
+    }
+}
+
+/// The change a MySQL `value` makes to the write hold limit.
+fn mysql_wait_on_write(value: &Expr) -> Option<WaitOnWrite> {
+    match value {
+        Expr::Column(Column { name, table: None }) if name.eq_ignore_ascii_case("default") => {
+            Some(WaitOnWrite::Default)
+        }
+        Expr::Literal(literal) => literal_wait_on_write(literal),
+        _ => None,
+    }
+}
+
+fn literal_wait_on_write(literal: &Literal) -> Option<WaitOnWrite> {
+    let millis = match literal {
+        Literal::Integer(millis) => u64::try_from(*millis).ok()?,
+        Literal::UnsignedInteger(millis) => *millis,
+        Literal::String(text) if text.is_empty() => return Some(WaitOnWrite::Default),
+        Literal::String(text) => text.parse().ok()?,
+        _ => return None,
+    };
+    Some(WaitOnWrite::Limit(Duration::from_millis(millis)))
+}
+
 /// How we should be handling a SQL `SET` statement.
 #[must_use]
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -165,7 +250,7 @@ pub struct SetBehavior {
     pub set_timezone: Option<SessionTimezone>,
     /// This `SET` statement changes how long the session holds its committed writes for the
     /// replicator.
-    pub set_wait_on_write: Option<WaitOnWrite>,
+    pub set_wait_on_write: Option<WaitOnWriteSet>,
 }
 
 impl SetBehavior {
@@ -222,11 +307,6 @@ impl SetBehavior {
 
     pub fn set_timezone(mut self, tz: SessionTimezone) -> Self {
         self.set_timezone = Some(tz);
-        self
-    }
-
-    pub fn set_wait_on_write(mut self, wait: WaitOnWrite) -> Self {
-        self.set_wait_on_write = Some(wait);
         self
     }
 }
@@ -386,6 +466,98 @@ mod tests {
     use readyset_data::TimestampTz;
 
     use super::*;
+
+    fn split(
+        dialect: readyset_sql::Dialect,
+        sql: &str,
+    ) -> (Option<WaitOnWriteSet>, Option<String>) {
+        use readyset_sql::DialectDisplay;
+        use readyset_sql_parsing::{ParsingPreset, parse_query_with_config};
+        let Ok(SqlQuery::Set(set)) =
+            parse_query_with_config(ParsingPreset::OnlySqlparser, dialect, sql)
+        else {
+            panic!("{sql:?} is not a SET");
+        };
+        let (change, rest) = split_wait_on_write(&set).expect("assigns the setting");
+        (change, rest.map(|rest| rest.display(dialect).to_string()))
+    }
+
+    #[test]
+    fn split_wait_on_write_reads_both_dialects() {
+        use readyset_sql::Dialect::{MySQL, PostgreSQL};
+        let limit = |millis, local| WaitOnWriteSet {
+            wait: WaitOnWrite::Limit(Duration::from_millis(millis)),
+            local,
+        };
+        let default = WaitOnWriteSet {
+            wait: WaitOnWrite::Default,
+            local: false,
+        };
+        for (dialect, sql, change) in [
+            (
+                PostgreSQL,
+                "SET readyset.wait_on_write_ms = 500",
+                limit(500, false),
+            ),
+            (
+                PostgreSQL,
+                "SET readyset.wait_on_write_ms = '500'",
+                limit(500, false),
+            ),
+            (
+                PostgreSQL,
+                "SET LOCAL readyset.wait_on_write_ms = 500",
+                limit(500, true),
+            ),
+            (
+                PostgreSQL,
+                "SET readyset.wait_on_write_ms TO DEFAULT",
+                default,
+            ),
+            (
+                MySQL,
+                "SET readyset.wait_on_write_ms = 500",
+                limit(500, false),
+            ),
+            (
+                MySQL,
+                "SET LOCAL readyset.wait_on_write_ms = 500",
+                limit(500, false),
+            ),
+            (
+                MySQL,
+                "SET @@session.readyset.wait_on_write_ms = '0'",
+                limit(0, false),
+            ),
+            (MySQL, "SET readyset.wait_on_write_ms = DEFAULT", default),
+        ] {
+            assert_eq!(split(dialect, sql), (Some(change), None), "{sql}");
+        }
+    }
+
+    #[test]
+    fn split_wait_on_write_rejects_other_values() {
+        use readyset_sql::Dialect::{MySQL, PostgreSQL};
+        for (dialect, sql) in [
+            (PostgreSQL, "SET readyset.wait_on_write_ms = -1"),
+            (PostgreSQL, "SET readyset.wait_on_write_ms = 'soon'"),
+            (PostgreSQL, "SET readyset.wait_on_write_ms = 1.5"),
+            (MySQL, "SET GLOBAL readyset.wait_on_write_ms = 500"),
+            (MySQL, "SET readyset.wait_on_write_ms = 'soon'"),
+        ] {
+            assert_eq!(split(dialect, sql), (None, None), "{sql}");
+        }
+    }
+
+    #[test]
+    fn split_wait_on_write_keeps_the_rest_of_a_mysql_set() {
+        let (change, rest) = split(
+            readyset_sql::Dialect::MySQL,
+            "SET autocommit = 1, readyset.wait_on_write_ms = 5",
+        );
+        assert!(change.is_some());
+        assert_eq!(rest.as_deref(), Some("SET @@LOCAL.autocommit = 1"));
+    }
 
     #[test]
     fn convert_fixed_offset() {

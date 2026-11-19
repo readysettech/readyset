@@ -309,6 +309,39 @@ fn mysql_variable_scope() {
     check_mysql_variable_scope("SET GLOBAL var = 1;", &[VariableScope::Global]);
 }
 
+/// Readyset's own `readyset.` settings parse as one dotted variable name. Only sqlparser
+/// accepts them.
+#[test]
+fn mysql_readyset_variables() {
+    for (sql, scope) in [
+        ("SET readyset.wait_on_write_ms = 1", VariableScope::Local),
+        (
+            "SET SESSION readyset.wait_on_write_ms = 1",
+            VariableScope::Session,
+        ),
+        (
+            "SET @@session.readyset.wait_on_write_ms = 1",
+            VariableScope::Session,
+        ),
+        (
+            "SET @@global.readyset.wait_on_write_ms = 1",
+            VariableScope::Global,
+        ),
+    ] {
+        let query = parse_query_with_config(ParsingPreset::OnlySqlparser, Dialect::MySQL, sql);
+        let Ok(SqlQuery::Set(SetStatement::Variable(SetVariables { variables }))) = query else {
+            panic!("{sql:?} parsed as {query:?}");
+        };
+        let [(variable, _)] = &variables[..] else {
+            panic!("{sql:?} set {variables:?}");
+        };
+        assert_eq!(variable.name, "readyset.wait_on_write_ms", "{sql:?}");
+        assert_eq!(variable.scope, scope, "{sql:?}");
+    }
+    let other = "SET validate_password.length = 1";
+    assert!(parse_query_with_config(ParsingPreset::OnlySqlparser, Dialect::MySQL, other).is_err());
+}
+
 #[test]
 fn mysql_multiple_variables() {
     let sql = "SET @var1 = 1, @@global.var2 = 2, @@session.var3 = 3, @@local.var4 = 4, LOCAL var5 = 5, SESSION var6 = 6, GLOBAL var7 = 7;";

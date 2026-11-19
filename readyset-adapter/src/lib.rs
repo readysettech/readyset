@@ -42,7 +42,7 @@ pub use crate::backend::{
 };
 pub use crate::query_handler::{
     QueryHandler, SessionTimezone, SetBehavior, UpstreamSetRewrite, WAIT_ON_WRITE_SETTING,
-    WaitOnWrite, parse_timezone,
+    WaitOnWrite, WaitOnWriteSet, parse_timezone,
 };
 pub use crate::status_reporter::{ReadySetStatus, ReadySetStatusReporter};
 pub use crate::upstream_database::{
