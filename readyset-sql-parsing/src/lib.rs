@@ -8,10 +8,10 @@ use readyset_sql::ast::{
     AddDatabasesStatement, AddTablesStatement, AddUserStatement, AlterReadysetStatement,
     AlterTableStatement, AutoparamControl, CacheInner, CacheType, ChangeCdcStatement,
     ChangeUpstreamStatement, CreateCacheOptions, CreateCacheStatement, CreateTableStatement,
-    CreateViewStatement, DropCacheStatement, DropUserStatement, EvictionPolicy, Expr,
-    FlushAllShallowCachesStatement, FlushCacheStatement, ModifyUserAction, ModifyUserStatement,
-    ReadysetHintDirective, Relation, ResnapshotTableStatement, SelectStatement,
-    SessionAuthorizationValue, SetEviction, SetReplicationPositionStatement,
+    CreateViewStatement, DropCacheStatement, DropDatabasesStatement, DropUserStatement,
+    EvictionPolicy, Expr, FlushAllShallowCachesStatement, FlushCacheStatement, ModifyUserAction,
+    ModifyUserStatement, ReadysetHintDirective, Relation, ResnapshotTableStatement,
+    SelectStatement, SessionAuthorizationValue, SetEviction, SetReplicationPositionStatement,
     SetSessionAuthorization, SetStatement, ShallowCacheAllowlistChange, ShallowCacheAllowlistKind,
     ShallowCacheQuery, ShowLimit, ShowStatement, ShutdownStatement, SqlIdentifier, SqlQuery,
     SqlType, TableKey, TrxCachePolicy,
@@ -368,6 +368,7 @@ fn parse_readyset_keywords(parser: &mut Parser, keywords: &[ReadysetKeyword]) ->
 /// ALTER READYSET
 ///     | ADD TABLES
 ///     | ADD DATABASES
+///     | DROP DATABASES
 ///     | RESNAPSHOT TABLE
 ///     | SHUTDOWN [RESET]
 ///     | {ENTER | EXIT} MAINTENANCE MODE
@@ -403,6 +404,15 @@ fn parse_alter(parser: &mut Parser, dialect: Dialect) -> Result<SqlQuery, Readys
                 .collect();
             Ok(SqlQuery::AlterReadySet(
                 AlterReadysetStatement::AddDatabases(AddDatabasesStatement { databases }),
+            ))
+        } else if parser.parse_keywords(&[Keyword::DROP, Keyword::DATABASES]) {
+            let databases = parser.parse_comma_separated(|p| p.parse_identifier())?;
+            let databases = databases
+                .into_iter()
+                .map(|id| id.into_dialect(dialect))
+                .collect();
+            Ok(SqlQuery::AlterReadySet(
+                AlterReadysetStatement::DropDatabases(DropDatabasesStatement { databases }),
             ))
         } else if parse_readyset_keyword(parser, ReadysetKeyword::SHUTDOWN) {
             let reset = parse_readyset_keyword(parser, ReadysetKeyword::Standard(Keyword::RESET));

@@ -524,6 +524,13 @@ pub struct AddDatabasesStatement {
     pub databases: Vec<SqlIdentifier>,
 }
 
+/// `ALTER READYSET DROP DATABASES <database>[, <database>...]`. Stop replicating the databases.
+#[derive(Clone, Debug, Eq, Hash, PartialEq, Serialize, Deserialize, Arbitrary)]
+pub struct DropDatabasesStatement {
+    #[strategy(any_with::<Vec<SqlIdentifier>>(size_range(1..8).lift()))]
+    pub databases: Vec<SqlIdentifier>,
+}
+
 #[derive(Clone, Debug, Eq, Hash, PartialEq, Serialize, Deserialize, Arbitrary)]
 pub struct SetEviction {
     /// The memory limit in bytes
@@ -648,6 +655,7 @@ pub enum AlterReadysetStatement {
     ResnapshotTable(ResnapshotTableStatement),
     AddTables(AddTablesStatement),
     AddDatabases(AddDatabasesStatement),
+    DropDatabases(DropDatabasesStatement),
     EnterMaintenanceMode,
     ExitMaintenanceMode,
     Shutdown(ShutdownStatement),
@@ -688,6 +696,11 @@ impl DialectDisplay for AlterReadysetStatement {
                 let databases = stmt.databases.iter();
                 let mut databases = databases.map(|database| dialect.quote_identifier(database));
                 write!(f, "ADD DATABASES {}", databases.join(", "))
+            }
+            Self::DropDatabases(stmt) => {
+                let databases = stmt.databases.iter();
+                let mut databases = databases.map(|database| dialect.quote_identifier(database));
+                write!(f, "DROP DATABASES {}", databases.join(", "))
             }
             Self::EnterMaintenanceMode => {
                 write!(f, "ENTER MAINTENANCE MODE")

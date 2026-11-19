@@ -13,6 +13,7 @@ mod add_databases;
 mod alter_user;
 mod customer_regressions;
 mod drop_database;
+mod drop_databases;
 mod hint_parsing;
 mod mcp_token;
 mod nom_regressions;

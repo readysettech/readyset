@@ -1283,6 +1283,10 @@ pub fn walk_alter_readyset_statement<'a, V: VisitorMut<'a>>(
             .databases
             .iter_mut()
             .try_for_each(|database| visitor.visit_sql_identifier(database)),
+        AlterReadysetStatement::DropDatabases(stmt) => stmt
+            .databases
+            .iter_mut()
+            .try_for_each(|database| visitor.visit_sql_identifier(database)),
         AlterReadysetStatement::ShallowCacheAllowlistChange(stmt) => stmt
             .names
             .iter_mut()
