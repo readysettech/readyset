@@ -775,10 +775,11 @@ pub struct Options {
 
     /// Hold the reply to each committed write until Readyset has replicated that write, for at
     /// most this many milliseconds. Once the reply arrives, Readyset's copy of the written
-    /// tables holds the write, and deep caches over them reflect it shortly after.
+    /// tables holds the write, and so do the deep caches over them.
     ///
     /// A write whose wait reaches the limit is acknowledged anyway, since it has already
-    /// committed upstream. Requires a PostgreSQL upstream of version 14 or later.
+    /// committed upstream. Requires a PostgreSQL upstream of version 14 or later, or a MySQL
+    /// upstream replicated by GTID (`--require-gtid`), without which Readyset does not start.
     ///
     /// Unset (the default) acknowledges writes at once; a value of 0 does the same. A session
     /// sets its own limit with `SET readyset.wait_on_write_ms`.
