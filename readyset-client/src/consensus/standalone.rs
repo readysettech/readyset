@@ -691,6 +691,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn remove_replication_catalogs_keeps_other_catalogs() {
+        let dir = tempdir().unwrap();
+        let authority = Arc::new(
+            StandaloneAuthority::new(dir.path().to_str().unwrap(), "remove_replication_catalogs")
+                .unwrap(),
+        );
+
+        let stored = vec!["db2".to_owned(), "db3".to_owned(), "db4".to_owned()];
+        authority
+            .add_replication_catalogs(vec![], stored)
+            .await
+            .unwrap();
+        let kept = vec!["db3".to_owned()];
+        let removed = authority
+            .remove_replication_catalogs(vec!["db2".to_owned(), "db4".to_owned()])
+            .await
+            .unwrap();
+        assert_eq!(removed, kept);
+        assert_eq!(
+            authority.load_replication_catalogs().await.unwrap(),
+            Some(kept)
+        );
+    }
+
+    #[tokio::test]
     async fn schema_replication_offset_round_trip() {
         let dir = tempdir().unwrap();
         let authority = Arc::new(

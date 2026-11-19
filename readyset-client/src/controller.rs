@@ -641,6 +641,11 @@ impl ReadySetHandle {
     );
 
     simple_request!(
+        /// Stop replicating `catalogs` and drop all that Readyset holds for them
+        drop_replication_catalogs(catalogs: Vec<String>) -> ()
+    );
+
+    simple_request!(
         /// Reload the upstream and CDC server lists from the Authority after an adapter changed
         /// them
         reload_upstream_servers() -> ()

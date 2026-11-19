@@ -17,6 +17,7 @@ use postgres_protocol::escape::escape_literal;
 use sha2::{Digest, Sha256};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 use tokio::sync::Semaphore;
+use tokio_postgres::error::SqlState;
 use tracing::{debug, error, info, info_span, trace, warn, Instrument};
 use {mysql_async as mysql, tokio_postgres as pgsql};
 
@@ -161,7 +162,15 @@ pub async fn cleanup_catalog(
     let verification = ServerCertVerification::from(config).await?;
     let tls = MakeTlsConnector::new(get_tls_connector(&verification)?);
 
-    let (mut client, connection) = options.connect(tls).await?;
+    let (mut client, connection) = match options.connect(tls).await {
+        Ok(connected) => connected,
+        // A database that does not exist upstream has nothing to clean up.
+        Err(error) if error.code() == Some(&SqlState::INVALID_CATALOG_NAME) => {
+            info!(?catalog, "Skipping cleanup of database missing upstream");
+            return Ok(());
+        }
+        Err(error) => return Err(error.into()),
+    };
     let _connection_handle = tokio::spawn(connection);
 
     // Drop primary replication slot

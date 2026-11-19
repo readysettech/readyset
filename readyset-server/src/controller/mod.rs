@@ -37,8 +37,8 @@ use readyset_util::shutdown::ShutdownReceiver;
 use replication_offset::{ReplicationOffset, WritePosition};
 use replicators::write_watermark::WriteWatermark;
 use replicators::{
-    verify_replication_catalogs, verify_replication_limits, verify_replication_slot,
-    ControllerMessage,
+    cleanup_catalog, verify_replication_catalogs, verify_replication_limits,
+    verify_replication_slot, ControllerMessage,
 };
 use table_status::TableStatusState;
 use tokio::sync::mpsc::{self, Receiver, Sender, UnboundedReceiver, UnboundedSender};
@@ -315,6 +315,10 @@ pub(crate) enum AdminCommand {
     },
     ReloadUpstreamServers(tokio::sync::oneshot::Sender<ReadySetResult<()>>),
     AddReplicationCatalogs {
+        catalogs: Vec<String>,
+        response: tokio::sync::oneshot::Sender<ReadySetResult<()>>,
+    },
+    DropReplicationCatalogs {
         catalogs: Vec<String>,
         response: tokio::sync::oneshot::Sender<ReadySetResult<()>>,
     },
@@ -966,6 +970,25 @@ impl Controller {
                                     error!(%error, "Failed to persist stats in the Authority");
                                 }
                             },
+                            ControllerMessage::CatalogDropped { catalog } => {
+                                if let Some(cache_ddl) = &mut self.cache_ddl {
+                                    cache_ddl.retain(|req| req.catalog.as_ref() != Some(&catalog));
+                                }
+                                let catalog = Some(catalog);
+                                if self.snapshots_pending.remove(&catalog)
+                                    && self.snapshots_pending.is_empty()
+                                {
+                                    self.leader_ready.store(true, Ordering::Release);
+                                    self.maybe_recreate_caches().await?;
+                                }
+                                if let Err(error) = self.authority.update_persistent_stats(|stats| {
+                                    let mut stats = stats.unwrap_or_default();
+                                    stats.set_replicator_error(catalog.clone(), None);
+                                    Ok(stats)
+                                }).await {
+                                    error!(%error, "Failed to persist stats in the Authority");
+                                }
+                            },
                         },
                         _ => {
                             if self.shutdown_rx.signal_received() {
@@ -1058,6 +1081,17 @@ impl Controller {
                                         controller_tx,
                                         telemetry_sender,
                                         shutdown_rx,
+                                    )
+                                    .await
+                                });
+                            },
+                            AdminCommand::DropReplicationCatalogs { catalogs, response } => {
+                                let controller_tx = self.controller_channel.sender();
+                                Self::spawn_failover_handler(mutex, response, async move {
+                                    Self::handle_drop_replication_catalogs(
+                                        inner,
+                                        catalogs,
+                                        controller_tx,
                                     )
                                     .await
                                 });
@@ -1348,6 +1382,105 @@ impl Controller {
             shutdown_rx,
         )
         .await
+    }
+
+    /// Handle DROP DATABASES: stop the replication channels of `catalogs`, drop their relations
+    /// and caches, clean up their upstream databases, then remove them from the list in the
+    /// Authority. The list is updated last, so the statement can be run again after a failure.
+    ///
+    /// Spawned as a separate tokio task to avoid blocking the controller event loop.
+    async fn handle_drop_replication_catalogs(
+        inner: Arc<LeaderHandle>,
+        catalogs: Vec<String>,
+        controller_tx: UnboundedSender<ControllerMessage>,
+    ) -> ReadySetResult<()> {
+        let guard = inner.read().await;
+        let Some(leader) = guard.as_ref() else {
+            return Err(ReadySetError::NotLeader);
+        };
+        let config = leader.replicator_config.clone();
+        let url_channel = leader.replication_channels.get(&None);
+        let active = url_channel.and_then(|channel| channel.active_cdc_server());
+        let authority = Arc::clone(&leader.authority);
+        drop(guard);
+
+        if !config.replication_enabled {
+            return Err(ReadySetError::BadRequest("replication is disabled".into()));
+        }
+        let servers = config.cdc_servers()?;
+        for (i, catalog) in catalogs.iter().enumerate() {
+            if Some(catalog.as_str()) == servers.db_name() {
+                return Err(ReadySetError::BadRequest(format!(
+                    "{catalog} is the CDC URL's database"
+                )));
+            }
+            if !config.replication_catalogs.contains(catalog) {
+                return Err(ReadySetError::BadRequest(format!(
+                    "database {catalog} is not replicated"
+                )));
+            }
+            if catalogs[..i].contains(catalog) {
+                return Err(ReadySetError::BadRequest(format!(
+                    "database {catalog} listed more than once"
+                )));
+            }
+        }
+        let dropped: Vec<SqlIdentifier> = catalogs.iter().map(|c| c.as_str().into()).collect();
+
+        let channels = dropped.iter().cloned().map(Some).collect();
+        Self::stop_channels(Arc::clone(&inner), channels).await?;
+
+        let guard = inner.read().await;
+        let Some(leader) = guard.as_ref() else {
+            return Err(ReadySetError::NotLeader);
+        };
+        let mut writer = leader.dataflow_state_handle.write().await;
+        let mut table_statuses = HashMap::new();
+        for catalog in &dropped {
+            let writer = writer.as_mut();
+            writer.remove_catalog(catalog, &mut table_statuses).await?;
+        }
+        leader
+            .dataflow_state_handle
+            .commit(writer, &authority)
+            .await?;
+        for status in table_statuses {
+            if let Err(error) = leader.table_status_tx.send(status) {
+                warn!(%error, "Failed to notify controller of dropped table");
+            }
+        }
+        drop(guard);
+
+        // Connect to the server from which the URL database's channel replicates.
+        let server = active
+            .and_then(|active| servers.position(&active))
+            .and_then(|position| servers.get(position))
+            .unwrap_or_else(|| servers.preferred());
+        for catalog in &dropped {
+            authority
+                .remove_cache_ddl_requests_for_catalog(catalog)
+                .await?;
+            cleanup_catalog(&config, server.url(), Some(catalog.clone())).await?;
+        }
+
+        authority
+            .remove_replication_catalogs(catalogs.clone())
+            .await?;
+        let mut guard = inner.write().await;
+        let Some(leader) = guard.as_mut() else {
+            return Err(ReadySetError::NotLeader);
+        };
+        let replicated = &mut leader.replicator_config.replication_catalogs;
+        replicated.retain(|catalog| !catalogs.contains(catalog));
+        drop(guard);
+        info!(?catalogs, "Replicated databases dropped");
+
+        for catalog in dropped {
+            if let Err(error) = controller_tx.send(ControllerMessage::CatalogDropped { catalog }) {
+                warn!(%error, "Failed to notify controller of dropped database");
+            }
+        }
+        Ok(())
     }
 
     /// Handle SET REPLICATION POSITION: update the replication offsets of the tables of the
@@ -2266,6 +2399,8 @@ async fn handle_failover_request(
         }
         "/add_replication_catalogs" => bincode::deserialize(body)
             .map(|catalogs| AdminCommand::AddReplicationCatalogs { catalogs, response }),
+        "/drop_replication_catalogs" => bincode::deserialize(body)
+            .map(|catalogs| AdminCommand::DropReplicationCatalogs { catalogs, response }),
         _ => return None,
     };
 

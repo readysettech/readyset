@@ -55,6 +55,8 @@ pub enum ControllerMessage {
     EnterMaintenanceMode,
     /// The controller requested that the replicator exit maintenance mode
     ExitMaintenanceMode,
+    /// The controller stopped replicating `catalog` and dropped its relations
+    CatalogDropped { catalog: SqlIdentifier },
 }
 
 /// Event notification sent to the replicator.

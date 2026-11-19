@@ -98,8 +98,13 @@ async fn replicates_each_database() {
     shutdown_tx.shutdown().await;
 }
 
-/// Wait until `query` on `conn` reads `expected` from a deep cache.
-async fn wait_for_cache_read(conn: &Client, query: &str, expected: &str) {
+/// Wait until `query` on `conn` reads `expected` from a destination that `destination` accepts.
+async fn wait_for_read(
+    conn: &Client,
+    query: &str,
+    expected: &str,
+    destination: fn(&QueryDestination) -> bool,
+) {
     eventually!(attempts: 60, sleep: Duration::from_millis(500), run_test: {
         let value = match conn.simple_query(query).await.unwrap().into_iter().next() {
             Some(SimpleQueryMessage::Row(row)) => row.get(0).map(String::from),
@@ -107,9 +112,24 @@ async fn wait_for_cache_read(conn: &Client, query: &str, expected: &str) {
         };
         (value, psql_helpers::last_query_info(conn).await)
     }, then_assert: |(value, info)| {
-        assert_matches!(info.destination, QueryDestination::Readyset(_), "{info:?}");
+        assert!(destination(&info.destination), "{info:?}");
         assert_eq!(value.as_deref(), Some(expected));
     });
+}
+
+/// Wait until `query` on `conn` reads `expected` from a deep cache.
+async fn wait_for_cache_read(conn: &Client, query: &str, expected: &str) {
+    wait_for_read(conn, query, expected, |destination| {
+        matches!(destination, QueryDestination::Readyset(_))
+    })
+    .await
+}
+
+/// Return whether Readyset rejects a new session on `db`.
+async fn session_rejected(rs_opts: &Config, db: &str) -> bool {
+    let mut config = rs_opts.clone();
+    config.dbname(db);
+    config.connect(NoTls).await.is_err()
 }
 
 /// A name with the session's database resolves like a name without it, and a name with another
@@ -604,9 +624,7 @@ async fn adds_database_at_runtime() {
     let url_rs = connect(&rs_opts, &url_db).await;
 
     // Sessions on the other database are rejected until it is replicated.
-    let mut other_config = rs_opts.clone();
-    other_config.dbname(&other_db);
-    assert!(other_config.connect(NoTls).await.is_err());
+    assert!(session_rejected(&rs_opts, &other_db).await);
 
     // The URL's database is already replicated, and the last database does not exist.
     for database in [url_db.clone(), format!("{url_db}_missing")] {
@@ -642,6 +660,141 @@ async fn adds_database_at_runtime() {
     wait_for_cache_read(&other_rs, QUERY, "20").await;
     run_upstream(&other_db, "UPDATE t SET b = 30").await;
     wait_for_cache_read(&other_rs, QUERY, "30").await;
+
+    shutdown_tx.shutdown().await;
+}
+
+/// Return whether the controller has no table or schema replication offsets in `catalog`.
+async fn no_replication_offsets(handle: &mut Handle, catalog: &str) -> bool {
+    let offsets = handle.replication_offsets(Some(catalog.into())).await;
+    let offsets = offsets.unwrap();
+    offsets.schema.is_none() && offsets.tables.is_empty()
+}
+
+/// Return whether the controller has no table statuses in `catalog`.
+async fn no_table_statuses(handle: &mut Handle, catalog: &str) -> bool {
+    let statuses = handle.table_statuses(true).await.unwrap();
+    !statuses
+        .keys()
+        .any(|table| table.catalog.as_deref() == Some(catalog))
+}
+
+/// `ALTER READYSET DROP DATABASES` stops replicating a database and drops what Readyset holds for
+/// it, and the database is still dropped after a restart.
+#[tokio::test(flavor = "multi_thread")]
+#[tags(serial)]
+#[upstream(postgres)]
+async fn drops_database_at_runtime() {
+    readyset_tracing::init_test_logging();
+
+    let (url_db, other_db) = create_databases().await;
+    run_upstream(&other_db, "UPDATE t SET b = 2").await;
+
+    let (rs_opts, mut handle, shutdown_tx) = TestBuilder::default()
+        .recreate_database(false)
+        .replicate_db(&url_db)
+        .fallback(true)
+        .replication_catalogs(vec![other_db.clone()])
+        .migration_mode(MigrationMode::OutOfBand)
+        .migration_style(MigrationStyle::Explicit)
+        // Only sqlparser parses `DROP DATABASES`.
+        .parsing_preset(ParsingPreset::for_prod())
+        .build::<PostgreSQLAdapter>()
+        .await;
+    let url_rs = connect(&rs_opts, &url_db).await;
+    let other_rs = connect(&rs_opts, &other_db).await;
+
+    let create = "CREATE CACHE FROM SELECT b FROM t WHERE a = $1";
+    eventually!(url_rs.simple_query(create).await.is_ok());
+    eventually!(other_rs.simple_query(create).await.is_ok());
+    wait_for_cache_read(&url_rs, QUERY, "1").await;
+    wait_for_cache_read(&other_rs, QUERY, "2").await;
+
+    // The URL's database cannot be dropped, and the last database is not replicated.
+    for database in [url_db.clone(), format!("{url_db}_missing")] {
+        let drop = format!("ALTER READYSET DROP DATABASES {database}");
+        assert!(url_rs.simple_query(&drop).await.is_err(), "{drop}");
+    }
+    let both = vec![None, Some(other_db.clone())];
+    assert_eq!(channel_catalogs(&mut handle).await, both);
+    assert!(!no_replication_offsets(&mut handle, &other_db).await);
+    assert!(!no_table_statuses(&mut handle, &other_db).await);
+
+    let drop_other = format!("ALTER READYSET DROP DATABASES {other_db}");
+    url_rs.simple_query(&drop_other).await.unwrap();
+    assert_eq!(channel_catalogs(&mut handle).await, vec![None]);
+    let databases = [url_db.as_str(), other_db.as_str()];
+    assert_eq!(databases_with_slots(&databases).await, [url_db.as_str()]);
+    assert!(no_replication_offsets(&mut handle, &other_db).await);
+    eventually!(no_table_statuses(&mut handle, &other_db).await);
+
+    // The open session on the dropped database reads from the upstream, and new sessions on it
+    // are rejected.
+    run_upstream(&other_db, "UPDATE t SET b = 20").await;
+    wait_for_read(&other_rs, QUERY, "20", |destination| {
+        matches!(destination, QueryDestination::Upstream)
+    })
+    .await;
+    assert!(session_rejected(&rs_opts, &other_db).await);
+
+    // The cache on the URL's database still replicates.
+    run_upstream(&url_db, "UPDATE t SET b = 10").await;
+    wait_for_cache_read(&url_rs, QUERY, "10").await;
+
+    drop((url_rs, other_rs));
+    let (rs_opts, mut handle, shutdown_tx) = shutdown_tx.restart(handle).await;
+    assert_eq!(channel_catalogs(&mut handle).await, vec![None]);
+    assert!(no_replication_offsets(&mut handle, &other_db).await);
+    assert!(session_rejected(&rs_opts, &other_db).await);
+    let url_rs = connect(&rs_opts, &url_db).await;
+    wait_for_cache_read(&url_rs, QUERY, "10").await;
+
+    // The dropped database can be added again.
+    let add = format!("ALTER READYSET ADD DATABASES {other_db}");
+    url_rs.simple_query(&add).await.unwrap();
+    let other_rs = connect(&rs_opts, &other_db).await;
+    eventually!(attempts: 60, sleep: Duration::from_millis(500), {
+        other_rs.simple_query(create).await.is_ok()
+    });
+    wait_for_cache_read(&other_rs, QUERY, "20").await;
+
+    shutdown_tx.shutdown().await;
+}
+
+/// `ALTER READYSET DROP DATABASES` drops a database that no longer exists on the upstream.
+#[tokio::test(flavor = "multi_thread")]
+#[tags(serial)]
+#[upstream(postgres)]
+async fn drops_database_missing_upstream() {
+    readyset_tracing::init_test_logging();
+
+    let (url_db, other_db) = create_databases().await;
+
+    let (rs_opts, mut handle, shutdown_tx) = TestBuilder::default()
+        .recreate_database(false)
+        .replicate_db(&url_db)
+        .fallback(true)
+        .replication_catalogs(vec![other_db.clone()])
+        // Only sqlparser parses `FOR CHANNEL` and `DROP DATABASES`.
+        .parsing_preset(ParsingPreset::for_prod())
+        .build::<PostgreSQLAdapter>()
+        .await;
+    let rs = connect(&rs_opts, &url_db).await;
+    eventually!(run_test: { status_value(&rs, "Status").await }, then_assert: |status| {
+        assert_eq!(status.as_deref(), Some("Online"));
+    });
+
+    // The upstream drops a database only when its replication slot is inactive.
+    let stop = format!("ALTER READYSET STOP REPLICATION FOR CHANNEL '{other_db}'");
+    rs.simple_query(&stop).await.unwrap();
+    wait_for_slot(&other_db, false).await;
+    run_upstream(&url_db, &format!("DROP DATABASE {other_db} WITH (FORCE)")).await;
+
+    let drop_other = format!("ALTER READYSET DROP DATABASES {other_db}");
+    rs.simple_query(&drop_other).await.unwrap();
+    assert_eq!(channel_catalogs(&mut handle).await, vec![None]);
+    assert!(session_rejected(&rs_opts, &other_db).await);
+    wait_for_cache_read(&rs, QUERY, "1").await;
 
     shutdown_tx.shutdown().await;
 }

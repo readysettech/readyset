@@ -351,6 +351,21 @@ pub trait AuthorityControl: Send + Sync {
         Ok(removed.load(Ordering::Relaxed))
     }
 
+    /// Remove the stored cache ddl requests in `catalog`.
+    async fn remove_cache_ddl_requests_for_catalog(
+        &self,
+        catalog: &SqlIdentifier,
+    ) -> ReadySetResult<()> {
+        let catalog = Some(catalog.clone());
+        modify_cache_ddl_requests(self, move |stmts| {
+            stmts.retain(|stmt| {
+                !serde_json::from_str::<CacheDDLRequest>(stmt)
+                    .is_ok_and(|req| req.catalog == catalog)
+            });
+        })
+        .await
+    }
+
     /// Removes all stored cache ddl requests
     async fn remove_all_cache_ddl_requests(&self) -> ReadySetResult<()> {
         modify_cache_ddl_requests(self, move |stmts| {
@@ -538,6 +553,23 @@ pub trait AuthorityControl: Send + Sync {
                     ));
                 }
                 list.extend(catalogs.iter().cloned());
+                Ok(list)
+            },
+        )
+        .await?
+    }
+
+    /// Remove `catalogs` from the catalogs replicated in addition to the URL's catalog, returning
+    /// the new list.
+    async fn remove_replication_catalogs(
+        &self,
+        catalogs: Vec<String>,
+    ) -> ReadySetResult<Vec<String>> {
+        self.read_modify_write::<_, Vec<String>, ReadySetError>(
+            REPLICATION_CATALOGS_PATH,
+            move |stored| {
+                let mut list = stored.unwrap_or_default();
+                list.retain(|catalog| !catalogs.contains(catalog));
                 Ok(list)
             },
         )
@@ -891,6 +923,30 @@ mod cache_ddl_tests {
             .unwrap();
         assert!(removed);
         assert!(authority.cache_ddl_requests().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn remove_cache_ddl_requests_for_catalog_keeps_other_catalogs() {
+        let authority = LocalAuthority::new();
+        let url_catalog = req("CREATE CACHE foo FROM SELECT 1", Some("foo"));
+        let mut kept = req("CREATE CACHE bar FROM SELECT 1", Some("bar"));
+        kept.catalog = Some("db2".into());
+        let mut dropped = req("CREATE CACHE baz FROM SELECT 1", Some("baz"));
+        dropped.catalog = Some("db3".into());
+        for request in [&url_catalog, &kept, &dropped] {
+            authority
+                .add_cache_ddl_request(request.clone())
+                .await
+                .unwrap();
+        }
+        authority
+            .remove_cache_ddl_requests_for_catalog(&"db3".into())
+            .await
+            .unwrap();
+        assert_eq!(
+            authority.cache_ddl_requests().await.unwrap(),
+            vec![url_catalog, kept]
+        );
     }
 
     #[tokio::test]

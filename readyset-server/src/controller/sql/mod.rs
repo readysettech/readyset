@@ -790,6 +790,7 @@ impl SqlIncorporator {
 
         let expression = RecipeExpr::Cache {
             name: name.clone(),
+            catalog,
             statement: stmt,
             trx_cache_policy,
             cache_type: Some(CacheType::Deep),
@@ -940,6 +941,24 @@ impl SqlIncorporator {
                     .map(|relation| &relation.name),
             )
             .filter(|name| name.schema.as_ref() == Some(schema))
+            .cloned()
+            .collect()
+    }
+
+    /// Return the caches, views, tables, non-replicated relations and custom types recorded in
+    /// `catalog`, with dependents before the relations they depend on.
+    fn relations_in_catalog(&self, catalog: &SqlIdentifier) -> Vec<Relation> {
+        let non_replicated = self.non_replicated_relations().iter();
+        let relations = self
+            .views
+            .keys()
+            .chain(self.registry.table_names())
+            .chain(non_replicated.map(|relation| &relation.name))
+            .chain(self.custom_types.keys())
+            .filter(|name| name.catalog.as_ref() == Some(catalog));
+        self.registry
+            .cache_names_in_catalog(catalog)
+            .chain(relations)
             .cloned()
             .collect()
     }

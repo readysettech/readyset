@@ -125,7 +125,7 @@ pub struct Leader {
     /// The currently known state for all tables.
     table_statuses: TableStatusState,
     /// Any TableStatus updates sent here will update this controller's state machine.
-    table_status_tx: UnboundedSender<(Relation, TableStatus)>,
+    pub(super) table_status_tx: UnboundedSender<(Relation, TableStatus)>,
     /// The running replication task of each replicated catalog. Empty while replication is
     /// stopped or disabled.
     pub(super) replication_channels: BTreeMap<Option<SqlIdentifier>, ReplicationChannel>,

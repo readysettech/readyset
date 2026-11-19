@@ -2056,8 +2056,9 @@ where
                 let databases = &stmt.databases;
                 connectors.noria.add_replication_catalogs(databases).await
             }
-            SqlQuery::AlterReadySet(AlterReadysetStatement::DropDatabases(_)) => {
-                unsupported!("ALTER READYSET DROP DATABASES")
+            SqlQuery::AlterReadySet(AlterReadysetStatement::DropDatabases(stmt)) => {
+                let databases = &stmt.databases;
+                connectors.noria.drop_replication_catalogs(databases).await
             }
             SqlQuery::AlterReadySet(AlterReadysetStatement::EnterMaintenanceMode) => {
                 connectors.noria.enter_maintenance_mode().await

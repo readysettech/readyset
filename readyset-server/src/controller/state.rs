@@ -318,6 +318,7 @@ impl DfState {
                     match query {
                         RecipeExpr::Cache {
                             name,
+                            catalog: _,
                             statement,
                             trx_cache_policy,
                             cache_type,
@@ -1700,6 +1701,28 @@ impl DfState {
         .await
     }
 
+    /// Drop the caches, views, tables and custom types in `catalog`, and its schema replication
+    /// offset. Record the status of the dropped relations in `table_statuses`.
+    pub(super) async fn remove_catalog(
+        &mut self,
+        catalog: &SqlIdentifier,
+        table_statuses: &mut HashMap<Relation, TableStatus>,
+    ) -> ReadySetResult<()> {
+        let relations = self.recipe.relations_in_catalog(catalog);
+        if !relations.is_empty() {
+            let changes = relations.into_iter().map(|name| Change::Drop {
+                name,
+                if_exists: true,
+            });
+            let changes = changes.collect::<Vec<_>>();
+            let changelist = ChangeList::from_changes(changes, Dialect::DEFAULT_POSTGRESQL);
+            self.extend_recipe(changelist.into(), false, Some(table_statuses))
+                .await?;
+        }
+        self.set_schema_replication_offset(Some(catalog.clone()), None);
+        Ok(())
+    }
+
     /// Reset the dataflow state to empty, removing all base tables, caches, views, and domain
     /// state. Preserves configuration (dialect, sql/mir config, persistence, etc.).
     ///
@@ -2229,9 +2252,13 @@ impl DfStateHandle {
         writer: DfStateWriter<'_>,
         authority: &Arc<Authority>,
     ) -> ReadySetResult<()> {
-        let previous_generation = {
+        let (previous_generation, had_catalog_offsets) = {
             let guard = self.reader.read().await;
-            guard.state.schema_generation()
+            let mut catalogs = guard.state.schema_replication_offsets.keys();
+            (
+                guard.state.schema_generation(),
+                catalogs.any(Option::is_some),
+            )
         };
         let new_state = &writer.state;
 
@@ -2296,7 +2323,7 @@ impl DfStateHandle {
                 .iter()
                 .filter_map(|(catalog, offset)| Some((catalog.clone()?, offset.clone())))
                 .collect();
-            if !catalog_offsets.is_empty() {
+            if !catalog_offsets.is_empty() || had_catalog_offsets {
                 if let Err(error) = authority
                     .overwrite_catalog_schema_replication_offsets(catalog_offsets)
                     .await
