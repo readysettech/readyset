@@ -2052,8 +2052,9 @@ where
                 let mut tables = stmt.tables.clone();
                 connectors.noria.add_filter_tables(&mut tables).await
             }
-            SqlQuery::AlterReadySet(AlterReadysetStatement::AddDatabases(_)) => {
-                unsupported!("ALTER READYSET ADD DATABASES")
+            SqlQuery::AlterReadySet(AlterReadysetStatement::AddDatabases(stmt)) => {
+                let databases = &stmt.databases;
+                connectors.noria.add_replication_catalogs(databases).await
             }
             SqlQuery::AlterReadySet(AlterReadysetStatement::EnterMaintenanceMode) => {
                 connectors.noria.enter_maintenance_mode().await

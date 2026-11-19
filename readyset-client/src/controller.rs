@@ -636,6 +636,11 @@ impl ReadySetHandle {
     );
 
     simple_request!(
+        /// Start replicating `catalogs` in addition to the catalogs already replicated
+        add_replication_catalogs(catalogs: Vec<String>) -> ()
+    );
+
+    simple_request!(
         /// Reload the upstream and CDC server lists from the Authority after an adapter changed
         /// them
         reload_upstream_servers() -> ()

@@ -10,7 +10,7 @@ use readyset_server::Handle;
 use readyset_sql_parsing::ParsingPreset;
 use readyset_util::eventually;
 use test_utils::{tags, upstream};
-use tokio_postgres::{Client, Config, SimpleQueryMessage};
+use tokio_postgres::{Client, Config, NoTls, SimpleQueryMessage};
 
 /// Create table `t` in `db` on the upstream.
 async fn create_table(db: &str) {
@@ -576,6 +576,72 @@ async fn stops_and_starts_each_channel() {
     assert_eq!(channel_status(&rs, &other_db).await, "Running");
     wait_for_slot(&url_db, true).await;
     wait_for_slot(&other_db, true).await;
+
+    shutdown_tx.shutdown().await;
+}
+
+/// `ALTER READYSET ADD DATABASES` starts replicating a database, and the database is still
+/// replicated after a restart.
+#[tokio::test(flavor = "multi_thread")]
+#[tags(serial)]
+#[upstream(postgres)]
+async fn adds_database_at_runtime() {
+    readyset_tracing::init_test_logging();
+
+    let (url_db, other_db) = create_databases().await;
+    run_upstream(&other_db, "UPDATE t SET b = 2").await;
+
+    let (rs_opts, mut handle, shutdown_tx) = TestBuilder::default()
+        .recreate_database(false)
+        .replicate_db(&url_db)
+        .fallback(true)
+        .migration_mode(MigrationMode::OutOfBand)
+        .migration_style(MigrationStyle::Explicit)
+        // Only sqlparser parses `ADD DATABASES`.
+        .parsing_preset(ParsingPreset::for_prod())
+        .build::<PostgreSQLAdapter>()
+        .await;
+    let url_rs = connect(&rs_opts, &url_db).await;
+
+    // Sessions on the other database are rejected until it is replicated.
+    let mut other_config = rs_opts.clone();
+    other_config.dbname(&other_db);
+    assert!(other_config.connect(NoTls).await.is_err());
+
+    // The URL's database is already replicated, and the last database does not exist.
+    for database in [url_db.clone(), format!("{url_db}_missing")] {
+        let add = format!("ALTER READYSET ADD DATABASES {database}");
+        assert!(url_rs.simple_query(&add).await.is_err(), "{add}");
+    }
+    assert_eq!(channel_catalogs(&mut handle).await, vec![None]);
+
+    let add = format!("ALTER READYSET ADD DATABASES {other_db}");
+    url_rs.simple_query(&add).await.unwrap();
+    let expected = vec![None, Some(other_db.clone())];
+    assert_eq!(channel_catalogs(&mut handle).await, expected);
+    assert!(url_rs.simple_query(&add).await.is_err());
+
+    let other_rs = connect(&rs_opts, &other_db).await;
+    let create = "CREATE CACHE FROM SELECT b FROM t WHERE a = $1";
+    eventually!(url_rs.simple_query(create).await.is_ok());
+    eventually!(attempts: 60, sleep: Duration::from_millis(500), {
+        other_rs.simple_query(create).await.is_ok()
+    });
+    wait_for_cache_read(&url_rs, QUERY, "1").await;
+    wait_for_cache_read(&other_rs, QUERY, "2").await;
+    run_upstream(&other_db, "UPDATE t SET b = 20").await;
+    wait_for_cache_read(&other_rs, QUERY, "20").await;
+    let mut databases = [url_db.as_str(), other_db.as_str()];
+    databases.sort();
+    assert_eq!(databases_with_slots(&databases).await, databases);
+
+    drop((url_rs, other_rs));
+    let (rs_opts, mut handle, shutdown_tx) = shutdown_tx.restart(handle).await;
+    assert_eq!(channel_catalogs(&mut handle).await, expected);
+    let other_rs = connect(&rs_opts, &other_db).await;
+    wait_for_cache_read(&other_rs, QUERY, "20").await;
+    run_upstream(&other_db, "UPDATE t SET b = 30").await;
+    wait_for_cache_read(&other_rs, QUERY, "30").await;
 
     shutdown_tx.shutdown().await;
 }

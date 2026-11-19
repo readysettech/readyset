@@ -1125,6 +1125,15 @@ impl NoriaConnector {
         Ok(QueryResult::Empty)
     }
 
+    pub(crate) async fn add_replication_catalogs(
+        &mut self,
+        catalogs: &[SqlIdentifier],
+    ) -> ReadySetResult<QueryResult<'static>> {
+        let catalogs = catalogs.iter().map(|catalog| catalog.to_string()).collect();
+        self.inner.noria.add_replication_catalogs(catalogs).await?;
+        Ok(QueryResult::Empty)
+    }
+
     pub(crate) async fn reload_upstream_servers(&mut self) -> ReadySetResult<()> {
         self.inner.noria.reload_upstream_servers().await
     }

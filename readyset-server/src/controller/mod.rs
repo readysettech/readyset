@@ -36,7 +36,10 @@ use readyset_util::select;
 use readyset_util::shutdown::ShutdownReceiver;
 use replication_offset::{ReplicationOffset, WritePosition};
 use replicators::write_watermark::WriteWatermark;
-use replicators::ControllerMessage;
+use replicators::{
+    verify_replication_catalogs, verify_replication_limits, verify_replication_slot,
+    ControllerMessage,
+};
 use table_status::TableStatusState;
 use tokio::sync::mpsc::{self, Receiver, Sender, UnboundedReceiver, UnboundedSender};
 use tokio::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
@@ -311,6 +314,10 @@ pub(crate) enum AdminCommand {
         response: tokio::sync::oneshot::Sender<ReadySetResult<()>>,
     },
     ReloadUpstreamServers(tokio::sync::oneshot::Sender<ReadySetResult<()>>),
+    AddReplicationCatalogs {
+        catalogs: Vec<String>,
+        response: tokio::sync::oneshot::Sender<ReadySetResult<()>>,
+    },
 }
 
 /// Channel for adapter/HTTP → controller commands (failover, admin operations).
@@ -1040,6 +1047,21 @@ impl Controller {
                                     .await
                                 });
                             },
+                            AdminCommand::AddReplicationCatalogs { catalogs, response } => {
+                                let controller_tx = self.controller_channel.sender();
+                                let telemetry_sender = self.telemetry_sender.clone();
+                                let shutdown_rx = self.shutdown_rx.clone();
+                                Self::spawn_failover_handler(mutex, response, async move {
+                                    Self::handle_add_replication_catalogs(
+                                        inner,
+                                        catalogs,
+                                        controller_tx,
+                                        telemetry_sender,
+                                        shutdown_rx,
+                                    )
+                                    .await
+                                });
+                            },
                         }
                     }
                 }
@@ -1241,6 +1263,91 @@ impl Controller {
             leader.replication_channels.insert(catalog, channel);
         }
         Ok(())
+    }
+
+    /// Handle ADD DATABASES: check the new catalogs without a lock, add them to the list in the
+    /// Authority, then start their replication channels, which snapshot them.
+    ///
+    /// Spawned as a separate tokio task to avoid blocking the controller event loop.
+    async fn handle_add_replication_catalogs(
+        inner: Arc<LeaderHandle>,
+        catalogs: Vec<String>,
+        controller_tx: UnboundedSender<ControllerMessage>,
+        telemetry_sender: TelemetrySender,
+        shutdown_rx: ShutdownReceiver,
+    ) -> ReadySetResult<()> {
+        let guard = inner.read().await;
+        let Some(leader) = guard.as_ref() else {
+            return Err(ReadySetError::NotLeader);
+        };
+        let mut config = leader.replicator_config.clone();
+        let url_channel = leader.replication_channels.get(&None);
+        let active = url_channel.and_then(|channel| channel.active_cdc_server());
+        let authority = Arc::clone(&leader.authority);
+        drop(guard);
+
+        if !config.replication_enabled {
+            return Err(ReadySetError::BadRequest("replication is disabled".into()));
+        }
+        let expected = config.replication_catalogs.clone();
+        if let Some(catalog) = catalogs.iter().find(|catalog| expected.contains(catalog)) {
+            return Err(ReadySetError::BadRequest(format!(
+                "database {catalog} is already replicated"
+            )));
+        }
+        config.replication_catalogs.extend(catalogs.iter().cloned());
+        verify_replication_catalogs(&config)?;
+
+        // Connect to the server from which the URL database's channel replicates.
+        let servers = config.cdc_servers()?;
+        let server = active
+            .and_then(|active| servers.position(&active))
+            .and_then(|position| servers.get(position))
+            .unwrap_or_else(|| servers.preferred());
+        let verification = ServerCertVerification::from(&config).await?;
+        for (i, catalog) in catalogs.iter().enumerate() {
+            let mut url = server.url().clone();
+            url.set_db_name(catalog.clone());
+            let mut conn = url
+                .connect_bounded(&verification, config.upstream_connect_timeout)
+                .await
+                .map_err(|e| {
+                    ReadySetError::BadRequest(format!("cannot connect to database {catalog}: {e}"))
+                })?;
+            let catalog = SqlIdentifier::from(catalog.as_str());
+            verify_replication_slot(&mut conn, &config, Some(&catalog)).await?;
+            if i == 0 {
+                verify_replication_limits(&mut conn, &config, &config.replication_catalogs).await?;
+            }
+        }
+
+        authority
+            .add_replication_catalogs(expected, catalogs.clone())
+            .await?;
+        let mut guard = inner.write().await;
+        let Some(leader) = guard.as_mut() else {
+            return Err(ReadySetError::NotLeader);
+        };
+        let replicated = &mut leader.replicator_config.replication_catalogs;
+        replicated.extend(catalogs.iter().cloned());
+        drop(guard);
+        info!(?catalogs, "Replicated databases added");
+
+        let catalogs: Vec<Option<SqlIdentifier>> =
+            catalogs.iter().map(|c| Some(c.as_str().into())).collect();
+        // The leader refuses new caches until the snapshots of the new catalogs end.
+        for catalog in &catalogs {
+            let catalog = catalog.clone();
+            let _ = controller_tx.send(ControllerMessage::SnapshotStarting { catalog });
+        }
+        Self::start_channels(
+            inner,
+            catalogs,
+            controller_tx,
+            telemetry_sender,
+            shutdown_rx,
+        )
+        .await
     }
 
     /// Handle SET REPLICATION POSITION: update the replication offsets of the tables of the
@@ -2157,6 +2264,8 @@ async fn handle_failover_request(
         "/change_cdc_url" => {
             bincode::deserialize(body).map(|url| AdminCommand::ChangeCdcUrl { url, response })
         }
+        "/add_replication_catalogs" => bincode::deserialize(body)
+            .map(|catalogs| AdminCommand::AddReplicationCatalogs { catalogs, response }),
         _ => return None,
     };
 

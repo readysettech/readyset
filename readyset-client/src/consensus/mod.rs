@@ -516,6 +516,32 @@ pub trait AuthorityControl: Send + Sync {
         .await?
     }
 
+    /// Add `catalogs` to the catalogs replicated in addition to the URL's catalog, returning the
+    /// new list. The stored list must still match `expected`, which also seeds the key when it is
+    /// absent.
+    async fn add_replication_catalogs(
+        &self,
+        expected: Vec<String>,
+        catalogs: Vec<String>,
+    ) -> ReadySetResult<Vec<String>> {
+        self.read_modify_write::<_, Vec<String>, ReadySetError>(
+            REPLICATION_CATALOGS_PATH,
+            move |stored| {
+                let mut list = stored.unwrap_or_else(|| expected.clone());
+                if list != expected {
+                    return Err(ReadySetError::BadRequest(
+                        "replicated database list changed while this statement was validating; \
+                         retry the statement"
+                            .into(),
+                    ));
+                }
+                list.extend(catalogs.iter().cloned());
+                Ok(list)
+            },
+        )
+        .await?
+    }
+
     /// Returns the persisted schema catalog: one entry per relation or type Readyset has
     /// accepted from upstream. At controller startup, these are re-parsed and replayed to
     /// rebuild the in-memory schema registry.

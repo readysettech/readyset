@@ -657,6 +657,40 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn add_replication_catalogs_checks_expected_list() {
+        let dir = tempdir().unwrap();
+        let authority = Arc::new(
+            StandaloneAuthority::new(dir.path().to_str().unwrap(), "add_replication_catalogs")
+                .unwrap(),
+        );
+
+        let first = vec!["db2".to_owned()];
+        let added = authority
+            .add_replication_catalogs(vec![], first.clone())
+            .await
+            .unwrap();
+        assert_eq!(added, first);
+
+        // The stored list is no longer empty.
+        let err = authority
+            .add_replication_catalogs(vec![], vec!["db3".to_owned()])
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("changed"), "{err}");
+
+        let both = vec!["db2".to_owned(), "db3".to_owned()];
+        let added = authority
+            .add_replication_catalogs(first, vec!["db3".to_owned()])
+            .await
+            .unwrap();
+        assert_eq!(added, both);
+        assert_eq!(
+            authority.load_replication_catalogs().await.unwrap(),
+            Some(both)
+        );
+    }
+
+    #[tokio::test]
     async fn schema_replication_offset_round_trip() {
         let dir = tempdir().unwrap();
         let authority = Arc::new(
