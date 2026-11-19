@@ -149,6 +149,15 @@ where
             return Self::query_fallback(connectors.upstream.as_mut(), original_query, event, None)
                 .await;
         }
+        let query_id = || QueryId::from(&view_request).to_string();
+        if let Some(reason) = (state.write_tracker)
+            .wait_for_read_fence(state.write_acks.get(), query_id)
+            .await
+        {
+            state.pending_proxy_reason = Some(reason);
+            return Self::query_fallback(connectors.upstream.as_mut(), original_query, event, None)
+                .await;
+        }
 
         event.destination = Some(QueryDestination::Readyset(None));
         // A cache created from a read names no AUTOPARAM option of its own, so it parameterizes

@@ -127,16 +127,60 @@ pub enum UpstreamSetRewrite {
 /// for the replicator, in milliseconds.
 pub const WAIT_ON_WRITE_SETTING: &str = "readyset.wait_on_write_ms";
 
-/// A change to how long a session holds its committed writes for the replicator.
+/// Name of the session setting that changes how long the session's next read from a deep cache
+/// waits for the replicator to apply the session's committed writes, in milliseconds. A `SET` of
+/// it or of [`WAIT_ON_WRITE_SETTING`] replaces the other.
+pub const WAIT_ON_READ_SETTING: &str = "readyset.wait_on_read_ms";
+
+/// What waits for the replicator to apply a committed write.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum WaitOnWrite {
-    /// The limit the deployment was started with.
-    Default,
-    /// At most this long. Zero acknowledges writes at once.
-    Limit(Duration),
+pub enum WaitOn {
+    /// The reply to the write.
+    Write,
+    /// The session's next read from a deep cache.
+    Read,
 }
 
-/// A `SET` of [`WAIT_ON_WRITE_SETTING`].
+impl WaitOn {
+    /// What the session setting `name` makes wait, if it is one of them.
+    fn of_setting(name: &str) -> Option<Self> {
+        if name.eq_ignore_ascii_case(WAIT_ON_WRITE_SETTING) {
+            Some(Self::Write)
+        } else if name.eq_ignore_ascii_case(WAIT_ON_READ_SETTING) {
+            Some(Self::Read)
+        } else {
+            None
+        }
+    }
+}
+
+/// How a session waits for the replicator to apply a committed write.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Hold {
+    /// The longest wait.
+    pub limit: Duration,
+    /// What waits.
+    pub on: WaitOn,
+}
+
+impl Hold {
+    /// A wait of at most `millis` milliseconds on `on`, or `None` for 0, which waits for nothing.
+    pub fn from_millis(millis: u64, on: WaitOn) -> Option<Self> {
+        let limit = Duration::from_millis(millis);
+        (millis > 0).then_some(Self { limit, on })
+    }
+}
+
+/// A change to how a session waits for the replicator to apply its committed writes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WaitOnWrite {
+    /// The wait the deployment was started with.
+    Default,
+    /// This wait, or none.
+    Limit(Option<Hold>),
+}
+
+/// A `SET` of [`WAIT_ON_WRITE_SETTING`] or [`WAIT_ON_READ_SETTING`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WaitOnWriteSet {
     pub wait: WaitOnWrite,
@@ -145,30 +189,29 @@ pub struct WaitOnWriteSet {
     pub local: bool,
 }
 
-/// Splits the assignment of [`WAIT_ON_WRITE_SETTING`] out of `set`, which Readyset handles
-/// itself for every upstream. Returns `None` when `set` does not assign it, and otherwise the
-/// change, `None` for a value that is not a whole number of milliseconds, with the rest of `set`
-/// for the upstream, if any.
+/// Splits the assignments of [`WAIT_ON_WRITE_SETTING`] and [`WAIT_ON_READ_SETTING`] out of
+/// `set`, which Readyset handles itself for every upstream. Returns `None` when `set` assigns
+/// neither, and otherwise the change the last of them makes, `None` for a value that is not a
+/// whole number of milliseconds, with the rest of `set` for the upstream, if any.
 pub(crate) fn split_wait_on_write(
     set: &SetStatement,
 ) -> Option<(Option<WaitOnWriteSet>, Option<SetStatement>)> {
     match set {
-        SetStatement::PostgresParameter(SetPostgresParameter { scope, name, value })
-            if name.eq_ignore_ascii_case(WAIT_ON_WRITE_SETTING) =>
-        {
+        SetStatement::PostgresParameter(SetPostgresParameter { scope, name, value }) => {
+            let on = WaitOn::of_setting(name)?;
             let local = *scope == Some(PostgresParameterScope::Local);
-            let change = postgres_wait_on_write(value).map(|wait| WaitOnWriteSet { wait, local });
+            let change =
+                postgres_wait_on_write(value, on).map(|wait| WaitOnWriteSet { wait, local });
             Some((change, None))
         }
         SetStatement::Variable(SetVariables { variables }) => {
-            let is_setting = |(var, _): &&(Variable, Expr)| {
-                (var.as_non_user_var())
-                    .is_some_and(|name| name.eq_ignore_ascii_case(WAIT_ON_WRITE_SETTING))
-            };
+            let setting = |var: &Variable| var.as_non_user_var().and_then(WaitOn::of_setting);
+            let is_setting = |(var, _): &&(Variable, Expr)| setting(var).is_some();
             let (var, value) = variables.iter().rfind(is_setting)?;
-            // A MySQL `SET LOCAL` is a session change. The setting has no global value.
+            let on = setting(var)?;
+            // A MySQL `SET LOCAL` is a session change. The settings have no global value.
             let change = (var.scope != VariableScope::Global)
-                .then(|| mysql_wait_on_write(value))
+                .then(|| mysql_wait_on_write(value, on))
                 .flatten()
                 .map(|wait| WaitOnWriteSet { wait, local: false });
             let rest: Vec<_> = variables
@@ -184,29 +227,29 @@ pub(crate) fn split_wait_on_write(
     }
 }
 
-/// The change a Postgres `value` makes to the write hold limit.
-fn postgres_wait_on_write(value: &SetPostgresParameterValue) -> Option<WaitOnWrite> {
+/// The change a Postgres `value` of the setting for `on` makes to the session's wait.
+fn postgres_wait_on_write(value: &SetPostgresParameterValue, on: WaitOn) -> Option<WaitOnWrite> {
     match value {
         SetPostgresParameterValue::Default => Some(WaitOnWrite::Default),
         SetPostgresParameterValue::Value(PostgresParameterValue::Single(
             PostgresParameterValueInner::Literal(literal),
-        )) => literal_wait_on_write(literal),
+        )) => literal_wait_on_write(literal, on),
         _ => None,
     }
 }
 
-/// The change a MySQL `value` makes to the write hold limit.
-fn mysql_wait_on_write(value: &Expr) -> Option<WaitOnWrite> {
+/// The change a MySQL `value` of the setting for `on` makes to the session's wait.
+fn mysql_wait_on_write(value: &Expr, on: WaitOn) -> Option<WaitOnWrite> {
     match value {
         Expr::Column(Column { name, table: None }) if name.eq_ignore_ascii_case("default") => {
             Some(WaitOnWrite::Default)
         }
-        Expr::Literal(literal) => literal_wait_on_write(literal),
+        Expr::Literal(literal) => literal_wait_on_write(literal, on),
         _ => None,
     }
 }
 
-fn literal_wait_on_write(literal: &Literal) -> Option<WaitOnWrite> {
+fn literal_wait_on_write(literal: &Literal, on: WaitOn) -> Option<WaitOnWrite> {
     let millis = match literal {
         Literal::Integer(millis) => u64::try_from(*millis).ok()?,
         Literal::UnsignedInteger(millis) => *millis,
@@ -214,7 +257,7 @@ fn literal_wait_on_write(literal: &Literal) -> Option<WaitOnWrite> {
         Literal::String(text) => text.parse().ok()?,
         _ => return None,
     };
-    Some(WaitOnWrite::Limit(Duration::from_millis(millis)))
+    Some(WaitOnWrite::Limit(Hold::from_millis(millis, on)))
 }
 
 /// How we should be handling a SQL `SET` statement.
@@ -248,8 +291,8 @@ pub struct SetBehavior {
     /// `Some(tz)` means change to the given timezone.
     /// `None` means no change (this SET didn't touch time_zone).
     pub set_timezone: Option<SessionTimezone>,
-    /// This `SET` statement changes how long the session holds its committed writes for the
-    /// replicator.
+    /// This `SET` statement changes how long the session waits for the replicator to apply its
+    /// committed writes.
     pub set_wait_on_write: Option<WaitOnWriteSet>,
 }
 
@@ -486,7 +529,11 @@ mod tests {
     fn split_wait_on_write_reads_both_dialects() {
         use readyset_sql::Dialect::{MySQL, PostgreSQL};
         let limit = |millis, local| WaitOnWriteSet {
-            wait: WaitOnWrite::Limit(Duration::from_millis(millis)),
+            wait: WaitOnWrite::Limit(Hold::from_millis(millis, WaitOn::Write)),
+            local,
+        };
+        let read = |millis, local| WaitOnWriteSet {
+            wait: WaitOnWrite::Limit(Hold::from_millis(millis, WaitOn::Read)),
             local,
         };
         let default = WaitOnWriteSet {
@@ -530,6 +577,31 @@ mod tests {
                 limit(0, false),
             ),
             (MySQL, "SET readyset.wait_on_write_ms = DEFAULT", default),
+            (
+                PostgreSQL,
+                "SET LOCAL readyset.wait_on_read_ms = 500",
+                read(500, true),
+            ),
+            (
+                PostgreSQL,
+                "SET readyset.wait_on_read_ms TO DEFAULT",
+                default,
+            ),
+            (
+                MySQL,
+                "SET readyset.wait_on_read_ms = 500",
+                read(500, false),
+            ),
+            (
+                MySQL,
+                "SET readyset.wait_on_read_ms = 500, readyset.wait_on_write_ms = 0",
+                limit(0, false),
+            ),
+            (
+                MySQL,
+                "SET readyset.wait_on_write_ms = 0, readyset.wait_on_read_ms = 500",
+                read(500, false),
+            ),
         ] {
             assert_eq!(split(dialect, sql), (Some(change), None), "{sql}");
         }
@@ -544,6 +616,8 @@ mod tests {
             (PostgreSQL, "SET readyset.wait_on_write_ms = 1.5"),
             (MySQL, "SET GLOBAL readyset.wait_on_write_ms = 500"),
             (MySQL, "SET readyset.wait_on_write_ms = 'soon'"),
+            (PostgreSQL, "SET readyset.wait_on_read_ms = -1"),
+            (MySQL, "SET GLOBAL readyset.wait_on_read_ms = 500"),
         ] {
             assert_eq!(split(dialect, sql), (None, None), "{sql}");
         }

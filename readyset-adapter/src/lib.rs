@@ -41,8 +41,8 @@ pub use crate::backend::{
     recreate_shallow_caches,
 };
 pub use crate::query_handler::{
-    QueryHandler, SessionTimezone, SetBehavior, UpstreamSetRewrite, WAIT_ON_WRITE_SETTING,
-    WaitOnWrite, WaitOnWriteSet, parse_timezone,
+    Hold, QueryHandler, SessionTimezone, SetBehavior, UpstreamSetRewrite, WAIT_ON_READ_SETTING,
+    WAIT_ON_WRITE_SETTING, WaitOn, WaitOnWrite, WaitOnWriteSet, parse_timezone,
 };
 pub use crate::status_reporter::{ReadySetStatus, ReadySetStatusReporter};
 pub use crate::upstream_database::{

@@ -1,10 +1,13 @@
 //! E2E tests for `--wait-on-write-ms` and the `readyset.wait_on_write_ms` session setting: the
 //! reply to a committed write is held until the replicator has applied that write. Postgres
-//! writes wait on a write marker, and MySQL writes on their own transaction's GTID.
+//! writes wait on a write marker, and MySQL writes on their own transaction's GTID. With
+//! `--wait-on-read-ms` and `readyset.wait_on_read_ms`, the session's next read from a deep cache
+//! waits instead.
 use std::time::{Duration, Instant};
 
 use mysql_async::prelude::Queryable;
-use readyset_adapter::backend::{BackendBuilder, QueryInfo, UnsupportedSetMode};
+use readyset_adapter::backend::{BackendBuilder, MigrationMode, QueryInfo, UnsupportedSetMode};
+use readyset_adapter::{Hold, WaitOn};
 use readyset_client_metrics::QueryDestination;
 use readyset_client_test_helpers::mysql_helpers::{self, MySQLAdapter};
 use readyset_client_test_helpers::psql_helpers::{self, PostgreSQLAdapter};
@@ -30,6 +33,20 @@ struct Setup {
 
 /// Starts Readyset over a database `db` that holds a replicated table `t`.
 async fn setup(db: &str, wait_on_write_ms: Option<u64>) -> Setup {
+    let backend = BackendBuilder::default().wait_on_write_ms(wait_on_write_ms);
+    setup_with(db, backend, MigrationMode::InRequestPath).await
+}
+
+/// As [`setup`], with the session's next read waiting for its writes, and caches created only
+/// by `CREATE CACHE`.
+async fn setup_reads(db: &str, wait_on_read_ms: u64) -> Setup {
+    let backend =
+        BackendBuilder::default().wait_on(Hold::from_millis(wait_on_read_ms, WaitOn::Read));
+    setup_with(db, backend, MigrationMode::OutOfBand).await
+}
+
+/// As [`setup`], with the sessions `backend` builds, migrating queries as `migration_mode` says.
+async fn setup_with(db: &str, backend: BackendBuilder, migration_mode: MigrationMode) -> Setup {
     readyset_tracing::init_test_logging();
     PostgreSQLAdapter::recreate_database(db).await;
     let mut upstream_config = psql_helpers::upstream_config();
@@ -40,11 +57,10 @@ async fn setup(db: &str, wait_on_write_ms: Option<u64>) -> Setup {
         .await
         .unwrap();
 
-    let backend = BackendBuilder::default()
+    let backend = backend
         .require_authentication(false)
         // As in a deployment, an unsupported SET has the session proxy every statement.
-        .unsupported_set_mode(UnsupportedSetMode::Proxy)
-        .wait_on_write_ms(wait_on_write_ms);
+        .unsupported_set_mode(UnsupportedSetMode::Proxy);
     let (rs_opts, handle, shutdown_tx) = TestBuilder::new(backend)
         .recreate_database(false)
         .replicate_db(db)
@@ -52,6 +68,7 @@ async fn setup(db: &str, wait_on_write_ms: Option<u64>) -> Setup {
         // Only the production preset parses a dotted setting name.
         .parsing_preset(ParsingPreset::for_prod())
         .group_commit_wait(GROUP_COMMIT_WAIT)
+        .migration_mode(migration_mode)
         .build::<PostgreSQLAdapter>()
         .await;
     let mut rs_config = rs_opts.clone();
@@ -134,6 +151,49 @@ async fn assert_reads_cache(client: &Client) {
         matches!(destination, QueryDestination::Readyset(_)),
         "{destination:?}: {reason}"
     );
+}
+
+/// Waits until a read on `client` is served from a cache.
+async fn wait_for_cache(client: &Client) {
+    eventually! {
+        client.query("SELECT v FROM t", &[]).await.unwrap();
+        matches!(last_target(client).await.0, QueryDestination::Readyset(_))
+    }
+}
+
+/// Asserts that a read on `client` is served from a cache and finds `v` in `t`.
+async fn assert_cache_has(client: &Client, v: i32) {
+    let rows = client.query("SELECT v FROM t", &[]).await.unwrap();
+    let values: Vec<i32> = rows.iter().map(|row| row.get(0)).collect();
+    assert_read_from_cache(client, &values, v).await;
+}
+
+/// As [`assert_cache_has`], for a read over the simple query protocol.
+async fn assert_adhoc_cache_has(client: &Client, v: i32) {
+    let values = adhoc_values(client).await;
+    assert_read_from_cache(client, &values, v).await;
+}
+
+/// The values of `v` in `t`, read on `client` over the simple query protocol.
+async fn adhoc_values(client: &Client) -> Vec<i32> {
+    let messages = client.simple_query("SELECT v FROM t").await.unwrap();
+    messages
+        .iter()
+        .filter_map(|message| match message {
+            SimpleQueryMessage::Row(row) => row.get(0)?.parse().ok(),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Asserts that the last read on `client` was served from a cache and found `v` in `values`.
+async fn assert_read_from_cache(client: &Client, values: &[i32], v: i32) {
+    let (destination, reason) = last_target(client).await;
+    assert!(
+        matches!(destination, QueryDestination::Readyset(_)),
+        "{destination:?}: {reason}"
+    );
+    assert!(values.contains(&v), "{v} is not in {values:?}");
 }
 
 /// Runs `statements` in order on `readyset`, and returns the upstream's WAL position from before
@@ -410,7 +470,8 @@ async fn reads_skip_the_caches_until_a_write_is_confirmed() {
         .unwrap();
     assert_reads_cache(&s.readyset).await;
 
-    // So does one that held a single transaction, once that transaction has ended.
+    // One that held a single transaction reads from the upstream after it too, until it turns
+    // its wait off.
     let statements = [
         "BEGIN",
         "SET LOCAL readyset.wait_on_write_ms = 300",
@@ -418,6 +479,9 @@ async fn reads_skip_the_caches_until_a_write_is_confirmed() {
         "COMMIT",
     ];
     run(&s, &statements).await;
+    s.readyset.query("SELECT v FROM t", &[]).await.unwrap();
+    assert_eq!(last_target(&s.readyset).await.0, QueryDestination::Upstream);
+    run(&s, &["SET readyset.wait_on_write_ms = 0"]).await;
     assert_reads_cache(&s.readyset).await;
 
     s.shutdown_tx.shutdown().await;
@@ -452,6 +516,224 @@ async fn an_always_cache_is_skipped_after_an_unconfirmed_write() {
 
     s.shutdown_tx.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+#[tags(serial, slow)]
+#[upstream(postgres, 15)]
+async fn a_read_waits_for_the_writes_before_it() {
+    let s = setup_reads("wait_on_read", 30_000).await;
+    wait_for_cache(&s.readyset).await;
+
+    s.readyset
+        .simple_query("INSERT INTO t VALUES (2, 20)")
+        .await
+        .unwrap();
+    assert_cache_has(&s.readyset, 20).await;
+
+    s.readyset
+        .execute("UPDATE t SET v = $1 WHERE id = $2", &[&21, &2])
+        .await
+        .unwrap();
+    assert_cache_has(&s.readyset, 21).await;
+
+    run(&s, &["BEGIN", "INSERT INTO t VALUES (3, 30)", "COMMIT"]).await;
+    assert_cache_has(&s.readyset, 30).await;
+
+    s.shutdown_tx.shutdown().await;
+}
+
+/// A cache slowed past the write's reply still holds the write by the time the next read is
+/// served from it.
+#[cfg(feature = "failure_injection")]
+#[tokio::test(flavor = "multi_thread")]
+#[tags(serial, slow)]
+#[upstream(postgres, 15)]
+async fn a_read_waits_for_a_slow_cache() {
+    use readyset_util::failpoints;
+
+    let _scenario = fail::FailScenario::setup();
+    let s = setup_reads("wait_on_read_slow_cache", 30_000).await;
+    wait_for_cache(&s.readyset).await;
+
+    fail::cfg(failpoints::READER_HANDLE_PACKET, "sleep(500)").unwrap();
+    run(&s, &["INSERT INTO t VALUES (2, 20)"]).await;
+    assert_cache_has(&s.readyset, 20).await;
+    run(&s, &["INSERT INTO t VALUES (3, 30)"]).await;
+    assert_adhoc_cache_has(&s.readyset, 30).await;
+    fail::cfg(failpoints::READER_HANDLE_PACKET, "off").unwrap();
+
+    s.shutdown_tx.shutdown().await;
+}
+
+/// The read after a transaction that set its own read wait waits for that transaction.
+#[cfg(feature = "failure_injection")]
+#[tokio::test(flavor = "multi_thread")]
+#[tags(serial, slow)]
+#[upstream(postgres, 15)]
+async fn a_read_waits_for_a_transaction_that_set_a_local_read_wait() {
+    use readyset_util::failpoints;
+
+    let _scenario = fail::FailScenario::setup();
+    let s = setup("wait_on_read_set_local", None).await;
+    wait_for_cache(&s.readyset).await;
+
+    fail::cfg(failpoints::READER_HANDLE_PACKET, "sleep(500)").unwrap();
+    let statements = [
+        "BEGIN",
+        "SET LOCAL readyset.wait_on_read_ms = 30000",
+        "INSERT INTO t VALUES (2, 20)",
+        "COMMIT",
+    ];
+    run(&s, &statements).await;
+    assert_cache_has(&s.readyset, 20).await;
+    fail::cfg(failpoints::READER_HANDLE_PACKET, "off").unwrap();
+
+    s.shutdown_tx.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[tags(serial, slow)]
+#[upstream(postgres, 15)]
+async fn a_read_after_an_unconfirmed_write_goes_upstream() {
+    let limit = Duration::from_millis(300);
+    let mut s = setup_reads("wait_on_read_unconfirmed", 300).await;
+    wait_for_cache(&s.readyset).await;
+    s.handle.stop_replication(None).await.unwrap();
+
+    // The write is released once its marker is logged, and the read waits for it instead.
+    let start = Instant::now();
+    run(&s, &["INSERT INTO t VALUES (2, 20)"]).await;
+    assert!(start.elapsed() < limit, "the write was held");
+    // A read with no cache goes upstream at once, and leaves the wait to the next cached read.
+    let start = Instant::now();
+    run(&s, &["SELECT id FROM t"]).await;
+    assert!(start.elapsed() < limit, "the uncached read waited");
+    let start = Instant::now();
+    s.readyset.query("SELECT v FROM t", &[]).await.unwrap();
+    assert!(start.elapsed() >= limit, "the read did not wait");
+    assert_eq!(
+        last_target(&s.readyset).await,
+        (QueryDestination::Upstream, "unconfirmed_write".to_owned())
+    );
+
+    // Reads stay upstream until the read after a later write finds it applied.
+    s.readyset.query("SELECT v FROM t", &[]).await.unwrap();
+    assert_eq!(
+        last_target(&s.readyset).await,
+        (QueryDestination::Upstream, "unconfirmed_write".to_owned())
+    );
+    s.handle.start_replication(None).await.unwrap();
+    s.readyset
+        .simple_query("SET readyset.wait_on_read_ms = 30000")
+        .await
+        .unwrap();
+    run(&s, &["INSERT INTO t VALUES (3, 30)"]).await;
+    assert_cache_has(&s.readyset, 30).await;
+
+    s.shutdown_tx.shutdown().await;
+}
+
+/// A read wait that a transaction set and that reached its limit keeps the session's later reads
+/// upstream, after the transaction too, until the session turns its wait off.
+#[tokio::test(flavor = "multi_thread")]
+#[tags(serial, slow)]
+#[upstream(postgres, 15)]
+async fn a_local_read_wait_that_reached_its_limit_outlasts_its_transaction() {
+    let mut s = setup("wait_on_read_set_local_unconfirmed", None).await;
+    wait_for_cache(&s.readyset).await;
+    s.handle.stop_replication(None).await.unwrap();
+
+    let statements = [
+        "BEGIN",
+        "SET LOCAL readyset.wait_on_read_ms = 300",
+        "INSERT INTO t VALUES (2, 20)",
+        "COMMIT",
+    ];
+    run(&s, &statements).await;
+    // Neither an ignored `SET LOCAL` nor a statement Readyset cannot parse turns the wait off.
+    let statements = [
+        "SELECT 1",
+        "SET LOCAL readyset.wait_on_read_ms = 1000",
+        "SELECT * FROM t TABLESAMPLE SYSTEM (100)",
+    ];
+    for statement in statements {
+        run(&s, &[statement]).await;
+        s.readyset.query("SELECT v FROM t", &[]).await.unwrap();
+        assert_eq!(
+            last_target(&s.readyset).await,
+            (QueryDestination::Upstream, "unconfirmed_write".to_owned()),
+            "after {statement}"
+        );
+    }
+    run(&s, &["SET readyset.wait_on_read_ms = 0"]).await;
+    assert_reads_cache(&s.readyset).await;
+
+    s.shutdown_tx.shutdown().await;
+}
+
+/// A write that is not confirmed outlasts the read fence of a write before it, when the session
+/// switches from waiting on its reads to waiting on its writes.
+#[tokio::test(flavor = "multi_thread")]
+#[tags(serial, slow)]
+#[upstream(postgres, 15)]
+async fn an_unconfirmed_write_outlasts_an_earlier_read_fence() {
+    let mut s = setup("wait_on_read_switch", None).await;
+    wait_for_cache(&s.readyset).await;
+
+    let statements = [
+        "SET readyset.wait_on_read_ms = 30000",
+        "UPDATE t SET v = 20 WHERE id = 1",
+    ];
+    let before = run(&s, &statements).await;
+    assert_applied_past(&mut s.handle, before).await;
+
+    s.handle.stop_replication(None).await.unwrap();
+    let statements = [
+        "SET readyset.wait_on_write_ms = 300",
+        "UPDATE t SET v = 30 WHERE id = 1",
+    ];
+    run(&s, &statements).await;
+    let upstream = (QueryDestination::Upstream, "unconfirmed_write".to_owned());
+    assert_eq!(adhoc_values(&s.readyset).await, [30]);
+    assert_eq!(last_target(&s.readyset).await, upstream);
+    let rows = s.readyset.query("SELECT v FROM t", &[]).await.unwrap();
+    assert_eq!(rows[0].get::<_, i32>(0), 30);
+    assert_eq!(last_target(&s.readyset).await, upstream);
+
+    s.shutdown_tx.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[tags(serial, slow)]
+#[upstream(postgres, 15)]
+async fn the_last_wait_a_session_sets_wins() {
+    let mut s = setup("wait_on_read_session", None).await;
+    wait_for_cache(&s.readyset).await;
+
+    let statements = [
+        "SET readyset.wait_on_read_ms = 30000",
+        "INSERT INTO t VALUES (2, 20)",
+    ];
+    run(&s, &statements).await;
+    assert_cache_has(&s.readyset, 20).await;
+
+    let statements = [
+        "SET readyset.wait_on_write_ms = 30000",
+        "INSERT INTO t VALUES (3, 30)",
+    ];
+    let before = run(&s, &statements).await;
+    assert_applied_past(&mut s.handle, before).await;
+
+    // Turning the read wait off waits for nothing, the write included.
+    let statements = [
+        "SET readyset.wait_on_read_ms = 0",
+        "INSERT INTO t VALUES (4, 40)",
+    ];
+    let before = run(&s, &statements).await;
+    assert_not_applied_past(&mut s.handle, before).await;
+
+    s.shutdown_tx.shutdown().await;
+}
 struct MySqlSetup {
     readyset: mysql_async::Conn,
     handle: Handle,
@@ -461,6 +743,19 @@ struct MySqlSetup {
 /// Starts Readyset over a MySQL database `db` that holds a replicated table `t`, with a cache
 /// that serves `SELECT v FROM t WHERE id = ?`.
 async fn mysql_setup(db: &str, wait_on_write_ms: u64, require_gtid: bool) -> MySqlSetup {
+    let backend = BackendBuilder::default().wait_on_write_ms(Some(wait_on_write_ms));
+    mysql_setup_with(db, require_gtid, backend).await
+}
+
+/// As [`mysql_setup`], with the session's next read waiting for its writes.
+async fn mysql_setup_reads(db: &str, wait_on_read_ms: u64) -> MySqlSetup {
+    let backend =
+        BackendBuilder::default().wait_on(Hold::from_millis(wait_on_read_ms, WaitOn::Read));
+    mysql_setup_with(db, true, backend).await
+}
+
+/// As [`mysql_setup`], with the sessions `backend` builds.
+async fn mysql_setup_with(db: &str, require_gtid: bool, backend: BackendBuilder) -> MySqlSetup {
     readyset_tracing::init_test_logging();
     mysql_helpers::recreate_database(db).await;
     let upstream_opts = mysql_helpers::upstream_config().db_name(Some(db));
@@ -470,9 +765,7 @@ async fn mysql_setup(db: &str, wait_on_write_ms: u64, require_gtid: bool) -> MyS
         .await
         .unwrap();
 
-    let backend = BackendBuilder::default()
-        .require_authentication(false)
-        .wait_on_write_ms(Some(wait_on_write_ms));
+    let backend = backend.require_authentication(false);
     let (rs_opts, handle, shutdown_tx) = TestBuilder::new(backend)
         .recreate_database(false)
         .replicate_db(db)
@@ -550,6 +843,51 @@ async fn mysql_committed_writes_are_cached_before_they_are_acknowledged() {
         s.readyset.query_drop(statement).await.unwrap();
     }
     assert_cached(&mut s.readyset, 3, 30).await;
+
+    s.shutdown_tx.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[tags(serial, slow)]
+#[upstream(mysql, modern, gtid)]
+async fn mysql_a_read_waits_for_the_writes_before_it() {
+    let mut s = mysql_setup_reads("wait_on_read_mysql", 30_000).await;
+
+    s.readyset
+        .query_drop("INSERT INTO t VALUES (2, 20)")
+        .await
+        .unwrap();
+    assert_cached(&mut s.readyset, 2, 20).await;
+
+    for statement in ["BEGIN", "UPDATE t SET v = 21 WHERE id = 2", "COMMIT"] {
+        s.readyset.query_drop(statement).await.unwrap();
+    }
+    assert_cached(&mut s.readyset, 2, 21).await;
+
+    s.shutdown_tx.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[tags(serial, slow)]
+#[upstream(mysql, modern, gtid)]
+async fn mysql_a_read_after_an_unconfirmed_write_goes_upstream() {
+    let limit = Duration::from_millis(300);
+    let mut s = mysql_setup_reads("wait_on_read_mysql_unconfirmed", 300).await;
+    s.handle.stop_replication(None).await.unwrap();
+
+    let start = Instant::now();
+    s.readyset
+        .query_drop("INSERT INTO t VALUES (2, 20)")
+        .await
+        .unwrap();
+    assert!(start.elapsed() < limit, "the write was held");
+    let start = Instant::now();
+    let (_, info) = mysql_read(&mut s.readyset, 1).await;
+    assert!(start.elapsed() >= limit, "the read did not wait");
+    assert_eq!(
+        (info.destination, info.reason.as_str()),
+        (QueryDestination::Upstream, "unconfirmed_write")
+    );
 
     s.shutdown_tx.shutdown().await;
 }

@@ -9,7 +9,6 @@
 use std::collections::BTreeSet;
 use std::mem;
 use std::sync::Arc;
-use std::time::Duration;
 
 use metrics::counter;
 use readyset_client_metrics::QueryExecutionEvent;
@@ -27,8 +26,8 @@ use super::noria_connector::NoriaConnector;
 use super::routing::ProxyState;
 use super::{Backend, BackendConnectors, BackendSettings, BackendState, UnsupportedSetMode};
 use crate::query_handler::{
-    SessionTimezone, SetBehavior, UpstreamSetRewrite, WAIT_ON_WRITE_SETTING, WaitOnWrite,
-    WaitOnWriteSet, split_wait_on_write,
+    Hold, SessionTimezone, SetBehavior, UpstreamSetRewrite, WAIT_ON_READ_SETTING,
+    WAIT_ON_WRITE_SETTING, WaitOnWrite, WaitOnWriteSet, split_wait_on_write,
 };
 use crate::session_context::{SessionContext, SetSessionEffect};
 use crate::session_mutation::SessionMutationTemplate;
@@ -123,35 +122,38 @@ pub(super) struct TransactionSettings {
     wait_on_write: WaitOnWriteLimit,
 }
 
-/// How long the session holds its committed writes. Readyset keeps it for every upstream, under
+/// How the session waits for its committed writes. Readyset keeps it for every upstream, under
 /// the rules of a Postgres setting: a change a transaction makes is undone if the transaction
 /// rolls back, and a transaction-local change lasts until the transaction ends.
 #[derive(Debug, Default, Clone, Copy)]
 struct WaitOnWriteLimit {
-    /// The limit the deployment was started with.
-    default: Option<Duration>,
-    /// The limit outside a transaction.
-    session: Option<Duration>,
+    /// The wait the deployment was started with.
+    default: Option<Hold>,
+    /// The wait outside a transaction.
+    session: Option<Hold>,
     /// A change the open transaction made, which a commit keeps.
-    trx: Option<Option<Duration>>,
+    trx: Option<Option<Hold>>,
     /// A transaction-local change, which lasts until the open transaction ends.
-    local: Option<Option<Duration>>,
+    local: Option<Option<Hold>>,
+    /// Whether a `SET` or a reset left the session waiting for nothing since
+    /// [`TransactionSettings::take_stopped_waiting`] last ran.
+    stopped: bool,
 }
 
 impl WaitOnWriteLimit {
-    fn current(&self) -> Option<Duration> {
+    fn current(&self) -> Option<Hold> {
         self.local.or(self.trx).unwrap_or(self.session)
     }
 
     fn set(&mut self, change: WaitOnWriteSet, in_trx: bool) {
         let limit = match change.wait {
             WaitOnWrite::Default => self.default,
-            WaitOnWrite::Limit(limit) => Some(limit).filter(|limit| !limit.is_zero()),
+            WaitOnWrite::Limit(hold) => hold,
         };
         match (change.local, in_trx) {
             (true, true) => self.local = Some(limit),
             // Outside a transaction, a transaction-local change has no effect.
-            (true, false) => {}
+            (true, false) => return,
             // A session change replaces a transaction-local one.
             (false, true) => {
                 self.trx = Some(limit);
@@ -159,6 +161,7 @@ impl WaitOnWriteLimit {
             }
             (false, false) => self.session = limit,
         }
+        self.stopped |= self.current().is_none();
     }
 
     fn end_transaction(&mut self, committed: bool) {
@@ -174,7 +177,7 @@ impl WaitOnWriteLimit {
 impl TransactionSettings {
     /// Settings that hold committed writes for `wait_on_write` unless the session sets its own
     /// limit.
-    pub(super) fn new(wait_on_write: Option<Duration>) -> Self {
+    pub(super) fn new(wait_on_write: Option<Hold>) -> Self {
         Self {
             wait_on_write: WaitOnWriteLimit {
                 default: wait_on_write,
@@ -185,8 +188,8 @@ impl TransactionSettings {
         }
     }
 
-    /// How long the session holds its committed writes, if at all.
-    pub(super) fn wait_on_write(&self) -> Option<Duration> {
+    /// How the session waits for its committed writes, if at all.
+    pub(super) fn wait_on_write(&self) -> Option<Hold> {
         self.wait_on_write.current()
     }
 
@@ -202,8 +205,15 @@ impl TransactionSettings {
         self.wait_on_write = WaitOnWriteLimit {
             default,
             session: default,
+            stopped: self.wait_on_write.stopped || default.is_none(),
             ..Default::default()
         };
+    }
+
+    /// Whether a `SET` or a reset left the session waiting for nothing since the last call. The
+    /// end of a transaction that set its own wait does not count.
+    pub(super) fn take_stopped_waiting(&mut self) -> bool {
+        mem::take(&mut self.wait_on_write.stopped)
     }
 
     /// Note that an open transaction changed the setting `set` changes.
@@ -215,6 +225,7 @@ impl TransactionSettings {
         if proxy_state.in_transaction()
             && let Some(name) = H::setting_reverted_by_rollback(set)
             && !name.eq_ignore_ascii_case(WAIT_ON_WRITE_SETTING)
+            && !name.eq_ignore_ascii_case(WAIT_ON_READ_SETTING)
         {
             self.changed.insert(name);
         }
@@ -384,7 +395,8 @@ where
             // in every mode, and the session stays as it is.
             if let Some((None, _)) = split_wait_on_write(set) {
                 return Err(ReadySetError::InvalidQuery(format!(
-                    "{WAIT_ON_WRITE_SETTING} takes a whole number of milliseconds or DEFAULT"
+                    "{WAIT_ON_WRITE_SETTING} and {WAIT_ON_READ_SETTING} take a whole number of \
+                     milliseconds or DEFAULT"
                 )));
             }
             match settings.unsupported_set_mode {
@@ -554,17 +566,22 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::query_handler::WaitOn;
 
     fn wait(millis: u64, local: bool) -> WaitOnWriteSet {
+        wait_on(millis, local, WaitOn::Write)
+    }
+
+    fn wait_on(millis: u64, local: bool, on: WaitOn) -> WaitOnWriteSet {
         WaitOnWriteSet {
-            wait: WaitOnWrite::Limit(Duration::from_millis(millis)),
+            wait: WaitOnWrite::Limit(Hold::from_millis(millis, on)),
             local,
         }
     }
 
     #[test]
     fn wait_on_write_follows_the_transaction() {
-        let ms = |millis| Some(Duration::from_millis(millis));
+        let ms = |millis| Hold::from_millis(millis, WaitOn::Write);
         let mut settings = TransactionSettings::new(ms(100));
         assert_eq!(settings.wait_on_write(), ms(100));
 
@@ -591,6 +608,53 @@ mod tests {
         // A reset session returns to the deployment's limit.
         settings.reset_wait_on_write();
         assert_eq!(settings.wait_on_write(), ms(100));
+    }
+
+    #[test]
+    fn the_last_wait_set_replaces_the_other() {
+        let read = Hold::from_millis(100, WaitOn::Read);
+        let mut settings = TransactionSettings::new(read);
+
+        settings.set_wait_on_write(ProxyState::Fallback, wait(200, false));
+        assert_eq!(
+            settings.wait_on_write(),
+            Hold::from_millis(200, WaitOn::Write)
+        );
+        settings.set_wait_on_write(ProxyState::InTransaction, wait_on(300, true, WaitOn::Read));
+        assert_eq!(
+            settings.wait_on_write(),
+            Hold::from_millis(300, WaitOn::Read)
+        );
+        settings.commit();
+        assert_eq!(
+            settings.wait_on_write(),
+            Hold::from_millis(200, WaitOn::Write)
+        );
+        settings.set_wait_on_write(ProxyState::Fallback, wait_on(0, false, WaitOn::Read));
+        assert_eq!(settings.wait_on_write(), None);
+        settings.reset_wait_on_write();
+        assert_eq!(settings.wait_on_write(), read);
+    }
+
+    #[test]
+    fn only_a_set_or_a_reset_stops_the_wait() {
+        let mut settings = TransactionSettings::new(None);
+        settings.set_wait_on_write(ProxyState::InTransaction, wait(300, true));
+        settings.commit();
+        assert!(!settings.take_stopped_waiting());
+
+        // A transaction-local change outside a transaction is ignored.
+        settings.set_wait_on_write(ProxyState::Fallback, wait(300, true));
+        assert!(!settings.take_stopped_waiting());
+
+        settings.set_wait_on_write(ProxyState::Fallback, wait(300, false));
+        settings.set_wait_on_write(ProxyState::Fallback, wait(0, false));
+        assert!(settings.take_stopped_waiting());
+        assert!(!settings.take_stopped_waiting());
+
+        settings.set_wait_on_write(ProxyState::Fallback, wait(300, false));
+        settings.reset_wait_on_write();
+        assert!(settings.take_stopped_waiting());
     }
 
     /// Reset an untrusted session that has claims set inside a transaction, as `RESET ALL` does.

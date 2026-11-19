@@ -1580,7 +1580,7 @@ where
 
         // The values this execute carries choose the cache keeping its literals inline, so it is
         // matched here; the statement's own plan stands for an execute matching none.
-        let inline = cached_statement
+        let mut inline = cached_statement
             .inline_literal_hit(self.state.query_status_cache, params)
             .filter(|(hit, ..)| {
                 // The session's rules for bypassing a cache apply to this one as to any other.
@@ -1599,7 +1599,7 @@ where
             });
 
         // A pending shallow statement has no cache to read until a later execute finds one.
-        let should_fallback = if cached_statement.migration_state.is_pending()
+        let mut should_fallback = if cached_statement.migration_state.is_pending()
             && cached_statement.shallow.is_some()
         {
             true
@@ -1670,6 +1670,28 @@ where
                 is_unsupported || is_recovering || skip_reason.is_some()
             }
         };
+
+        let reads_deep_cache = match &cached_statement.prep.inner {
+            PrepareResultInner::Upstream(_) => inline.is_some(),
+            PrepareResultInner::NoriaAndUpstream(..) => !should_fallback,
+            // Only a session with an upstream writes.
+            PrepareResultInner::Noria(_) | PrepareResultInner::Shallow(_) => false,
+        };
+        let query_id = || match &inline {
+            Some((hit, ..)) => hit.query_id.to_string(),
+            None => (cached_statement.query_id.as_ref())
+                .map(|id| id.to_string())
+                .unwrap_or_default(),
+        };
+        if reads_deep_cache
+            && let Some(reason) = (self.state.write_tracker)
+                .wait_for_read_fence(self.state.write_acks.get(), query_id)
+                .await
+        {
+            self.state.pending_proxy_reason = Some(reason);
+            inline = None;
+            should_fallback = true;
+        }
 
         let mut view_destroyed = false;
         let result = match &cached_statement.prep.inner {

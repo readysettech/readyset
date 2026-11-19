@@ -1,11 +1,13 @@
-//! Holds the acknowledgement of a committed write until the replicator has applied it.
+//! Holds the acknowledgement of a committed write, or the read that follows it, until the
+//! replicator has applied the write.
 //!
-//! One task serves every session. For each batch of waiting writes it asks the controller when
-//! the replicator has applied them: at their own positions when the upstream named them, as
-//! MySQL does with GTIDs, and otherwise at a write marker the task emits on its own upstream
-//! connection, which lands in the upstream's change log after all of their commits. A few
-//! batches can wait for the replicator at once, so a write that commits during a wait gets the
-//! next one.
+//! One task serves every session. For each batch of waiters it asks the controller when the
+//! replicator has applied them: at their own positions when they name them, as MySQL does with
+//! GTIDs and as a read does with the position of the write before it, and otherwise at a write
+//! marker the task emits on its own upstream connection, which lands in the upstream's change
+//! log after all of their commits. A write can also ask only for the position of such a marker,
+//! for its session's next read to wait on. A few batches can wait for the replicator at once, so
+//! a write that commits during a wait gets the next one.
 
 use std::mem;
 use std::sync::{Arc, OnceLock};
@@ -19,7 +21,7 @@ use readyset_client::consensus::Authority;
 use readyset_errors::ReadySetError;
 use readyset_util::logging::{ADAPTER_WRITE_ACK, rate_limit};
 use replication_offset::postgres::Lsn;
-use replication_offset::{GtidSet, WritePosition, WriteWait};
+use replication_offset::{WritePosition, WriteWait};
 use tokio::sync::{OwnedSemaphorePermit, RwLock, Semaphore, mpsc, oneshot};
 use tokio::time::timeout;
 use tracing::warn;
@@ -64,15 +66,24 @@ pub(crate) enum WriteAck {
     NotHeld,
 }
 
-/// A committed write waiting for the task.
+/// A committed write, or a read after one, waiting for the task.
 #[derive(Debug)]
 struct Waiter {
-    /// Receives how the task answered the write.
-    ack: oneshot::Sender<WriteAck>,
-    /// How long the write can be held.
+    /// Receives the task's answer.
+    reply: Reply,
+    /// How long the waiter can be held.
     limit: Duration,
-    /// Where the write is in the upstream's change log, when the upstream named it.
+    /// Where the write is in the upstream's change log, when the waiter named it.
     position: Option<WritePosition>,
+}
+
+/// What a waiter asks the task for.
+#[derive(Debug)]
+enum Reply {
+    /// Whether the replicator applied the write.
+    Ack(oneshot::Sender<WriteAck>),
+    /// The position of a marker that follows the write, or why there is none.
+    Position(oneshot::Sender<Result<Lsn, WriteAck>>),
 }
 
 /// The writes that wait on one marker.
@@ -106,6 +117,19 @@ impl WriteAcks {
         }
     }
 
+    /// Holds a committed write until the replicator has applied it, as [`Self::wait_applied`]
+    /// does, and records the hold.
+    pub(crate) async fn hold_write(
+        &self,
+        limit: Duration,
+        position: Option<WritePosition>,
+    ) -> WriteAck {
+        let start = Instant::now();
+        let ack = self.wait_applied(limit, position).await;
+        self.record_hold(start, ack);
+        ack
+    }
+
     /// Waits until the replicator has applied the write at `position`, or without one every
     /// write that committed before this call, for at most `limit`.
     pub(crate) async fn wait_applied(
@@ -113,27 +137,47 @@ impl WriteAcks {
         limit: Duration,
         position: Option<WritePosition>,
     ) -> WriteAck {
+        (self.ask(limit, position, Reply::Ack).await).unwrap_or(WriteAck::Unconfirmed)
+    }
+
+    /// Returns the position of a write marker that follows every write that committed before
+    /// this call, without waiting for the replicator, within `limit`, and records the hold of
+    /// the write before it. Otherwise says why there is none: [`WriteAck::NotHeld`] when the
+    /// upstream has no write markers.
+    pub(crate) async fn marker_position(&self, limit: Duration) -> Result<Lsn, WriteAck> {
         let start = Instant::now();
-        let (ack, outcome) = oneshot::channel();
-        let ack = timeout(limit, async {
-            let waiter = Waiter {
-                ack,
-                limit,
-                position,
-            };
+        let position = self.ask(limit, None, Reply::Position).await;
+        let position = position.unwrap_or(Err(WriteAck::Unconfirmed));
+        self.record_hold(start, position.err().unwrap_or(WriteAck::Applied));
+        position
+    }
+
+    /// Sends the task a waiter, and returns its answer if it comes within `limit`.
+    async fn ask<T>(
+        &self,
+        limit: Duration,
+        position: Option<WritePosition>,
+        reply: fn(oneshot::Sender<T>) -> Reply,
+    ) -> Option<T> {
+        let (sender, answer) = oneshot::channel();
+        let waiter = Waiter {
+            reply: reply(sender),
+            limit,
+            position,
+        };
+        let ask = async {
             self.waiters.send(waiter).await.ok()?;
-            outcome.await.ok()
-        })
-        .await
-        .ok()
-        .flatten()
-        .unwrap_or(WriteAck::Unconfirmed);
+            answer.await.ok()
+        };
+        timeout(limit, ask).await.ok().flatten()
+    }
+
+    fn record_hold(&self, start: Instant, ack: WriteAck) {
         self.wait_duration
             .record(start.elapsed().as_micros() as f64);
         if ack == WriteAck::Unconfirmed {
             self.unconfirmed.increment(1);
         }
-        ack
     }
 }
 
@@ -168,62 +212,82 @@ async fn run<DB: UpstreamDatabase>(
             }
             slot = next_waiters(&slots, &mut queue, &mut waiters) => {
                 let Some(slot) = slot else { break };
-                // The batch is served for as long as its most patient write can be held.
-                let limit = waiters
-                    .iter()
-                    .map(|waiter| waiter.limit)
-                    .max()
-                    .unwrap_or_default();
-                if let Some(position) = named_position(&waiters) {
-                    let batch = Batch {
-                        waiters: mem::take(&mut waiters),
-                        position,
-                        _slot: slot,
-                    };
-                    tokio::spawn(confirm(controller.clone(), batch, limit, None));
+                // The marker is emitted for as long as the batch's most patient waiter can wait.
+                let limit = longest_limit(&waiters);
+                // Waiters that each named a position wait on it, and the others on a marker,
+                // which follows every write of the batch in the upstream's change log, as they
+                // all committed before it is emitted.
+                let position = match named_position(&waiters) {
+                    Some(position) => position,
+                    None => {
+                        let marker = emit_marker(
+                            &mut upstream,
+                            &upstream_config,
+                            upstream_registry.as_deref(),
+                        );
+                        let marker = match timeout(limit, marker).await {
+                            Ok(Ok(Some(lsn))) => Ok(lsn),
+                            Ok(Ok(None)) => {
+                                rate_limit(true, ADAPTER_WRITE_ACK, || {
+                                    warn!(
+                                        "The upstream database has no write markers, writes are \
+                                         not held"
+                                    )
+                                });
+                                Err(WriteAck::NotHeld)
+                            }
+                            Ok(Err(error)) => {
+                                rate_limit(true, ADAPTER_WRITE_ACK, || {
+                                    warn!(%error, "Failed to emit a write marker")
+                                });
+                                upstream = None;
+                                Err(WriteAck::Unconfirmed)
+                            }
+                            // No waiter is left by now, and the connection may be dead.
+                            Err(_) => {
+                                rate_limit(true, ADAPTER_WRITE_ACK, || {
+                                    warn!("Timed out emitting a write marker")
+                                });
+                                upstream = None;
+                                Err(WriteAck::Unconfirmed)
+                            }
+                        };
+                        match marker {
+                            Ok(lsn) => WritePosition::Lsn(lsn),
+                            Err(ack) => {
+                                release(waiters.drain(..), ack);
+                                continue;
+                            }
+                        }
+                    }
+                };
+                if let WritePosition::Lsn(lsn) = position {
+                    let asked = waiters.extract_if(.., |w| matches!(w.reply, Reply::Position(_)));
+                    for Waiter { reply, .. } in asked {
+                        if let Reply::Position(reply) = reply {
+                            let _ = reply.send(Ok(lsn));
+                        }
+                    }
+                }
+                if waiters.is_empty() {
                     continue;
                 }
-                let marker = emit_marker(
-                    &mut upstream,
-                    &upstream_config,
-                    upstream_registry.as_deref(),
-                );
-                // Every write of the batch committed before its marker is emitted, so the
-                // marker follows all of them in the upstream's change log.
-                match timeout(limit, marker).await {
-                    Ok(Ok(Some(lsn))) => {
+                // The rest are confirmed for as long as the most patient of them can wait.
+                let limit = longest_limit(&waiters);
+                // The upstream can leave a marker unsent, while a GTID is a commit's own.
+                let (wait, second_try) = match position {
+                    WritePosition::Lsn(_) => {
                         let [first, second] = marker_waits(limit);
-                        let batch = Batch {
-                            waiters: mem::take(&mut waiters),
-                            position: WritePosition::Lsn(lsn),
-                            _slot: slot,
-                        };
-                        let second_try = Some((second, overdue_tx.clone()));
-                        tokio::spawn(confirm(controller.clone(), batch, first, second_try));
-                        continue;
+                        (first, Some((second, overdue_tx.clone())))
                     }
-                    Ok(Ok(None)) => {
-                        rate_limit(true, ADAPTER_WRITE_ACK, || {
-                            warn!("The upstream database has no write markers, writes are not held")
-                        });
-                        release(waiters.drain(..), WriteAck::NotHeld);
-                        continue;
-                    }
-                    Ok(Err(error)) => {
-                        rate_limit(true, ADAPTER_WRITE_ACK, || {
-                            warn!(%error, "Failed to emit a write marker")
-                        });
-                        upstream = None;
-                    }
-                    // No waiter is left by now, and the connection may be dead.
-                    Err(_) => {
-                        rate_limit(true, ADAPTER_WRITE_ACK, || {
-                            warn!("Timed out emitting a write marker")
-                        });
-                        upstream = None;
-                    }
-                }
-                release(waiters.drain(..), WriteAck::Unconfirmed);
+                    WritePosition::Gtids(_) => (limit, None),
+                };
+                let batch = Batch {
+                    waiters: mem::take(&mut waiters),
+                    position,
+                    _slot: slot,
+                };
+                tokio::spawn(confirm(controller.clone(), batch, wait, second_try));
             }
         }
     }
@@ -280,24 +344,37 @@ async fn confirm(
     release(batch.waiters, ack);
 }
 
-/// Tells each write how the task answered it.
+/// Tells each waiter how the task answered it.
 fn release(waiters: impl IntoIterator<Item = Waiter>, ack: WriteAck) {
     for waiter in waiters {
-        // A write that reached its limit is gone.
-        let _ = waiter.ack.send(ack);
+        // A waiter that reached its limit is gone.
+        match waiter.reply {
+            Reply::Ack(reply) => drop(reply.send(ack)),
+            Reply::Position(reply) => drop(reply.send(Err(ack))),
+        }
     }
 }
 
-/// The position of every write in `waiters`, when the upstream named each of them.
+/// The longest any of `waiters` can wait.
+fn longest_limit(waiters: &[Waiter]) -> Duration {
+    waiters
+        .iter()
+        .map(|waiter| waiter.limit)
+        .max()
+        .unwrap_or_default()
+}
+
+/// A position that covers every write in `waiters`, when each of them named its own.
 fn named_position(waiters: &[Waiter]) -> Option<WritePosition> {
-    let mut gtids = GtidSet::new();
-    for waiter in waiters {
-        match waiter.position.as_ref()? {
-            WritePosition::Gtids(own) => gtids.union_with(own),
-            WritePosition::Lsn(_) => return None,
+    let mut positions = waiters.iter().map(|waiter| waiter.position.as_ref());
+    let mut named = positions.next()??.clone();
+    for position in positions {
+        if let Err(error) = named.union_with(position?) {
+            warn!(%error, "Failed to combine the positions of waiting writes");
+            return None;
         }
     }
-    Some(WritePosition::Gtids(gtids))
+    Some(named)
 }
 
 /// How long to wait on the first marker and on the one that follows it. Together they last
@@ -331,13 +408,19 @@ async fn emit_marker<DB: UpstreamDatabase>(
 
 #[cfg(test)]
 mod tests {
+    use replication_offset::GtidSet;
+
     use super::*;
 
     fn waiter(position: Option<&str>) -> Waiter {
+        lsn_waiter(position.map(|gtids| WritePosition::Gtids(GtidSet::parse(gtids).unwrap())))
+    }
+
+    fn lsn_waiter(position: Option<WritePosition>) -> Waiter {
         Waiter {
-            ack: oneshot::channel().0,
+            reply: Reply::Ack(oneshot::channel().0),
             limit: Duration::from_secs(1),
-            position: position.map(|gtids| WritePosition::Gtids(GtidSet::parse(gtids).unwrap())),
+            position,
         }
     }
 
@@ -352,6 +435,19 @@ mod tests {
             ))
         );
         assert_eq!(named_position(&[waiter(Some(&one)), waiter(None)]), None);
+    }
+
+    #[test]
+    fn named_position_of_lsns_is_the_highest() {
+        let lsn = |lsn: i64| Some(WritePosition::Lsn(Lsn::from(lsn)));
+        assert_eq!(
+            named_position(&[lsn_waiter(lsn(0x200)), lsn_waiter(lsn(0x100))]),
+            lsn(0x200)
+        );
+        assert_eq!(
+            named_position(&[lsn_waiter(lsn(0x200)), lsn_waiter(None)]),
+            None
+        );
     }
 
     #[test]

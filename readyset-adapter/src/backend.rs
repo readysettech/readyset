@@ -134,6 +134,7 @@ use readyset_util::logging::{ADAPTER_ACL_DECLINED, ADAPTER_SESSION_UPSTREAM_CONN
 use readyset_util::redacted::{RedactedString, Sensitive};
 use readyset_util::retry_with_exponential_backoff;
 use readyset_version::READYSET_VERSION;
+use replication_offset::WritePosition;
 use tokio::sync::{Notify, RwLock};
 use tracing::{debug, error, info, trace, warn};
 
@@ -202,6 +203,7 @@ pub type ConnectionId = u64;
 static NEXT_CONNECTION_ID: AtomicU64 = AtomicU64::new(1);
 
 use crate::ROUTING_CHECK_INTERVAL;
+use crate::query_handler::{Hold, WaitOn};
 use crate::shallow_refresh_pool::ShallowRefreshPool;
 pub use crate::shallow_refresh_pool::ShallowRefreshRequest;
 use crate::upstream_servers::{self, PickedServer};
@@ -476,9 +478,10 @@ pub struct BackendBuilder {
     /// caught up), so subsequent reads can flip back to a stale result.
     /// `None` (the default) disables the window.
     opportunistic_ryw_ms: Option<u64>,
-    /// How long a session holds a committed write while the replicator applies it, unless the
-    /// session sets its own limit. `None` (the default) acknowledges writes at once.
-    wait_on_write: Option<Duration>,
+    /// How long a committed write, or the session's next read, waits while the replicator
+    /// applies the write, unless the session sets its own limit. `None` (the default) waits for
+    /// nothing.
+    wait_on_write: Option<Hold>,
     /// The write acknowledgement task, started by the first session that holds a write and
     /// shared by every session whose builder holds the same [`SharedWriteAcks`].
     write_acks: Arc<OnceLock<WriteAcks>>,
@@ -853,10 +856,14 @@ impl BackendBuilder {
 
     /// Hold each committed write until the replicator has applied it, for at most this many
     /// milliseconds. `None` (the default) and `Some(0)` acknowledge writes at once.
-    pub fn wait_on_write_ms(mut self, wait_on_write_ms: Option<u64>) -> Self {
-        self.wait_on_write = wait_on_write_ms
-            .filter(|&ms| ms > 0)
-            .map(Duration::from_millis);
+    pub fn wait_on_write_ms(self, wait_on_write_ms: Option<u64>) -> Self {
+        self.wait_on(wait_on_write_ms.and_then(|ms| Hold::from_millis(ms, WaitOn::Write)))
+    }
+
+    /// Have a session wait as `wait_on` says for the replicator to apply each of its committed
+    /// writes, unless it sets its own wait. `None` (the default) waits for nothing.
+    pub fn wait_on(mut self, wait_on: Option<Hold>) -> Self {
+        self.wait_on_write = wait_on;
         self
     }
 
@@ -2734,15 +2741,14 @@ where
         self.state.proxy_state.in_transaction_or_implicit()
     }
 
-    /// The limit under which the statement about to run holds the write it commits. A session
-    /// with none reads from the caches again after an unconfirmed write, however it came to have
-    /// none: a `SET`, a reset, or the end of the transaction that set it.
-    fn statement_wait_on_write(state: &mut BackendState<DB>) -> Option<Duration> {
-        let wait_on_write = state.transaction_settings.wait_on_write();
-        if wait_on_write.is_none() {
+    /// The wait under which the statement about to run holds the write it commits. A session
+    /// that turned its wait off with a `SET` or a reset reads from the caches again after an
+    /// unconfirmed write.
+    fn statement_wait_on_write(state: &mut BackendState<DB>) -> Option<Hold> {
+        if state.transaction_settings.take_stopped_waiting() {
             state.write_tracker.forget_unconfirmed_write();
         }
-        wait_on_write
+        state.transaction_settings.wait_on_write()
     }
 
     /// Has the upstream report where the session's writes land, when the session holds them for
@@ -2750,7 +2756,7 @@ where
     /// reports it.
     async fn track_committed_writes(
         connectors: &mut BackendConnectors<DB>,
-        wait_on_write: Option<Duration>,
+        wait_on_write: Option<Hold>,
     ) {
         if wait_on_write.is_some()
             && let Some(upstream) = connectors.upstream.as_mut()
@@ -2759,17 +2765,19 @@ where
         }
     }
 
-    /// Holds a write that has just committed until the replicator has applied it, for at most
-    /// `wait_on_write`, the limit in effect when the statement started. Runs after every
-    /// statement, with its `result`.
+    /// Holds a write that has just committed until the replicator has applied it, or has the
+    /// session's next read from a deep cache wait for it, as `wait_on_write`, the wait in effect
+    /// when the statement started, says. Runs after every statement, with its `result`.
     async fn hold_committed_write(
         state: &mut BackendState<DB>,
-        wait_on_write: Option<Duration>,
+        wait_on_write: Option<Hold>,
         result: &Result<QueryResult<'_, DB>, DB::Error>,
     ) {
         let committed = state.write_tracker.take_committed_write(state.proxy_state);
         let Ok(result) = result else { return };
-        let (Some(limit), Some(upstream_config)) = (wait_on_write, &state.upstream_config) else {
+        let (Some(Hold { limit, on }), Some(upstream_config)) =
+            (wait_on_write, &state.upstream_config)
+        else {
             return;
         };
         let upstream_result = match result {
@@ -2795,7 +2803,23 @@ where
                 Arc::clone(&state.authority),
             )
         });
-        let ack = write_acks.wait_applied(limit, position).await;
+        let ack = match on {
+            WaitOn::Write => write_acks.hold_write(limit, position).await,
+            // The write is released once its position is known, and the next read waits for it.
+            WaitOn::Read => {
+                let position = match position {
+                    Some(position) => Ok(position),
+                    None => write_acks
+                        .marker_position(limit)
+                        .await
+                        .map(WritePosition::Lsn),
+                };
+                match position {
+                    Ok(position) => return state.write_tracker.set_read_fence(position, limit),
+                    Err(ack) => ack,
+                }
+            }
+        };
         state.write_tracker.on_write_ack(ack);
     }
 

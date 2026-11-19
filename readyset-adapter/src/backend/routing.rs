@@ -20,11 +20,12 @@ use readyset_sql_passes::adapter_rewrites::{
     self, AdapterRewriteParams, DfQueryParameters, QueryParameters,
 };
 use readyset_util::redacted::Sensitive;
+use replication_offset::WritePosition;
 use schema_catalog::SchemaGeneration;
 use tracing::{trace, warn};
 
 use crate::query_status_cache::QueryStatusCache;
-use crate::write_ack::WriteAck;
+use crate::write_ack::{WriteAck, WriteAcks};
 
 /// A state machine representing how statements are proxied upstream for a particular instance of a
 /// backend.
@@ -225,6 +226,21 @@ impl ProxyState {
     }
 }
 
+/// What the session's reads wait for after its committed writes.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+enum WriteState {
+    /// Nothing: the caches hold every write the session was told had committed, as far as it
+    /// knows.
+    #[default]
+    Applied,
+    /// The next read from a deep cache waits, at most this long, for the replicator to apply the
+    /// writes up to this position.
+    Fence(WritePosition, Duration),
+    /// A write was released before the replicator confirmed it. Every read skips the caches
+    /// until a later write is confirmed.
+    Unconfirmed,
+}
+
 /// Session-level write tracking. Drives two separate rules from a single source of
 /// truth (the wall-clock time of the most recent write the session has issued):
 ///
@@ -259,7 +275,7 @@ impl ProxyState {
 /// ROLLBACK. `opportunistic_ryw_active()` checks the precomputed deadline (with
 /// lazy-clear when stale), giving the read path a near-zero check once the window has
 /// elapsed.
-#[derive(Debug, Default, Clone, Copy)]
+#[derive(Debug, Default, Clone)]
 pub(super) struct SessionWriteTracker {
     /// Configured opportunistic read-your-writes window. `None` disables the feature;
     /// the read path then never pays the `Instant::now()` comparison.
@@ -282,9 +298,9 @@ pub(super) struct SessionWriteTracker {
     in_trx: bool,
     /// Whether autocommit is off, so that every write waits for a COMMIT.
     autocommit_off: bool,
-    /// Whether the latest held write was released before the replicator confirmed it. Every
-    /// read skips the caches until a later held write is confirmed.
-    unconfirmed_write: bool,
+    /// What the session's reads wait for after its committed writes, as the outcome of each of
+    /// them leaves it.
+    write_state: WriteState,
 }
 
 impl SessionWriteTracker {
@@ -300,7 +316,7 @@ impl SessionWriteTracker {
             committed_write: false,
             in_trx: false,
             autocommit_off: false,
-            unconfirmed_write: false,
+            write_state: WriteState::Applied,
         }
     }
 
@@ -374,16 +390,62 @@ impl SessionWriteTracker {
     /// session committed before it.
     pub(super) fn on_write_ack(&mut self, ack: WriteAck) {
         match ack {
-            WriteAck::Applied => self.unconfirmed_write = false,
-            WriteAck::Unconfirmed => self.unconfirmed_write = true,
+            WriteAck::Applied => self.write_state = WriteState::Applied,
+            WriteAck::Unconfirmed => self.write_state = WriteState::Unconfirmed,
             WriteAck::NotHeld => {}
         }
     }
 
-    /// Lets reads use the caches again after an unconfirmed write. A session that stops holding
-    /// its writes no longer asks to read them.
+    /// Lets reads use the caches again after an unconfirmed write, once the session no longer
+    /// waits for its writes. A read fence stays, as the writes behind it were acknowledged
+    /// before they were applied.
     pub(super) fn forget_unconfirmed_write(&mut self) {
-        self.unconfirmed_write = false;
+        if self.write_state == WriteState::Unconfirmed {
+            self.write_state = WriteState::Applied;
+        }
+    }
+
+    /// Has the session's next read from a deep cache wait up to `limit` for the replicator to
+    /// apply the write at `position`, and the writes of an earlier fence. A replica can apply
+    /// GTIDs out of order, so a fence keeps each of them. One that grows too large has the
+    /// session's reads skip the caches instead.
+    pub(super) fn set_read_fence(&mut self, position: WritePosition, limit: Duration) {
+        self.write_state = match mem::take(&mut self.write_state) {
+            WriteState::Fence(mut fence, _) => {
+                if let Err(error) = fence.union_with(&position) {
+                    warn!(%error, "Failed to extend a read fence");
+                    WriteState::Unconfirmed
+                } else if fence_ranges(&fence) > MAX_FENCE_RANGES {
+                    WriteState::Unconfirmed
+                } else {
+                    WriteState::Fence(fence, limit)
+                }
+            }
+            WriteState::Applied | WriteState::Unconfirmed => WriteState::Fence(position, limit),
+        };
+    }
+
+    /// Waits, before a read from a deep cache, until the replicator has applied the writes up to
+    /// the session's fence. Returns why the read may not use the cache, if the wait reached its
+    /// limit, and records the skip-cache metric with it.
+    pub(super) async fn wait_for_read_fence(
+        &mut self,
+        write_acks: Option<&WriteAcks>,
+        query_id: impl FnOnce() -> String,
+    ) -> Option<&'static str> {
+        let (position, limit) = match mem::take(&mut self.write_state) {
+            WriteState::Fence(position, limit) => (position, limit),
+            state => {
+                self.write_state = state;
+                return None;
+            }
+        };
+        let ack = write_acks?.wait_applied(limit, Some(position)).await;
+        self.on_write_ack(ack);
+        (ack == WriteAck::Unconfirmed).then(|| {
+            record_skip_cache(query_id(), "deep", "unconfirmed_write");
+            "unconfirmed_write"
+        })
     }
 
     /// Returns `true` when a write has been observed since the current transaction began.
@@ -414,6 +476,18 @@ impl SessionWriteTracker {
             }
             None => false,
         }
+    }
+}
+
+/// The most GTID ranges a read fence keeps. A session whose writes interleave with others' adds a
+/// range for each of them.
+const MAX_FENCE_RANGES: usize = 64;
+
+/// How many ranges `position` holds.
+fn fence_ranges(position: &WritePosition) -> usize {
+    match position {
+        WritePosition::Lsn(_) => 1,
+        WritePosition::Gtids(gtids) => gtids.iter().map(|(_, ranges)| ranges.len()).sum(),
     }
 }
 
@@ -564,7 +638,7 @@ impl<'session> SelectRouter<'session> {
         query_id: impl FnOnce() -> String,
     ) -> Option<&'static str> {
         // The caches may lack a write the session was told had committed.
-        if write_tracker.unconfirmed_write {
+        if write_tracker.write_state == WriteState::Unconfirmed {
             if record_skip {
                 record_skip_cache(query_id(), cache_type, "unconfirmed_write");
             }
@@ -723,6 +797,8 @@ fn inline_literal_cache_for(
 mod tests {
     use std::cell::Cell;
 
+    use replication_offset::GtidSet;
+
     use super::*;
 
     /// The verdict tracks [`ProxyState::should_skip_cache_for`], the reason tracks
@@ -767,6 +843,65 @@ mod tests {
         tracker.on_write_ack(WriteAck::Unconfirmed);
         tracker.forget_unconfirmed_write();
         assert_eq!(skip(&mut tracker, ProxyState::Fallback), None);
+    }
+
+    /// A write that is not confirmed replaces the read fence of the writes before it.
+    #[test]
+    fn the_latest_write_decides_the_read_fence() {
+        let mut tracker = SessionWriteTracker::new(None);
+        let skip = |tracker: &mut SessionWriteTracker, cache_type| {
+            SelectRouter::cache_skip_reason(
+                ProxyState::Fallback,
+                tracker,
+                TrxCachePolicy::Always,
+                cache_type,
+                true,
+                || "q1".to_string(),
+            )
+        };
+        let fence = |lsn: i64| WriteState::Fence(WritePosition::Lsn(lsn.into()), LIMIT);
+        const LIMIT: Duration = Duration::from_millis(100);
+
+        // A later write that is not confirmed outlasts the fence of an earlier one.
+        tracker.set_read_fence(WritePosition::Lsn(0x100.into()), LIMIT);
+        tracker.on_write_ack(WriteAck::Unconfirmed);
+        assert_eq!(skip(&mut tracker, "deep"), Some("unconfirmed_write"));
+
+        // The fence of a later write has the next deep cache read wait for it instead.
+        tracker.set_read_fence(WritePosition::Lsn(0x200.into()), LIMIT);
+        assert_eq!(skip(&mut tracker, "deep"), None);
+        assert_eq!(tracker.write_state, fence(0x200));
+
+        // A session that stops waiting still has its next read wait for the writes before.
+        tracker.forget_unconfirmed_write();
+        assert_eq!(tracker.write_state, fence(0x200));
+        tracker.on_write_ack(WriteAck::Applied);
+        assert_eq!(tracker.write_state, WriteState::Applied);
+    }
+
+    /// A fence of GTIDs keeps every write, as a replica can apply them out of order, and one that
+    /// grows too large sends reads upstream.
+    #[test]
+    fn a_read_fence_of_gtids_keeps_every_write() {
+        let mut tracker = SessionWriteTracker::new(None);
+        let limit = Duration::from_millis(100);
+        let gtid = |n: u64| {
+            let gtids = GtidSet::parse(&format!("3e11fa47-71ca-11e1-9e33-c80aa9429562:{n}"));
+            WritePosition::Gtids(gtids.unwrap())
+        };
+
+        // Each write of the session skips one of another session's.
+        for n in 0..MAX_FENCE_RANGES as u64 {
+            tracker.set_read_fence(gtid(2 * n + 1), limit);
+        }
+        let WriteState::Fence(fence, _) = &tracker.write_state else {
+            panic!("{:?} is not a fence", tracker.write_state);
+        };
+        assert!(fence.covers(&gtid(1)));
+        assert_eq!(fence_ranges(fence), MAX_FENCE_RANGES);
+
+        tracker.set_read_fence(gtid(2 * MAX_FENCE_RANGES as u64 + 1), limit);
+        assert_eq!(tracker.write_state, WriteState::Unconfirmed);
     }
 
     #[test]
