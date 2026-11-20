@@ -772,6 +772,17 @@ where
                 result
             }
             Ok(parsed_query) => {
+                // The upstream resolves the tables of `DROP TABLE` in the session's catalog.
+                let dropped_tables: Vec<_> = match &parsed_query {
+                    SqlQuery::DropTable(drop_stmt) => {
+                        let catalog = connectors.noria.upstream_database();
+                        let tables = drop_stmt.tables.iter().cloned();
+                        tables
+                            .map(|table| table.with_catalog(catalog.cloned()))
+                            .collect()
+                    }
+                    _ => Vec::new(),
+                };
                 let result = Self::query_adhoc_non_select(
                     connectors,
                     settings,
@@ -782,12 +793,10 @@ where
                 )
                 .await;
 
-                if let SqlQuery::DropTable(drop_stmt) = &parsed_query
-                    && result.is_ok()
-                {
+                if result.is_ok() {
                     state
                         .query_status_cache
-                        .invalidate_queries_referencing_tables(&drop_stmt.tables);
+                        .invalidate_queries_referencing_tables(&dropped_tables);
                 }
                 result
             }

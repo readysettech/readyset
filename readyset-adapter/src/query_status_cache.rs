@@ -1434,13 +1434,18 @@ impl QueryStatusCache {
                     if is_shallow_successful(status) {
                         return None;
                     }
-                    if let Some(referenced_tables) = extract_referenced_tables(query)
+                    if let Query::Parsed(request) = query
+                        && let Some(referenced_tables) = extract_referenced_tables(query)
                         && referenced_tables.iter().any(|table| {
                             if !dropped_names.contains(&table.name) {
                                 return false;
                             }
                             // Name matches; verify schema qualification if both present.
                             dropped_tables.iter().any(|dropped| {
+                                // A query references tables in its own catalog.
+                                if dropped.catalog != request.catalog {
+                                    return false;
+                                }
                                 match (&table.schema, &dropped.schema) {
                                     (Some(t_schema), Some(d_schema)) => {
                                         t_schema == d_schema && table.name == dropped.name
@@ -2247,6 +2252,24 @@ mod tests {
         cache.clear_proxied_queries();
         assert_eq!(cache.cached_list().len(), 2);
         assert_eq!(cache.proxied_list(CacheType::Deep).len(), 0);
+    }
+
+    #[test]
+    fn invalidate_queries_in_dropped_table_catalog() {
+        let cache = QueryStatusCache::new().style(MigrationStyle::Explicit);
+        let statement = select_statement("SELECT * FROM t1").unwrap();
+        let url_query = ViewCreateRequest::new(statement.clone(), vec![]);
+        let other_query = url_query.clone().with_catalog(Some("other".into()));
+        for query in [&url_query, &other_query] {
+            let state = MigrationState::Successful(CacheType::Deep);
+            cache.update_query_migration_state(query, state, None);
+        }
+
+        let dropped = Relation::new(Some("public".into()), "t1".into());
+        cache.invalidate_queries_referencing_tables(&[dropped.with_catalog(Some("other".into()))]);
+
+        let remaining: Vec<_> = cache.cached_list().into_iter().map(|(_, q, _)| q).collect();
+        assert_eq!(remaining, vec![Arc::new(url_query)]);
     }
 
     #[test]
