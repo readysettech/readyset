@@ -574,7 +574,7 @@ impl TryFrom<DfValue> for Value {
             DfValue::Float(f) => Ok(f.into()),
             DfValue::Double(f) => Ok(f.into()),
             DfValue::Text(_) | DfValue::TinyText(_) => Ok(Value::Text(value.try_into()?)),
-            DfValue::TimestampTz(ref ts) => Ok(Value::DateTime(ts.to_chrono().naive_utc())),
+            DfValue::TimestampTz(ref ts) => Ok(Value::DateTime(ts.to_chrono()?.naive_utc())),
             DfValue::Time(t) => Ok(Value::Time(t)),
             DfValue::ByteArray(t) => Ok(Value::ByteArray(t.as_ref().clone())),
             DfValue::Numeric(ref d) => Ok(Value::Numeric(d.as_ref().clone())),

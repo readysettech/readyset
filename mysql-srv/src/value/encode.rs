@@ -577,7 +577,9 @@ impl ToMySqlValue for TimestampTz {
         if self.is_zero() {
             return w.write_u8(0);
         }
-        let ts = self.to_chrono();
+        let ts = self
+            .to_chrono()
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
         match c.coltype {
             ColumnType::MYSQL_TYPE_DATETIME | ColumnType::MYSQL_TYPE_TIMESTAMP => {
                 // https://dev.mysql.com/doc/dev/mysql-server/latest/page_protocol_binary_resultset.html

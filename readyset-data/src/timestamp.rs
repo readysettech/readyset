@@ -74,8 +74,11 @@ impl TimestampTz {
     /// timezone-aware value.
     #[inline]
     pub fn to_local(&self) -> Self {
+        let Ok(dt) = self.to_chrono() else {
+            return *self;
+        };
         let mut ts = *self;
-        ts.datetime = self.to_chrono().with_timezone(&chrono::Local).naive_local();
+        ts.datetime = dt.with_timezone(&chrono::Local).naive_local();
         ts.extra[0] = 0;
         ts.extra[1] = 0;
         ts.extra[2] &= Self::ZERO_FLAG | Self::DATE_ONLY_FLAG | Self::SUBSECOND_DIGITS_BITS;
@@ -90,8 +93,11 @@ impl TimestampTz {
     /// timezone-aware value.
     #[inline]
     pub fn to_tz(&self, tz: &chrono_tz::Tz) -> Self {
+        let Ok(dt) = self.to_chrono() else {
+            return *self;
+        };
         let mut ts = *self;
-        ts.datetime = self.to_chrono().with_timezone(tz).naive_local();
+        ts.datetime = dt.with_timezone(tz).naive_local();
         ts.extra[0] = 0;
         ts.extra[1] = 0;
         ts.extra[2] &= Self::ZERO_FLAG | Self::DATE_ONLY_FLAG | Self::SUBSECOND_DIGITS_BITS;
@@ -106,8 +112,11 @@ impl TimestampTz {
     /// expecting a meaningful timezone-aware value.
     #[inline]
     pub fn to_fixed_offset(&self, tz: &FixedOffset) -> Self {
+        let Ok(dt) = self.to_chrono() else {
+            return *self;
+        };
         let mut ts = *self;
-        ts.datetime = self.to_chrono().with_timezone(tz).naive_local();
+        ts.datetime = dt.with_timezone(tz).naive_local();
         ts.extra[0] = 0;
         ts.extra[1] = 0;
         ts.extra[2] &= Self::ZERO_FLAG | Self::DATE_ONLY_FLAG | Self::SUBSECOND_DIGITS_BITS;
@@ -203,7 +212,7 @@ impl TimestampTz {
     /// Ensures that two `TimestampTz` values representing the same instant in time produce
     /// identical bytes when serialized, regardless of how they were constructed. This is
     /// required because RocksDB keys are compared byte-by-byte, bypassing the semantic
-    /// `Eq`/`Hash` impls (which correctly normalize via `to_chrono()`).
+    /// `Eq`/`Hash` impls (which compare the UTC instant).
     ///
     /// Normalization: for datetime/timestamp values, converts to UTC and sets offset to 0,
     /// matching PostgreSQL's internal storage semantics. The `TIMEZONE_FLAG` is always set so
@@ -266,18 +275,6 @@ impl TimestampTz {
     }
 }
 
-impl From<&TimestampTz> for DateTime<FixedOffset> {
-    fn from(ts: &TimestampTz) -> Self {
-        // need to make a local copy of the datetime as it's at an unaligned
-        // position in TimestampTz struct, and we need to pass a reference to
-        // the FixedOffset functions.
-        let dt = ts.datetime;
-        FixedOffset::east_opt(ts.get_offset())
-            .unwrap()
-            .from_utc_datetime(&dt)
-    }
-}
-
 impl fmt::Debug for TimestampTz {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("TimestampTz")
@@ -287,20 +284,20 @@ impl fmt::Debug for TimestampTz {
             .field("has_date_only", &self.has_date_only())
             .field("offset", &self.get_offset())
             .field("subsecond_digits", &self.subsecond_digits())
-            .field("ts", &self.to_chrono())
+            .field("ts", &self.to_chrono().ok())
             .finish()
     }
 }
 
 impl fmt::Display for TimestampTz {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let ts = self.to_chrono();
-
+        // The zero date takes the `is_zero` branches below, which do not read `ts`.
+        let ts = self.to_chrono().map_err(|_| fmt::Error);
         if self.has_date_only() {
             if self.is_zero() {
                 return write!(f, "0000-00-00");
             } else {
-                return write!(f, "{}", ts.format(DATE_FORMAT));
+                return write!(f, "{}", ts?.format(DATE_FORMAT));
             }
         }
 
@@ -308,7 +305,7 @@ impl fmt::Display for TimestampTz {
         if self.is_zero() {
             write!(f, "0000-00-00 00:00:00")?;
         } else {
-            write!(f, "{}", ts.format(TIMESTAMP_FORMAT))?;
+            write!(f, "{}", ts?.format(TIMESTAMP_FORMAT))?;
         }
 
         // Subsecond digits after time, before timezone
@@ -316,7 +313,7 @@ impl fmt::Display for TimestampTz {
             let micros = if self.is_zero() {
                 0
             } else {
-                ts.time().nanosecond() / 1000
+                ts?.time().nanosecond() / 1000
             };
             let micros_str = format!(
                 "{1:.0$}",
@@ -329,7 +326,7 @@ impl fmt::Display for TimestampTz {
         // Timezone offset last
         if self.has_timezone() {
             assert!(!self.is_zero(), "Zero date should not have timezone");
-            let offset = ts.offset().local_minus_utc();
+            let offset = ts?.offset().local_minus_utc();
             let sign = if offset >= 0 { '+' } else { '-' };
             let abs = offset.unsigned_abs();
             let hours = abs / 3600;
@@ -408,8 +405,22 @@ impl FromStr for TimestampTz {
 }
 
 impl TimestampTz {
-    pub fn to_chrono(&self) -> DateTime<FixedOffset> {
-        self.into()
+    /// Converts to a chrono datetime, failing for the zero date.
+    pub fn to_chrono(&self) -> ReadySetResult<DateTime<FixedOffset>> {
+        if self.is_zero() {
+            return Err(ReadySetError::DfValueConversionError {
+                src_type: "TimestampTz".to_string(),
+                target_type: "DateTime<FixedOffset>".to_string(),
+                details: "The zero date (0000-00-00) is not a valid datetime".to_string(),
+            });
+        }
+        // need to make a local copy of the datetime as it's at an unaligned
+        // position in TimestampTz struct, and we need to pass a reference to
+        // the FixedOffset functions.
+        let dt = self.datetime;
+        Ok(FixedOffset::east_opt(self.get_offset())
+            .unwrap()
+            .from_utc_datetime(&dt))
     }
 
     // MySQL can cast a timestamp into a signed/unsigned integer
@@ -419,16 +430,16 @@ impl TimestampTz {
     // +--------------------------------------------------------------+
     // |                                               20041019102354 |
     // +--------------------------------------------------------------+
-    fn datetime_as_int(&self) -> i64 {
+    fn datetime_as_int(&self) -> ReadySetResult<i64> {
         if self.has_date_only() {
             return self.date_as_int();
         }
 
         if self.is_zero() {
-            return 0;
+            return Ok(0);
         }
 
-        let naive = self.to_chrono().naive_local();
+        let naive = self.to_chrono()?.naive_local();
         let date = naive.date();
         let time = naive.time();
 
@@ -439,7 +450,12 @@ impl TimestampTz {
         let mm = time.minute() as i64;
         let ss = time.second() as i64;
 
-        year * 10_000_000_000 + month * 100_000_000 + day * 1_000_000 + hh * 10_000 + mm * 100 + ss
+        Ok(year * 10_000_000_000
+            + month * 100_000_000
+            + day * 1_000_000
+            + hh * 10_000
+            + mm * 100
+            + ss)
     }
 
     // MySQL can cast a timestamp containing a date into a signed/unsigned
@@ -450,18 +466,18 @@ impl TimestampTz {
     // |                                                200410191 |
     // +----------------------------------------------------------+
     // TODO: actually differentiate between date and datetime
-    fn date_as_int(&self) -> i64 {
+    fn date_as_int(&self) -> ReadySetResult<i64> {
         if self.is_zero() {
-            return 0;
+            return Ok(0);
         }
 
-        let date = self.to_chrono().naive_local().date();
+        let date = self.to_chrono()?.naive_local().date();
 
         let year = date.year() as i64;
         let month = date.month() as i64;
         let day = date.day() as i64;
 
-        year * 10_000 + month * 100 + day
+        Ok(year * 10_000 + month * 100 + day)
     }
 
     fn from_str_impl(ts: &str) -> anyhow::Result<TimestampTz> {
@@ -532,7 +548,7 @@ impl TimestampTz {
                 let mut ts: TimestampTz = if self.is_zero() {
                     Self::zero()
                 } else {
-                    self.to_chrono().naive_local().into()
+                    self.to_chrono()?.naive_local().into()
                 };
                 ts.set_subsecond_digits(subsecond_digits as u8);
                 Ok(DfValue::TimestampTz(ts))
@@ -553,7 +569,7 @@ impl TimestampTz {
                 let mut ts: TimestampTz = if self.is_zero() {
                     Self::zero()
                 } else if self.has_timezone() {
-                    self.to_chrono().naive_utc().into()
+                    self.to_chrono()?.naive_utc().into()
                 } else {
                     *self
                 };
@@ -564,14 +580,14 @@ impl TimestampTz {
                 let mut ts = if self.is_zero() {
                     Self::zero()
                 } else if self.has_timezone() {
-                    let datetime = self.to_chrono();
+                    let datetime = self.to_chrono()?;
                     let dd = datetime.timezone().from_utc_datetime(&NaiveDateTime::new(
                         datetime.date_naive(),
                         NaiveTime::from_hms_opt(0, 0, 0).unwrap(),
                     ));
                     dd.into()
                 } else {
-                    self.to_chrono().date_naive().into()
+                    self.to_chrono()?.date_naive().into()
                 };
                 ts.set_date_only();
                 Ok(DfValue::TimestampTz(ts))
@@ -587,15 +603,15 @@ impl TimestampTz {
                     })?
                     .into()
             } else {
-                self.to_chrono().naive_local().time().into()
+                self.to_chrono()?.naive_local().time().into()
             }),
 
-            DfType::BigInt => Ok(DfValue::Int(self.datetime_as_int())),
-            DfType::UnsignedBigInt => Ok(DfValue::UnsignedInt(self.datetime_as_int() as _)),
+            DfType::BigInt => Ok(DfValue::Int(self.datetime_as_int()?)),
+            DfType::UnsignedBigInt => Ok(DfValue::UnsignedInt(self.datetime_as_int()? as _)),
 
-            DfType::Int if self.has_date_only() => Ok(DfValue::Int(self.date_as_int())),
+            DfType::Int if self.has_date_only() => Ok(DfValue::Int(self.date_as_int()?)),
             DfType::UnsignedInt if self.has_date_only() => {
-                Ok(DfValue::UnsignedInt(self.date_as_int() as _))
+                Ok(DfValue::UnsignedInt(self.date_as_int()? as _))
             }
 
             DfType::Int
@@ -611,11 +627,11 @@ impl TimestampTz {
                 details: "Out of range".to_string(),
             }),
 
-            DfType::Double => Ok(DfValue::Double(self.datetime_as_int() as _)),
-            DfType::Float => Ok(DfValue::Float(self.datetime_as_int() as _)),
+            DfType::Double => Ok(DfValue::Double(self.datetime_as_int()? as _)),
+            DfType::Float => Ok(DfValue::Float(self.datetime_as_int()? as _)),
 
             DfType::Numeric { .. } => Ok(DfValue::Numeric(std::sync::Arc::new(
-                self.datetime_as_int().into(),
+                self.datetime_as_int()?.into(),
             ))),
 
             // A timestamp is truthy unless it is the zero timestamp, matching DfValue::is_truthy.
@@ -674,7 +690,7 @@ impl TimestampTz {
 
 impl PartialEq for TimestampTz {
     fn eq(&self, other: &Self) -> bool {
-        (self.is_zero() && other.is_zero()) || self.to_chrono() == other.to_chrono()
+        (self.is_zero() && other.is_zero()) || { self.datetime } == { other.datetime }
     }
 }
 
@@ -688,14 +704,14 @@ impl PartialOrd for TimestampTz {
 
 impl Ord for TimestampTz {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.to_chrono().cmp(&other.to_chrono())
+        { self.datetime }.cmp(&{ other.datetime })
     }
 }
 
 impl Hash for TimestampTz {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
         self.is_zero().hash(state);
-        self.to_chrono().hash(state)
+        { self.datetime }.hash(state)
     }
 }
 
@@ -906,11 +922,20 @@ mod tests {
     }
 
     #[test]
+    fn zero_date_has_no_chrono_value() {
+        let zero = TimestampTz::zero();
+        assert!(zero.to_chrono().is_err());
+        assert_eq!(zero.to_string(), "0000-00-00 00:00:00");
+        assert!(zero.to_tz(&chrono_tz::Tz::America__New_York).is_zero());
+    }
+
+    #[test]
     fn timestamp_from_str() {
         assert_eq!(
             TimestampTz::from_str("1000-01-01 00:00:00.000000")
                 .unwrap()
                 .to_chrono()
+                .unwrap()
                 .naive_local(),
             chrono::NaiveDate::from_ymd_opt(1000, 1, 1)
                 .unwrap()
@@ -922,6 +947,7 @@ mod tests {
             TimestampTz::from_str("9999-12-31 23:59:59.999999")
                 .unwrap()
                 .to_chrono()
+                .unwrap()
                 .naive_local(),
             chrono::NaiveDate::from_ymd_opt(9999, 12, 31)
                 .unwrap()
@@ -933,6 +959,7 @@ mod tests {
             TimestampTz::from_str("9999-12-31 23:59:59.99")
                 .unwrap()
                 .to_chrono()
+                .unwrap()
                 .naive_local(),
             chrono::NaiveDate::from_ymd_opt(9999, 12, 31)
                 .unwrap()
@@ -944,6 +971,7 @@ mod tests {
             TimestampTz::from_str("2012-02-09 12:12:12")
                 .unwrap()
                 .to_chrono()
+                .unwrap()
                 .naive_local(),
             chrono::NaiveDate::from_ymd_opt(2012, 2, 9)
                 .unwrap()
@@ -956,6 +984,7 @@ mod tests {
             TimestampTz::from_str("2012-02-09T12:12:12")
                 .unwrap()
                 .to_chrono()
+                .unwrap()
                 .naive_local(),
             chrono::NaiveDate::from_ymd_opt(2012, 2, 9)
                 .unwrap()
@@ -966,7 +995,8 @@ mod tests {
         assert_eq!(
             TimestampTz::from_str("2004-10-19 10:23:54+02")
                 .unwrap()
-                .to_chrono(),
+                .to_chrono()
+                .unwrap(),
             chrono::FixedOffset::east_opt(2 * 60 * 60)
                 .unwrap()
                 .with_ymd_and_hms(2004, 10, 19, 10, 23, 54)
@@ -978,7 +1008,8 @@ mod tests {
         assert_eq!(
             TimestampTz::from_str("2004-10-19T10:23:54+02")
                 .unwrap()
-                .to_chrono(),
+                .to_chrono()
+                .unwrap(),
             chrono::FixedOffset::east_opt(2 * 60 * 60)
                 .unwrap()
                 .with_ymd_and_hms(2004, 10, 19, 10, 23, 54)
@@ -989,7 +1020,8 @@ mod tests {
         assert_eq!(
             TimestampTz::from_str("2004-10-19 10:23:54.1234+02")
                 .unwrap()
-                .to_chrono(),
+                .to_chrono()
+                .unwrap(),
             chrono::FixedOffset::east_opt(2 * 60 * 60)
                 .unwrap()
                 .from_local_datetime(&NaiveDateTime::new(
@@ -1003,7 +1035,8 @@ mod tests {
         assert_eq!(
             TimestampTz::from_str("2004-10-19 10:23:54+02 BC")
                 .unwrap()
-                .to_chrono(),
+                .to_chrono()
+                .unwrap(),
             chrono::FixedOffset::east_opt(2 * 60 * 60)
                 .unwrap()
                 .with_ymd_and_hms(-2003, 10, 19, 10, 23, 54)
@@ -1014,7 +1047,8 @@ mod tests {
         assert_eq!(
             TimestampTz::from_str("10000-10-19 10:23:54+02")
                 .unwrap()
-                .to_chrono(),
+                .to_chrono()
+                .unwrap(),
             chrono::FixedOffset::east_opt(2 * 60 * 60)
                 .unwrap()
                 .with_ymd_and_hms(10000, 10, 19, 10, 23, 54)
@@ -1028,7 +1062,8 @@ mod tests {
         assert_eq!(
             TimestampTz::from_str("0005-02-29 12:34:56+00 BC")
                 .unwrap()
-                .to_chrono(),
+                .to_chrono()
+                .unwrap(),
             chrono::FixedOffset::east_opt(0)
                 .unwrap()
                 .with_ymd_and_hms(year_5_bce, 2, 29, 12, 34, 56)
@@ -1039,7 +1074,8 @@ mod tests {
         assert_eq!(
             TimestampTz::from_str("0005-02-21 12:34:56 BC")
                 .unwrap()
-                .to_chrono(),
+                .to_chrono()
+                .unwrap(),
             chrono::FixedOffset::east_opt(0)
                 .unwrap()
                 .with_ymd_and_hms(year_5_bce, 2, 21, 12, 34, 56)
@@ -1112,7 +1148,7 @@ mod tests {
         let plus5 = FixedOffset::east_opt(5 * 3600).unwrap();
         let shifted = utc_ts.to_fixed_offset(&plus5);
         assert_eq!(
-            shifted.to_chrono().naive_local(),
+            shifted.to_chrono().unwrap().naive_local(),
             NaiveDate::from_ymd_opt(2024, 6, 15)
                 .unwrap()
                 .and_hms_opt(17, 0, 0)
@@ -1122,7 +1158,7 @@ mod tests {
         let minus5 = FixedOffset::east_opt(-5 * 3600).unwrap();
         let shifted_neg = utc_ts.to_fixed_offset(&minus5);
         assert_eq!(
-            shifted_neg.to_chrono().naive_local(),
+            shifted_neg.to_chrono().unwrap().naive_local(),
             NaiveDate::from_ymd_opt(2024, 6, 15)
                 .unwrap()
                 .and_hms_opt(7, 0, 0)
@@ -1132,7 +1168,7 @@ mod tests {
         let utc = FixedOffset::east_opt(0).unwrap();
         let shifted_zero = utc_ts.to_fixed_offset(&utc);
         assert_eq!(
-            shifted_zero.to_chrono().naive_local(),
+            shifted_zero.to_chrono().unwrap().naive_local(),
             NaiveDate::from_ymd_opt(2024, 6, 15)
                 .unwrap()
                 .and_hms_opt(12, 0, 0)
@@ -1148,7 +1184,7 @@ mod tests {
         let shifted = ts.to_fixed_offset(&plus5);
         assert_eq!(shifted.subsecond_digits(), 6);
         assert_eq!(
-            shifted.to_chrono().naive_local(),
+            shifted.to_chrono().unwrap().naive_local(),
             NaiveDate::from_ymd_opt(2024, 6, 15)
                 .unwrap()
                 .and_hms_micro_opt(17, 0, 0, 123456)
@@ -1184,7 +1220,7 @@ mod tests {
         let plus5 = FixedOffset::east_opt(5 * 3600).unwrap();
         let shifted = ts.to_fixed_offset(&plus5);
         assert_eq!(
-            shifted.to_chrono().naive_local(),
+            shifted.to_chrono().unwrap().naive_local(),
             NaiveDate::from_ymd_opt(2025, 1, 1)
                 .unwrap()
                 .and_hms_opt(4, 0, 0)
@@ -1203,7 +1239,7 @@ mod tests {
         let minus530 = FixedOffset::east_opt(-(5 * 3600 + 30 * 60)).unwrap();
         let shifted = ts.to_fixed_offset(&minus530);
         assert_eq!(
-            shifted.to_chrono().naive_local(),
+            shifted.to_chrono().unwrap().naive_local(),
             NaiveDate::from_ymd_opt(2024, 6, 15)
                 .unwrap()
                 .and_hms_opt(6, 30, 0)
@@ -1222,7 +1258,7 @@ mod tests {
         );
         let shifted = ts.to_tz(&chrono_tz::America::New_York);
         assert_eq!(
-            shifted.to_chrono().naive_local(),
+            shifted.to_chrono().unwrap().naive_local(),
             NaiveDate::from_ymd_opt(2024, 6, 15)
                 .unwrap()
                 .and_hms_opt(8, 0, 0)
@@ -1241,7 +1277,7 @@ mod tests {
         );
         let shifted = ts.to_tz(&chrono_tz::America::New_York);
         assert_eq!(
-            shifted.to_chrono().naive_local(),
+            shifted.to_chrono().unwrap().naive_local(),
             NaiveDate::from_ymd_opt(2024, 1, 15)
                 .unwrap()
                 .and_hms_opt(7, 0, 0)
@@ -1257,7 +1293,7 @@ mod tests {
         assert_eq!(shifted.subsecond_digits(), 6);
         // Asia/Kolkata is UTC+5:30 → 17:30:00.123456
         assert_eq!(
-            shifted.to_chrono().naive_local(),
+            shifted.to_chrono().unwrap().naive_local(),
             NaiveDate::from_ymd_opt(2024, 6, 15)
                 .unwrap()
                 .and_hms_micro_opt(17, 30, 0, 123456)
@@ -1277,7 +1313,7 @@ mod tests {
         assert!(!shifted.has_timezone());
         assert_eq!(shifted.get_offset(), 0);
         assert_eq!(
-            shifted.to_chrono().naive_local(),
+            shifted.to_chrono().unwrap().naive_local(),
             NaiveDate::from_ymd_opt(2024, 6, 15)
                 .unwrap()
                 .and_hms_opt(3, 0, 0)
@@ -1297,7 +1333,7 @@ mod tests {
         );
         let shifted = ts.to_tz(&chrono_tz::America::New_York);
         assert_eq!(
-            shifted.to_chrono().naive_local(),
+            shifted.to_chrono().unwrap().naive_local(),
             NaiveDate::from_ymd_opt(2024, 3, 10)
                 .unwrap()
                 .and_hms_opt(3, 30, 0)
@@ -1522,8 +1558,8 @@ mod tests {
             prop_assume!(!ts.is_zero());
             let normalized = ts.normalize_for_key();
             prop_assert_eq!(
-                ts.to_chrono().naive_utc(),
-                normalized.to_chrono().naive_utc(),
+                ts.to_chrono().unwrap().naive_utc(),
+                normalized.to_chrono().unwrap().naive_utc(),
                 "UTC instant must survive normalization"
             );
         }

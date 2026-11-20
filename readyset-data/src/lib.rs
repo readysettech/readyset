@@ -1801,7 +1801,7 @@ impl<'a> TryFrom<&'a DfValue> for NaiveDateTime {
 
     fn try_from(data: &'a DfValue) -> Result<Self, Self::Error> {
         match *data {
-            DfValue::TimestampTz(ref dt) => Ok(dt.to_chrono().naive_utc()),
+            DfValue::TimestampTz(ref dt) => Ok(dt.to_chrono()?.naive_utc()),
             _ => Err(Self::Error::DfValueConversionError {
                 src_type: "DfValue".to_string(),
                 target_type: "NaiveDateTime".to_string(),
@@ -1815,7 +1815,7 @@ impl<'a> TryFrom<&'a DfValue> for DateTime<FixedOffset> {
 
     fn try_from(data: &'a DfValue) -> Result<Self, Self::Error> {
         match *data {
-            DfValue::TimestampTz(dt) => Ok(dt.to_chrono()),
+            DfValue::TimestampTz(dt) => dt.to_chrono(),
             _ => Err(Self::Error::DfValueConversionError {
                 src_type: "DfValue".to_string(),
                 target_type: "DateTime<FixedOffset>".to_string(),
@@ -1830,7 +1830,7 @@ impl<'a> TryFrom<&'a DfValue> for NaiveDate {
 
     fn try_from(data: &'a DfValue) -> Result<Self, Self::Error> {
         match *data {
-            DfValue::TimestampTz(ref dt) => Ok(dt.to_chrono().naive_local().date()),
+            DfValue::TimestampTz(ref dt) => Ok(dt.to_chrono()?.naive_local().date()),
             _ => Err(Self::Error::DfValueConversionError {
                 src_type: "DfValue".to_string(),
                 target_type: "NaiveDate".to_string(),
@@ -2270,10 +2270,12 @@ impl ToSql for DfValue {
                 <&str>::try_from(self).unwrap().to_sql(ty, out)
             }
             (Self::TimestampTz(x), &Type::DATE) => {
-                x.to_chrono().naive_local().date().to_sql(ty, out)
+                x.to_chrono()?.naive_local().date().to_sql(ty, out)
             }
-            (Self::TimestampTz(x), &Type::TIMESTAMP) => x.to_chrono().naive_local().to_sql(ty, out),
-            (Self::TimestampTz(ref ts), _) => ts.to_chrono().to_sql(ty, out),
+            (Self::TimestampTz(x), &Type::TIMESTAMP) => {
+                x.to_chrono()?.naive_local().to_sql(ty, out)
+            }
+            (Self::TimestampTz(ref ts), _) => ts.to_chrono()?.to_sql(ty, out),
             (Self::Time(x), _) => NaiveTime::from(*x).to_sql(ty, out),
             (Self::ByteArray(ref array), _) => array.as_ref().to_sql(ty, out),
             (Self::BitVector(ref bits), _) => bits.as_ref().to_sql(ty, out),
@@ -2453,7 +2455,7 @@ impl TryFrom<&DfValue> for mysql_common::value::Value {
             DfValue::Numeric(d) => Ok(Value::from(d.as_ref())),
             DfValue::Text(_) | DfValue::TinyText(_) => Ok(Value::Bytes(Vec::<u8>::try_from(dt)?)),
             DfValue::TimestampTz(val) if val.is_zero() => Ok(Value::Date(0, 0, 0, 0, 0, 0, 0)),
-            DfValue::TimestampTz(val) => Ok(val.to_chrono().naive_utc().into()),
+            DfValue::TimestampTz(val) => Ok(val.to_chrono()?.naive_utc().into()),
             DfValue::Time(val) => Ok(Value::Time(
                 !val.is_positive(),
                 (val.hour() / 24).into(),
@@ -3214,8 +3216,9 @@ mod tests {
 
         prop_assume!(match dt {
             DfValue::TimestampTz(t)
-                if t.to_chrono().naive_local().date().year() < 1000
-                    || t.to_chrono().naive_local().date().year() > 9999 =>
+                if t.is_zero()
+                    || t.to_chrono().unwrap().naive_local().date().year() < 1000
+                    || t.to_chrono().unwrap().naive_local().date().year() > 9999 =>
                 false,
             DfValue::ByteArray(_)
             | DfValue::BitVector(_)

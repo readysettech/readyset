@@ -80,9 +80,9 @@ impl serde::ser::Serialize for DfValue {
             DfValue::BitVector(bits) => serialize_variant(serializer, Variant::BitVector, &bits),
             DfValue::TimestampTz(ts) => {
                 let extra = ts.extra;
-                let nt = ts.to_chrono();
-                let ts = nt.naive_utc().and_utc().timestamp() as u64 as u128
-                    + ((nt.naive_utc().and_utc().timestamp_subsec_nanos() as u128) << 64);
+                let nt = { ts.datetime }.and_utc();
+                let ts =
+                    nt.timestamp() as u64 as u128 + ((nt.timestamp_subsec_nanos() as u128) << 64);
                 serialize_variant(serializer, Variant::TimestampTz, &(ts, extra))
             }
             DfValue::Array(vs) => serialize_variant(serializer, Variant::Array, &vs),

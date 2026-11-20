@@ -645,7 +645,7 @@ mod tests {
         let tz = SessionTimezone::FixedOffset(FixedOffset::east_opt(5 * 3600).unwrap());
         let result = tz.convert(&ts);
         assert_eq!(
-            result.to_chrono().naive_local(),
+            result.to_chrono().unwrap().naive_local(),
             NaiveDate::from_ymd_opt(2024, 6, 15)
                 .unwrap()
                 .and_hms_opt(17, 0, 0)
@@ -684,7 +684,7 @@ mod tests {
         );
         let result = tz.convert(&summer);
         assert_eq!(
-            result.to_chrono().naive_local(),
+            result.to_chrono().unwrap().naive_local(),
             NaiveDate::from_ymd_opt(2024, 6, 15)
                 .unwrap()
                 .and_hms_opt(8, 0, 0)
@@ -701,7 +701,7 @@ mod tests {
         );
         let result = tz.convert(&winter);
         assert_eq!(
-            result.to_chrono().naive_local(),
+            result.to_chrono().unwrap().naive_local(),
             NaiveDate::from_ymd_opt(2024, 1, 15)
                 .unwrap()
                 .and_hms_opt(7, 0, 0)

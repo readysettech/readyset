@@ -248,9 +248,9 @@ fn value(i: &[u8]) -> IResult<&[u8], Value> {
                 match TimestampTz::from_str(ts.as_ref()) {
                     Ok(ts) => {
                         if ts.has_timezone() {
-                            Some(Value::TimestampTz(ts.to_chrono()))
+                            Some(Value::TimestampTz(ts.to_chrono().ok()?))
                         } else {
-                            Some(Value::DateTime(ts.to_chrono().naive_utc()))
+                            Some(Value::DateTime(ts.to_chrono().ok()?.naive_utc()))
                         }
                     }
                     Err(_) => None,

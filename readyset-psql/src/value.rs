@@ -6,7 +6,9 @@ use postgres_types::Kind;
 use ps::PsqlValue;
 use ps::util::type_is_oid;
 use psql_srv as ps;
-use readyset_data::{Array, DfValue, parse_box, parse_interval, parse_path, parse_point};
+use readyset_data::{
+    Array, DfValue, TimestampTz, parse_box, parse_interval, parse_path, parse_point,
+};
 use readyset_decimal::Decimal;
 use tokio_postgres::types::Type;
 use tracing::{error, trace};
@@ -44,6 +46,11 @@ impl TryFrom<TypedDfValue<'_>> for PsqlValue {
                 .cloned()
         };
 
+        let to_chrono = |ts: TimestampTz| {
+            ts.to_chrono()
+                .map_err(|e| ps::Error::InternalError(e.to_string()))
+        };
+
         match (v.col_type, v.value) {
             (_, DfValue::None) => Ok(PsqlValue::Null),
             (&Type::CHAR, DfValue::Int(v)) => Ok(PsqlValue::Char(v.try_into()?)),
@@ -78,13 +85,13 @@ impl TryFrom<TypedDfValue<'_>> for PsqlValue {
                 Ok(PsqlValue::Text(t.as_str().into()))
             }
             (&Type::TIMESTAMP, DfValue::TimestampTz(v)) => {
-                Ok(PsqlValue::Timestamp(v.to_chrono().naive_local()))
+                Ok(PsqlValue::Timestamp(to_chrono(v)?.naive_local()))
             }
             (&Type::TIMESTAMPTZ, DfValue::TimestampTz(v)) => {
-                Ok(PsqlValue::TimestampTz(v.to_chrono()))
+                Ok(PsqlValue::TimestampTz(to_chrono(v)?))
             }
             (&Type::DATE, DfValue::TimestampTz(v)) => {
-                Ok(PsqlValue::Date(v.to_chrono().naive_local().date()))
+                Ok(PsqlValue::Date(to_chrono(v)?.naive_local().date()))
             }
             (&Type::TIME, DfValue::Time(t)) => Ok(PsqlValue::Time((t).into())),
             (&Type::BOOL, DfValue::UnsignedInt(v)) => Ok(PsqlValue::Bool(v != 0)),

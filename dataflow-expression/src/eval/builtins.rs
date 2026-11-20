@@ -613,7 +613,7 @@ fn extract_from_timestamptz(field: TimestampField, tz: &TimestampTz) -> ReadySet
     if tz.is_zero() {
         return Ok((0_i32).into());
     }
-    let dt_utc = tz.to_chrono().naive_utc();
+    let dt_utc = tz.to_chrono()?.naive_utc();
     let result: DfValue = match field {
         TimestampField::Millennium => years_term(dt_utc.year(), 1000).into(),
         TimestampField::Century => years_term(dt_utc.year(), 100).into(),
@@ -1638,7 +1638,7 @@ impl BuiltinFunction {
                     }
                 };
 
-                let datetime = timestamptz.to_chrono();
+                let datetime = timestamptz.to_chrono()?;
                 Ok(DfValue::from(
                     date_trunc(precision, datetime.naive_utc()).unwrap(),
                 ))
@@ -1655,7 +1655,7 @@ impl BuiltinFunction {
                 if let (DfType::Double, Some(units)) = (ty, units_in_second) {
                     let (seconds, micros) = match &ts {
                         DfValue::TimestampTz(tz) => {
-                            let dt = tz.to_chrono().naive_utc();
+                            let dt = tz.to_chrono()?.naive_utc();
                             (dt.second(), dt.nanosecond() / NANOS_IN_MICRO)
                         }
                         DfValue::Time(tm) => (u32::from(tm.seconds()), tm.microseconds()),
@@ -1793,9 +1793,9 @@ impl BuiltinFunction {
 
                 let (datetime, tz) = match datetime_val {
                     DfValue::TimestampTz(ts) if ts.has_timezone() => {
-                        (ts.to_chrono(), Some(ts.to_chrono().timezone()))
+                        (ts.to_chrono()?, Some(ts.to_chrono()?.timezone()))
                     }
-                    DfValue::TimestampTz(ts) => (ts.to_chrono(), None),
+                    DfValue::TimestampTz(ts) => (ts.to_chrono()?, None),
                     _ => {
                         return Err(invalid_query_err!(
                             "Bucket function requires a timestamp or timestamptz argument"

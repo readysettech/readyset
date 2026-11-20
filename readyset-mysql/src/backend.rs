@@ -165,13 +165,10 @@ async fn write_column<S: AsyncRead + AsyncWrite + Unpin>(
             | mysql_srv::ColumnType::MYSQL_TYPE_TIMESTAMP
             | mysql_srv::ColumnType::MYSQL_TYPE_TIMESTAMP2 => rw.write_col(ts),
             mysql_srv::ColumnType::MYSQL_TYPE_DATE => {
-                // NOTE: `to_chrono()` panics on a zero TIMESTAMP, so the
-                // `is_zero()` guard is load-bearing for panic prevention —
-                // do not remove without first checking `TimestampTz::to_chrono`.
                 if ts.is_zero() {
                     rw.write_col(ts)
                 } else {
-                    rw.write_col(ts.to_chrono().naive_utc().date())
+                    rw.write_col(ts.to_chrono()?.naive_utc().date())
                 }
             }
             // e.g. IFNULL(datetime_col, text_literal): text-family coltype, timestamp value. A

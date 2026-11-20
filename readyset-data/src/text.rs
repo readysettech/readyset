@@ -688,7 +688,7 @@ pub(crate) trait TextCoerce: Sized + Clone + Into<DfValue> {
                     if ts.is_zero() {
                         ts.coerce_to(to_ty)
                     } else {
-                        Ok(DfValue::TimestampTz(ts.to_chrono().date_naive().into()))
+                        Ok(DfValue::TimestampTz(ts.to_chrono()?.date_naive().into()))
                     }
                 }),
 

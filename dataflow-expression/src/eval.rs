@@ -569,19 +569,19 @@ impl Expr {
                     DfValue::TimestampTz(tmz) => {
                         if tmz.has_timezone() {
                             // Shift the existing timezone to `at_time_zone`, and drop it.
-                            let dt = tmz.to_chrono().with_timezone(at_time_zone).naive_local();
+                            let dt = tmz.to_chrono()?.with_timezone(at_time_zone).naive_local();
                             // Return TimestampTz w/o timezone
                             Ok(DfValue::TimestampTz(TimestampTz::from(dt)))
                         } else {
                             // Take the DateTime content and combine it with `at_time_zone`.
                             let dt_at_timezone = tmz
-                                .to_chrono()
+                                .to_chrono()?
                                 .naive_local()
                                 .and_local_timezone(*at_time_zone)
                                 .single()
                                 .ok_or(invalid_query_err!(
                                     "Timestamp value '{}' is not valid for time zone '{}'",
-                                    tmz.to_chrono(),
+                                    tmz.to_chrono()?,
                                     at_time_zone.name()
                                 ))?;
                             // Shift the timestamp with `at_time_zone` to `default_time_zone`.

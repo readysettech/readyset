@@ -1735,7 +1735,13 @@ impl<'a> NoriaAdapter<'a> {
             };
 
             let system_time: Option<SystemTime> = match ts_value {
-                DfValue::TimestampTz(ts) => Some(ts.to_chrono().into()),
+                DfValue::TimestampTz(ts) => match ts.to_chrono() {
+                    Ok(dt) => Some(dt.into()),
+                    Err(error) => {
+                        warn!(?ts_value, %error, "Invalid heartbeat timestamp");
+                        None
+                    }
+                },
                 _ => {
                     warn!(?ts_value, "Unexpected heartbeat timestamp type");
                     None
