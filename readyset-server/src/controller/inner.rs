@@ -257,6 +257,19 @@ impl Leader {
         )))
     }
 
+    /// Return the catalog for the database in the name of `table`.
+    pub(super) fn table_catalog(&self, table: &Relation) -> ReadySetResult<Option<SqlIdentifier>> {
+        match &table.catalog {
+            Some(database) => self.channel_catalog(database).map_err(|error| match error {
+                ReadySetError::BadRequest(_) => {
+                    ReadySetError::BadRequest(format!("database {database} is not replicated"))
+                }
+                error => error,
+            }),
+            None => Ok(None),
+        }
+    }
+
     /// Return the catalog of the replication channel `channel`, or all replicated catalogs if
     /// `channel` is `None`.
     pub(super) fn channel_catalogs(
@@ -736,7 +749,8 @@ impl Leader {
                 return_serialized!(())
             }
             (&Method::POST, "/resnapshot_table") => {
-                let table: Relation = bincode::deserialize(&body)?;
+                let mut table: Relation = bincode::deserialize(&body)?;
+                table.catalog = self.table_catalog(&table)?;
                 if !self.dataflow_state_handle.read().await.has_table(&table) {
                     return Err(ReadySetError::TableNotFound {
                         name: table.name.into(),
@@ -751,7 +765,10 @@ impl Leader {
                 return_serialized!(());
             }
             (&Method::POST, "/add_filter_tables") => {
-                let tables: Vec<Relation> = bincode::deserialize(&body)?;
+                let mut tables: Vec<Relation> = bincode::deserialize(&body)?;
+                for table in &mut tables {
+                    table.catalog = self.table_catalog(table)?;
+                }
                 let ds = self.dataflow_state_handle.read().await;
                 if let Some(table) = tables.iter().find(|table| ds.has_table(table)) {
                     return Err(ReadySetError::TableAlreadyExists {

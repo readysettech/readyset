@@ -1,7 +1,7 @@
 //! Parse tests for names with a database part on PostgreSQL.
 
 use readyset_sql::Dialect;
-use readyset_sql::ast::{Expr, FieldDefinitionExpr, Relation, SqlQuery};
+use readyset_sql::ast::{AlterReadysetStatement, Expr, FieldDefinitionExpr, Relation, SqlQuery};
 use readyset_sql_parsing::{ParsingPreset, parse_query_with_config};
 
 fn parse(sql: &str) -> SqlQuery {
@@ -47,6 +47,24 @@ fn create_table_with_three_part_name() {
         panic!("expected a create table");
     };
     assert_eq!(create.table, a_b_c());
+}
+
+#[test]
+fn alter_readyset_with_three_part_names() {
+    let SqlQuery::AlterReadySet(AlterReadysetStatement::AddTables(add)) =
+        parse("ALTER READYSET ADD TABLES a.b.c, b.c")
+    else {
+        panic!("expected add tables");
+    };
+    let b_c = Relation::new(Some("b".into()), "c".into());
+    assert_eq!(add.tables, vec![a_b_c(), b_c]);
+
+    let SqlQuery::AlterReadySet(AlterReadysetStatement::ResnapshotTable(resnapshot)) =
+        parse("ALTER READYSET RESNAPSHOT TABLE a.b.c")
+    else {
+        panic!("expected resnapshot table");
+    };
+    assert_eq!(resnapshot.table, a_b_c());
 }
 
 /// Assert that `sql` fails to parse in `dialect` with an error that has `message`.

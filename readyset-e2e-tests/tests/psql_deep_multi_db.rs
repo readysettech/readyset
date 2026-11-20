@@ -173,9 +173,11 @@ async fn three_part_name_on_url_database() {
         );
     }
 
+    // `t` is already replicated, and the other database is not replicated.
     for statement in [
         format!("ALTER READYSET ADD TABLES {url_db}.public.t"),
-        format!("ALTER READYSET RESNAPSHOT TABLE {url_db}.public.t"),
+        format!("ALTER READYSET ADD TABLES {other_db}.public.t"),
+        format!("ALTER READYSET RESNAPSHOT TABLE {other_db}.public.t"),
     ] {
         assert!(rs.simple_query(&statement).await.is_err(), "{statement}");
     }
@@ -308,11 +310,8 @@ async fn caches_each_database() {
     wait_for_cache_read(&other_rs, QUERY, "20").await;
 
     // `u` is replicated in the URL's database, and the other database has no such table.
-    other_rs
-        .simple_query("ALTER READYSET ADD TABLES public.u")
-        .await
-        .unwrap();
     let add = "ALTER READYSET ADD TABLES public.u";
+    other_rs.simple_query(add).await.unwrap();
     assert!(url_rs.simple_query(add).await.is_err());
 
     shutdown_tx.shutdown().await;
@@ -660,6 +659,92 @@ async fn adds_database_at_runtime() {
     wait_for_cache_read(&other_rs, QUERY, "20").await;
     run_upstream(&other_db, "UPDATE t SET b = 30").await;
     wait_for_cache_read(&other_rs, QUERY, "30").await;
+
+    shutdown_tx.shutdown().await;
+}
+
+/// Wait until `query` on `conn` is sent to the upstream.
+async fn wait_for_upstream(conn: &Client, query: &str) {
+    eventually!(run_test: {
+        conn.simple_query(query).await.unwrap();
+        psql_helpers::last_query_info(conn).await
+    }, then_assert: |info| {
+        assert_matches!(info.destination, QueryDestination::Upstream, "{info:?}");
+    });
+}
+
+/// `ALTER READYSET ADD TABLES` and `RESNAPSHOT TABLE` accept a table with its database, and use
+/// the session's database for a table without one.
+#[tokio::test(flavor = "multi_thread")]
+#[tags(serial)]
+#[upstream(postgres)]
+async fn adds_tables_with_database() {
+    readyset_tracing::init_test_logging();
+
+    let (url_db, other_db) = create_databases().await;
+    let create_u = "CREATE TABLE u (a INT PRIMARY KEY, b INT); INSERT INTO u VALUES (1, 1)";
+    let create_w = "CREATE TABLE w (a INT PRIMARY KEY, b INT); INSERT INTO w VALUES (1, 3)";
+    run_upstream(&url_db, &format!("{create_u}; {create_w}")).await;
+    run_upstream(&other_db, &format!("{create_u}; UPDATE u SET b = 2")).await;
+
+    let (rs_opts, _handle, shutdown_tx) = TestBuilder::default()
+        .recreate_database(false)
+        .replicate_db(&url_db)
+        .fallback(true)
+        .replication_tables("public.t".into())
+        .migration_mode(MigrationMode::OutOfBand)
+        .migration_style(MigrationStyle::Explicit)
+        // Only sqlparser parses three-part names and `ADD DATABASES`.
+        .parsing_preset(ParsingPreset::for_prod())
+        .build::<PostgreSQLAdapter>()
+        .await;
+    let url_rs = connect(&rs_opts, &url_db).await;
+    let create_u = "CREATE CACHE FROM SELECT b FROM u WHERE a = $1";
+    let create_w = "CREATE CACHE FROM SELECT b FROM w WHERE a = $1";
+    let query_u = "SELECT b FROM u WHERE a = 1";
+    let query_w = "SELECT b FROM w WHERE a = 1";
+
+    // A table without a database is in the session's database.
+    let add = "ALTER READYSET ADD TABLES public.u";
+    url_rs.simple_query(add).await.unwrap();
+    eventually!(url_rs.simple_query(create_u).await.is_ok());
+    wait_for_cache_read(&url_rs, query_u, "1").await;
+
+    let add_database = format!("ALTER READYSET ADD DATABASES {other_db}");
+    url_rs.simple_query(&add_database).await.unwrap();
+    let missing = format!("ALTER READYSET ADD TABLES {url_db}_missing.public.w");
+    assert!(url_rs.simple_query(&missing).await.is_err());
+
+    let other_rs = connect(&rs_opts, &other_db).await;
+    other_rs.simple_query(add).await.unwrap();
+    let add = format!("ALTER READYSET ADD TABLES {url_db}.public.w");
+    other_rs.simple_query(&add).await.unwrap();
+    eventually!(url_rs.simple_query(create_w).await.is_ok());
+    eventually!(attempts: 60, sleep: Duration::from_millis(500), {
+        other_rs.simple_query(create_u).await.is_ok()
+    });
+    wait_for_cache_read(&url_rs, query_w, "3").await;
+    wait_for_cache_read(&other_rs, query_u, "2").await;
+    wait_for_cache_read(&url_rs, query_u, "1").await;
+
+    // Resnapshotting a table drops the caches over the table in its database.
+    let resnapshot = format!("ALTER READYSET RESNAPSHOT TABLE {other_db}.public.u");
+    for (conn, resnapshot) in [
+        (&url_rs, resnapshot.as_str()),
+        (&other_rs, "ALTER READYSET RESNAPSHOT TABLE public.u"),
+    ] {
+        conn.simple_query(resnapshot).await.unwrap();
+        wait_for_upstream(&other_rs, query_u).await;
+        wait_for_cache_read(&url_rs, query_u, "1").await;
+        eventually!(attempts: 60, sleep: Duration::from_millis(500), {
+            other_rs.simple_query(create_u).await.is_ok()
+        });
+        wait_for_cache_read(&other_rs, query_u, "2").await;
+    }
+    let resnapshot = format!("ALTER READYSET RESNAPSHOT TABLE {url_db}.public.w");
+    other_rs.simple_query(&resnapshot).await.unwrap();
+    wait_for_upstream(&url_rs, query_w).await;
+    wait_for_cache_read(&url_rs, query_u, "1").await;
 
     shutdown_tx.shutdown().await;
 }
