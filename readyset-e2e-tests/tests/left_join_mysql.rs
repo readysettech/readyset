@@ -71,6 +71,8 @@ async fn left_join_right_columns_are_nullable() {
          WHERE t.grp = ? ORDER BY t.id LIMIT 10",
         "SELECT body FROM v WHERE grp = ? ORDER BY body",
         "SELECT tag.t_id, t.id FROM tag LEFT JOIN t ON tag.t_id = t.id WHERE tag.id = ?",
+        // An inner join's right-hand key keeps its own flags, not those of `t.id`.
+        "SELECT tag.t_id, t.id FROM tag JOIN t ON tag.t_id = t.id WHERE tag.id = ?",
     ] {
         eventually!(run_test: {
             rs.query_drop(format!("CREATE CACHE FROM {query}")).await.map_err(|e| e.to_string())

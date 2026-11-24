@@ -1053,7 +1053,9 @@ impl SqlToMirConverter {
         // automatic column pull-down to retrieve the remaining columns required.
         let projected_cols_left = self.mir_graph.columns(left_node);
         let projected_cols_right = self.mir_graph.columns(right_node);
-        let mut project = projected_cols_left
+        // Both keys of an equi-join stay in the output: they compare equal but can differ in value,
+        // type and source, so a read of either key must resolve to its own column.
+        let project = projected_cols_left
             .into_iter()
             .chain(projected_cols_right)
             .collect::<Vec<Column>>();
@@ -1062,37 +1064,8 @@ impl SqlToMirConverter {
         let mut on = Vec::new();
 
         for jp in join_predicates {
-            let mut l_col = Column::from(jp.left.clone());
+            let l_col = Column::from(jp.left.clone());
             let r_col = Column::from(jp.right.clone());
-
-            if kind == JoinKind::Inner {
-                // for inner joins, don't duplicate the join column in the output, but instead add
-                // aliases to the columns that represent it going forward (viz., the left-side join
-                // column)
-                l_col.add_alias(&r_col);
-                // add the alias to all instances of `l_col` in `fields` (there might be more than
-                // one if `l_col` is explicitly projected multiple times)
-                project = project
-                    .into_iter()
-                    .filter_map(|mut f| {
-                        if f == r_col {
-                            // drop instances of right-side column
-                            None
-                        } else if f == l_col {
-                            // add alias for right-side column to any left-side column
-                            // N.B.: since `l_col` is already aliased, need to check this *after*
-                            // checking for equivalence with `r_col` (by now, `l_col` == `r_col` via
-                            // alias), so `f == l_col` also triggers if `f` is in `l_col.aliases`.
-                            f.add_alias(&r_col);
-                            Some(f)
-                        } else {
-                            // keep unaffected columns
-                            Some(f)
-                        }
-                    })
-                    .collect();
-            }
-
             on.push((l_col, r_col));
         }
 
@@ -3435,6 +3408,64 @@ mod tests {
              in the MIR graph so that TopK limits distinct rows, not raw duplicates"
         );
 
+        Ok(())
+    }
+
+    /// An inner equi-join keeps its right-hand key as a column of its own, so a read of that key
+    /// above the join resolves to the right parent's column rather than the left key's.
+    #[test]
+    fn inner_join_keeps_right_key_column() -> ReadySetResult<()> {
+        let spec = |column: &str, sql_type| ColumnSpecification {
+            column: Column::from(column),
+            sql_type,
+            generated: None,
+            constraints: vec![],
+            comment: None,
+            invisible: false,
+        };
+        let mut converter = SqlToMirConverter::new(Dialect::DEFAULT_POSTGRESQL);
+        let aa8 = [
+            spec("aa8.id", SqlType::BigInt(None)),
+            spec("aa8.w", SqlType::Int(None)),
+        ];
+        converter.make_base_node(&"aa8".into(), &aa8, None, None)?;
+        let zz4 = [
+            spec("zz4.id", SqlType::Int(None)),
+            spec("zz4.g", SqlType::Int(None)),
+        ];
+        converter.make_base_node(&"zz4".into(), &zz4, None, None)?;
+
+        let query = parse_select(
+            readyset_sql::Dialect::PostgreSQL,
+            "SELECT zz4.g, aa8.w FROM aa8 JOIN zz4 ON aa8.id = zz4.g",
+        )
+        .expect("parse failed");
+        let qg = to_query_graph(query, Dialect::DEFAULT_POSTGRESQL)?;
+        let leaf = converter.named_query_to_mir(
+            &"q".into(),
+            &qg,
+            &HashMap::new(),
+            LeafBehavior::Leaf,
+            None,
+        )?;
+        let query = converter.make_mir_query("q".into(), leaf);
+        let project = query
+            .topo_nodes()
+            .into_iter()
+            .find_map(|n| match &query.get_node(n)?.inner {
+                MirNodeInner::Join { project, .. } => Some(project.clone()),
+                _ => None,
+            })
+            .expect("query has an inner join");
+
+        // `mir::Column` equality matches aliases, so compare tables and names directly
+        let unaliased = |table: &str, name: &str| {
+            project
+                .iter()
+                .any(|c| c.table == Some(table.into()) && c.name == name && c.aliases.is_empty())
+        };
+        assert!(unaliased("aa8", "id"), "{project:?}");
+        assert!(unaliased("zz4", "g"), "{project:?}");
         Ok(())
     }
 

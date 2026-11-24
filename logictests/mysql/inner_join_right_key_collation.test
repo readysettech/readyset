@@ -1,0 +1,19 @@
+# Under a case-insensitive collation 'Foo' joins 'foo', and an inner join returns its right-hand
+# key's own text. The table that sorts first is the left side of the join.
+
+statement ok
+create table ci_a (id int primary key, s varchar(10) collate utf8mb4_0900_ai_ci)
+
+statement ok
+create table ci_b (id int primary key, s varchar(10) collate utf8mb4_0900_ai_ci)
+
+statement ok
+insert into ci_a (id, s) values (1, 'Foo')
+
+statement ok
+insert into ci_b (id, s) values (1, 'foo')
+
+query T nosort
+select ci_b.s from ci_a join ci_b on ci_a.s = ci_b.s where ci_a.id = 1
+----
+foo

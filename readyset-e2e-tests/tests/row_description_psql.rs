@@ -36,6 +36,8 @@ const DEEP_LIMIT_SIMPLE: &str =
     "SELECT id, num_ps, vc FROM typmod WHERE txt = 'hello' ORDER BY id LIMIT 1";
 const DEEP_LEFT_JOIN: &str = "SELECT typmod.id, typmod_note.typmod_id FROM typmod
     LEFT JOIN typmod_note ON typmod.id = typmod_note.typmod_id WHERE typmod.id = $1";
+const DEEP_INNER_JOIN: &str = "SELECT typmod.id, typmod_note.typmod_id FROM typmod
+    JOIN typmod_note ON typmod.id = typmod_note.typmod_id WHERE typmod.id = $1";
 const SHALLOW: &str = "SELECT num_ps, vc, ch, mood, id FROM typmod WHERE id = $1";
 const PROXIED: &str =
     "SELECT id, num_ps, num, vc, ch, txt, mood, random() FROM typmod WHERE id = $1";
@@ -101,6 +103,9 @@ async fn row_description_matches_upstream() {
     conn.simple_query(&format!("CREATE CACHE FROM {DEEP_LEFT_JOIN}"))
         .await
         .unwrap();
+    conn.simple_query(&format!("CREATE CACHE FROM {DEEP_INNER_JOIN}"))
+        .await
+        .unwrap();
     conn.simple_query(&format!("CREATE SHALLOW CACHE FROM {SHALLOW}"))
         .await
         .unwrap();
@@ -142,6 +147,16 @@ async fn row_description_matches_upstream() {
     assert_eq!(
         actual, expected,
         "deep cache with a LEFT JOIN, simple query"
+    );
+
+    let inner_join_simple = DEEP_INNER_JOIN.replace("$1", "1");
+    let expected = simple_fields(&upstream, &inner_join_simple).await;
+    let actual = simple_fields(&conn, &inner_join_simple).await;
+    let info = last_query_info(&conn).await;
+    assert_matches!(info.destination, QueryDestination::Readyset(_), "{info:?}");
+    assert_eq!(
+        actual, expected,
+        "deep cache with an inner join, simple query"
     );
 
     let expected = modifiers(&upstream.prepare(PROXIED).await.unwrap());
