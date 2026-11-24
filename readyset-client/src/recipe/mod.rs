@@ -105,6 +105,8 @@ impl MigrationStatus {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CacheExpr {
     pub name: Relation,
+    /// The catalog that the statement's relations resolve in.
+    pub catalog: Option<SqlIdentifier>,
     pub statement: SelectStatement,
     pub trx_cache_policy: TrxCachePolicy,
     pub cache_type: Option<CacheType>,

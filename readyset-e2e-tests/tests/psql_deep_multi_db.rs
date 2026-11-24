@@ -201,6 +201,21 @@ async fn run_upstream(db: &str, statements: &str) {
 
 const QUERY: &str = "SELECT b FROM t WHERE a = 1";
 
+/// The `database` column of the caches with `name` in `SHOW CACHES`.
+async fn cache_databases(conn: &Client, name: &str) -> Vec<String> {
+    conn.simple_query("SHOW CACHES")
+        .await
+        .unwrap()
+        .into_iter()
+        .filter_map(|msg| match msg {
+            SimpleQueryMessage::Row(row) if row.get("name") == Some(name) => {
+                row.get("database").map(String::from)
+            }
+            _ => None,
+        })
+        .collect()
+}
+
 /// A session on a replicated database reads that database's rows from its own deep caches.
 #[tokio::test(flavor = "multi_thread")]
 #[tags(serial)]
@@ -262,6 +277,9 @@ async fn caches_each_database() {
     eventually!(other_rs.simple_query(&create).await.is_ok());
     wait_for_cache_read(&url_rs, "SELECT a FROM t WHERE b = 10", "1").await;
     wait_for_cache_read(&other_rs, "SELECT a FROM t WHERE b = 20", "1").await;
+    assert_eq!(cache_databases(&url_rs, "q").await, [url_db.as_str()]);
+    let shown = cache_databases(&url_rs, "q_other").await;
+    assert_eq!(shown, [other_db.as_str()]);
     other_rs.simple_query("DROP CACHE q_other").await.unwrap();
     other_rs
         .simple_query("SELECT a FROM t WHERE b = 20")

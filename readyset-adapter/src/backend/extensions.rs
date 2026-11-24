@@ -1143,15 +1143,9 @@ where
                     .as_ref()
                     .map(|c| c.get(&query_id).to_string().into());
                 let query_id = query_id.into();
+                let database = view.catalog.as_deref().or(url_database.as_deref());
 
-                push_row(
-                    query_id,
-                    name,
-                    query,
-                    properties,
-                    count,
-                    url_database.as_deref(),
-                );
+                push_row(query_id, name, query, properties, count, database);
             }
         }
         if matches!(cache_type, Some(CacheType::Shallow) | None) {

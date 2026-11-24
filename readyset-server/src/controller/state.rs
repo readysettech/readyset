@@ -318,7 +318,7 @@ impl DfState {
                     match query {
                         RecipeExpr::Cache {
                             name,
-                            catalog: _,
+                            catalog,
                             statement,
                             trx_cache_policy,
                             cache_type,
@@ -331,6 +331,7 @@ impl DfState {
                         {
                             Some(CacheExpr {
                                 name,
+                                catalog,
                                 statement,
                                 trx_cache_policy,
                                 cache_type,
