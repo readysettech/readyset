@@ -306,7 +306,22 @@ impl Replica {
                     }
 
                     debug!(%domain, %addr, "Establishing connection to domain");
-                    entry.insert(coord.connect_to(&domain)?)
+                    match coord.connect_to(&domain) {
+                        Ok(tx) => entry.insert(tx),
+                        // The domain was removed after the address lookup.
+                        Err(ReadySetError::DomainNotFound { .. }) => {
+                            antithesis_sdk::assert_reachable!(
+                                "domain drops packets to a peer removed while it connects"
+                            );
+                            warn!(
+                                target = %domain,
+                                num_messages = messages.len(),
+                                "Dropping packets to removed domain"
+                            );
+                            continue;
+                        }
+                        Err(error) => return Err(error),
+                    }
                 }
             };
 
@@ -632,6 +647,38 @@ mod tests {
     use readyset_client::internal::LocalNodeIndex;
 
     use super::*;
+
+    #[tokio::test]
+    async fn send_packets_survives_peer_removal_during_connect() {
+        let coord = ChannelCoordinator::new();
+        let removed = DomainIndex::new(7);
+        let live = DomainIndex::new(8);
+        let (removed_tx, mut removed_rx) = Domain::channel();
+        let (live_tx, mut live_rx) = Domain::channel();
+        coord.insert_remote(removed, ([127, 0, 0, 1], 7000).into());
+        coord.insert_local(removed, removed_tx);
+        coord.insert_remote(live, ([127, 0, 0, 1], 8000).into());
+        coord.insert_local(live, live_tx);
+
+        let connections = Mutex::new(Outputs::new());
+        let failed = Mutex::new(HashSet::new());
+        let failed_guard = failed.lock().await;
+        let batch = vec![
+            (removed, VecDeque::from([Packet::Spin])),
+            (live, VecDeque::from([Packet::Spin])),
+        ];
+        let mut sending =
+            std::pin::pin!(Replica::send_packets(batch, &connections, &coord, &failed));
+
+        // Holding `failed` pauses the send after the address lookup, before it opens the channel.
+        assert!(futures::poll!(sending.as_mut()).is_pending());
+        coord.remove(removed);
+        drop(failed_guard);
+
+        sending.await.unwrap();
+        assert_eq!(removed_rx.recv().now_or_never(), Some(None));
+        assert_eq!(live_rx.recv().now_or_never(), Some(Some(Packet::Spin)));
+    }
 
     #[test]
     fn only_start_replay_failure_brings_down_the_domain() {
