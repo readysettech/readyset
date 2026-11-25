@@ -3433,6 +3433,119 @@ async fn write_during_reader_migration_is_not_dropped() {
     shutdown_tx.shutdown().await;
 }
 
+/// Starts a server with caches `qa` and `qc`, then holds a migration creating `qb` at its start
+/// for three times `request_timeout`, with the controller's write lock taken. Returns once the
+/// migration is held, with a handle that times out requests after `request_timeout` and puts no
+/// bound on migrations, as an adapter's does by default. The caller turns the failpoint off.
+#[cfg(feature = "failure_injection")]
+async fn hold_a_migration_past(
+    name: &str,
+    request_timeout: Duration,
+) -> (
+    crate::Handle,
+    readyset_client::ReadySetHandle,
+    tokio::task::JoinHandle<readyset_errors::ReadySetResult<()>>,
+    ShutdownSender,
+) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use readyset_util::failpoints::EXTEND_RECIPE;
+
+    let (mut g, shutdown_tx) = start_simple_unsharded(name).await;
+    let changes = ChangeList::from_strings(
+        vec![
+            "CREATE TABLE a (x int, y int)",
+            "CREATE CACHE qa FROM SELECT a.y FROM a WHERE a.x = ?",
+            "CREATE CACHE qc FROM SELECT a.y FROM a WHERE a.x = ? AND a.y = ?",
+        ],
+        Dialect::DEFAULT_MYSQL,
+    )
+    .unwrap();
+    eventually! { g.extend_recipe(changes.clone()).await.is_ok() };
+    let adapter = readyset_client::ReadySetHandle::make(
+        Arc::clone(g.authority()),
+        Some(request_timeout),
+        None,
+    );
+
+    let reached = Arc::new(AtomicBool::new(false));
+    let reached_cb = Arc::clone(&reached);
+    fail::cfg_callback(EXTEND_RECIPE, move || {
+        if !reached_cb.swap(true, Ordering::SeqCst) {
+            thread::sleep(request_timeout * 3);
+        }
+    })
+    .unwrap();
+    let mut g_create = g.clone();
+    let creating = tokio::spawn(async move {
+        g_create
+            .extend_recipe(
+                ChangeList::from_strings(
+                    vec!["CREATE CACHE qb FROM SELECT a.x FROM a WHERE a.y = ?"],
+                    Dialect::DEFAULT_MYSQL,
+                )
+                .unwrap(),
+            )
+            .await
+    });
+    eventually!(attempts: 6000, sleep: Duration::from_millis(5), {
+        reached.load(Ordering::SeqCst)
+    });
+    (g, adapter, creating, shutdown_tx)
+}
+
+/// The caches the server knows, by name, sorted.
+#[cfg(feature = "failure_injection")]
+async fn view_names(g: &mut crate::Handle) -> Vec<String> {
+    g.views()
+        .await
+        .unwrap()
+        .into_keys()
+        .map(|name| name.display_unquoted().to_string())
+        .sorted()
+        .collect()
+}
+
+/// A `DROP CACHE` queued behind a migration for longer than the handle's request timeout reports
+/// the drop, since it applies once the migration finishes.
+#[cfg(feature = "failure_injection")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_drop_queued_behind_a_migration_past_the_request_timeout_reports_it() {
+    let (mut g, mut adapter, creating, shutdown_tx) = hold_a_migration_past(
+        "a_drop_queued_behind_a_migration_past_the_request_timeout_reports_it",
+        Duration::from_secs(1),
+    )
+    .await;
+
+    let dropped = adapter.remove_query(&"qa".into()).await;
+    fail::cfg(readyset_util::failpoints::EXTEND_RECIPE, "off").unwrap();
+    assert_eq!(dropped.unwrap(), 1);
+    creating.await.unwrap().unwrap();
+    assert_eq!(view_names(&mut g).await, ["qb", "qc"]);
+
+    shutdown_tx.shutdown().await;
+}
+
+/// A `DROP ALL CACHES` queued behind a migration for longer than the handle's request timeout
+/// reports success, since it applies once the migration finishes.
+#[cfg(feature = "failure_injection")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_drop_all_queued_behind_a_migration_past_the_request_timeout_reports_it() {
+    let (mut g, mut adapter, creating, shutdown_tx) = hold_a_migration_past(
+        "a_drop_all_queued_behind_a_migration_past_the_request_timeout_reports_it",
+        Duration::from_secs(1),
+    )
+    .await;
+
+    let dropped = adapter.remove_all_queries().await;
+    fail::cfg(readyset_util::failpoints::EXTEND_RECIPE, "off").unwrap();
+    dropped.unwrap();
+    creating.await.unwrap().unwrap();
+    assert!(view_names(&mut g).await.is_empty());
+
+    shutdown_tx.shutdown().await;
+}
+
 #[cfg(feature = "failure_injection")]
 #[tokio::test(flavor = "multi_thread")]
 async fn domain_recovery_rebuilds_replay_index() {

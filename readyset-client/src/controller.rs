@@ -959,19 +959,27 @@ impl ReadySetHandle {
         self.extend_recipe_and_wait(request).await
     }
 
-    simple_request!(
-        /// Remove all nodes related to the query with the given name
-        ///
-        /// `Self::poll_ready` must have returned `Async::Ready` before you call this method.
-        remove_query(name: &Relation) -> u64
-    );
+    /// Remove all nodes related to the query with the given name.
+    ///
+    /// The removal waits behind any running migration and applies once it gets its turn, so the
+    /// request is bounded by the migration timeout, as creating a cache is.
+    ///
+    /// `Self::poll_ready` must have returned `Async::Ready` before you call this method.
+    pub fn remove_query(
+        &mut self,
+        name: &Relation,
+    ) -> impl Future<Output = ReadySetResult<u64>> + '_ {
+        self.rpc("remove_query", name, self.migration_timeout)
+    }
 
-    simple_request!(
-        /// Remove all non-base nodes from the graph
-        ///
-        /// `Self::poll_ready` must have returned `Async::Ready` before you call this method.
-        remove_all_queries()
-    );
+    /// Remove all non-base nodes from the graph.
+    ///
+    /// Bounded by the migration timeout, as [`Self::remove_query`] is.
+    ///
+    /// `Self::poll_ready` must have returned `Async::Ready` before you call this method.
+    pub fn remove_all_queries(&mut self) -> impl Future<Output = ReadySetResult<()>> + '_ {
+        self.rpc("remove_all_queries", (), self.migration_timeout)
+    }
 
     simple_request!(
         /// Set the schema replication offset for `catalog`, which is stored with the recipe.
