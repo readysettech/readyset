@@ -910,6 +910,7 @@ impl NoriaConnector {
         };
         let data = statuses
             .into_iter()
+            .filter(|(table, _)| table.catalog.as_ref() == self.upstream_database.as_ref())
             .map(|(table, status)| {
                 vec![
                     table.display(self.parse_dialect).to_string().into(),

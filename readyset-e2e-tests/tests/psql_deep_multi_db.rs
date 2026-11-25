@@ -235,6 +235,22 @@ async fn explained_caches(conn: &Client, explain: &str) -> Vec<(String, Option<S
     caches
 }
 
+/// The sorted `table` column of `SHOW READYSET TABLES`.
+async fn shown_tables(conn: &Client) -> Vec<String> {
+    let mut tables: Vec<String> = conn
+        .simple_query("SHOW READYSET TABLES")
+        .await
+        .unwrap()
+        .into_iter()
+        .filter_map(|msg| match msg {
+            SimpleQueryMessage::Row(row) => row.get("table").map(String::from),
+            _ => None,
+        })
+        .collect();
+    tables.sort();
+    tables
+}
+
 /// A session on a replicated database reads that database's rows from its own deep caches.
 #[tokio::test(flavor = "multi_thread")]
 #[tags(serial)]
@@ -245,7 +261,8 @@ async fn caches_each_database() {
     let (url_db, other_db) = create_databases().await;
     run_upstream(
         &other_db,
-        "UPDATE t SET b = 2; CREATE VIEW v AS SELECT a, b FROM t",
+        "UPDATE t SET b = 2; CREATE VIEW v AS SELECT a, b FROM t; \
+         CREATE TABLE w (a INT PRIMARY KEY)",
     )
     .await;
     run_upstream(&url_db, "CREATE TABLE u (a INT PRIMARY KEY)").await;
@@ -269,6 +286,12 @@ async fn caches_each_database() {
     eventually!(other_rs.simple_query(create).await.is_ok());
     wait_for_cache_read(&url_rs, QUERY, "1").await;
     wait_for_cache_read(&other_rs, QUERY, "2").await;
+
+    // A session lists the tables in its own database.
+    let expected = [r#""public"."t""#, r#""public"."u""#];
+    assert_eq!(shown_tables(&url_rs).await, expected);
+    let expected = [r#""public"."t""#, r#""public"."w""#];
+    assert_eq!(shown_tables(&other_rs).await, expected);
 
     // A write reaches only the cache on its own database.
     run_upstream(&other_db, "UPDATE t SET b = 20").await;
