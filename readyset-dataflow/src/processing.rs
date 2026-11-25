@@ -806,8 +806,7 @@ where
 
     /// Triggered whenever an eviction occurs, to allow the operator to react by evicting from any
     /// auxiliary state other than what is stored in its materialization. Returns the number of
-    /// auxiliary bytes freed, so the domain can subtract them from its memory accounting the same
-    /// way it subtracts the bytes freed from materialized state.
+    /// auxiliary bytes freed.
     fn on_eviction(
         &mut self,
         _from: LocalNodeIndex,

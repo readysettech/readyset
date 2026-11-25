@@ -92,7 +92,6 @@ pub async fn build_custom(
     builder.set_view_request_timeout(Duration::from_secs(10));
 
     if let Some((limit, period)) = eviction {
-        builder.set_aggressively_update_state_sizes(true);
         builder.set_memory_limit(limit, period);
     }
 

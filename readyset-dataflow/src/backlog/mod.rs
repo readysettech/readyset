@@ -3,6 +3,7 @@ use std::cmp::Ordering;
 use std::sync::Arc;
 
 use ahash::RandomState;
+use metrics::Gauge;
 use reader_map::{EvictionQuantity, EvictionStrategy};
 use readyset_client::KeyComparison;
 use readyset_client::post_processing::{PostLookup, SharedResults};
@@ -153,6 +154,7 @@ fn new_inner(
         cols,
         contiguous,
         mem_size: 0,
+        size_gauge: Gauge::noop(),
         notifier,
         eviction_epoch: 0,
     };
@@ -189,6 +191,8 @@ pub(crate) struct WriteHandle {
     index: Index,
     contiguous: bool,
     mem_size: usize,
+    /// The reader's size metric, which `update_size_metric` sets.
+    size_gauge: Gauge,
     /// The notifier can be used to notify readers that are waiting on changes
     notifier: ReaderUpdatedSender,
     /// How many eviction rounds this handle had
@@ -321,6 +325,16 @@ impl WriteHandle {
 
     pub(crate) fn is_partial(&self) -> bool {
         self.partial
+    }
+
+    pub(crate) fn set_size_gauge(&mut self, gauge: Gauge) {
+        self.size_gauge = gauge;
+    }
+
+    /// Sets the reader's size metric to its current size, and returns that size.
+    pub(crate) fn update_size_metric(&self) -> usize {
+        self.size_gauge.set(self.mem_size as f64);
+        self.mem_size
     }
 
     /// Evict from state according to the [`EvictionQuantity`]. Returns the number of bytes freed

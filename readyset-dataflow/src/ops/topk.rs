@@ -5,6 +5,7 @@
 use std::borrow::Cow;
 use std::cmp::{Ordering, min};
 use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::convert::TryInto;
 
 use dataflow_state::PointKey;
@@ -29,27 +30,66 @@ use crate::processing::{ColumnSource, IngredientLookupResult, LookupIndex, Looku
 /// we want to keep a buffer zone of rows past the top k rows.
 #[derive(Debug, Default)]
 pub struct TopKState {
-    groups: HashMap<Vec<DfValue>, Vec<Vec<DfValue>>>,
+    groups: HashMap<Vec<DfValue>, GroupRows>,
+    /// The bytes of all groups and their rows.
+    size: usize,
+}
+
+/// One group's rows, with their size measured once when they are stored.
+#[derive(Debug)]
+struct GroupRows {
+    rows: Vec<Vec<DfValue>>,
+    /// `rows.deep_size_of()`.
+    size: usize,
+}
+
+#[cfg(test)]
+impl SizeOf for GroupRows {
+    fn deep_size_of(&self) -> usize {
+        self.rows.deep_size_of()
+    }
+
+    fn size_is_empty(&self) -> bool {
+        self.rows.is_empty()
+    }
 }
 
 impl TopKState {
     fn get(&self, group: &[DfValue]) -> Option<&Vec<Vec<DfValue>>> {
-        self.groups.get(group)
+        self.groups.get(group).map(|g| &g.rows)
     }
 
-    fn insert(&mut self, group: Vec<DfValue>, rows: Vec<Vec<DfValue>>) {
-        self.groups.insert(group, rows);
+    /// Replaces `group`'s rows, measuring each row as `rows` yields it.
+    fn insert(&mut self, group: Vec<DfValue>, rows: impl IntoIterator<Item = Vec<DfValue>>) {
+        let mut size = size_of::<Vec<Vec<DfValue>>>();
+        let rows = rows
+            .into_iter()
+            .inspect(|row| size += row.deep_size_of())
+            .collect();
+        let rows = GroupRows { rows, size };
+        match self.groups.entry(group) {
+            Entry::Occupied(mut e) => {
+                let old = e.insert(rows).size;
+                antithesis_sdk::assert_always!(
+                    self.size >= old,
+                    "TopK state size does not underflow when a group is replaced"
+                );
+                self.size = self.size.saturating_sub(old) + size;
+            }
+            Entry::Vacant(e) => {
+                self.size += e.key().deep_size_of() + size;
+                e.insert(rows);
+            }
+        }
     }
 
     /// Removes the groups `key` covers and returns the bytes freed.
     fn evict(&mut self, key: &KeyComparison) -> usize {
-        match key {
+        let freed = match key {
             KeyComparison::Equal(exact) => self
                 .groups
                 .remove_entry(exact.as_slice())
-                .map_or(0, |(group, rows)| {
-                    group.deep_size_of() + rows.deep_size_of()
-                }),
+                .map_or(0, |(group, rows)| group.deep_size_of() + rows.size),
             KeyComparison::Range(_) => {
                 // Range evictions don't normally reach here: TopK is hash-indexed and sits near
                 // leaves, so memory pressure produces point evictions for it. We handle Range
@@ -58,19 +98,25 @@ impl TopKState {
                 self.groups.retain(|group, rows| {
                     let keep = !key.contains(group.iter());
                     if !keep {
-                        freed += group.deep_size_of() + rows.deep_size_of();
+                        freed += group.deep_size_of() + rows.size;
                     }
                     keep
                 });
                 freed
             }
-        }
+        };
+        antithesis_sdk::assert_always!(
+            self.size >= freed,
+            "TopK state size does not underflow when groups are evicted"
+        );
+        self.size = self.size.saturating_sub(freed);
+        freed
     }
 }
 
 impl SizeOf for TopKState {
     fn deep_size_of(&self) -> usize {
-        self.groups.deep_size_of()
+        size_of_val(&self.groups) + self.size
     }
 
     fn size_is_empty(&self) -> bool {
@@ -372,7 +418,7 @@ impl TopK {
         );
         buffered_state.insert(
             current_group_key.to_vec(),
-            current.drain(..).map(|r| r.row.to_vec()).collect(),
+            current.drain(..).map(|r| r.row.to_vec()),
         );
 
         Ok(lookup)
@@ -757,6 +803,36 @@ impl Ingredient for TopK {
 mod tests {
     use super::*;
     use crate::ops;
+
+    #[test]
+    fn state_size_follows_groups() {
+        let mut state = TopKState::default();
+        let measured = |state: &TopKState| state.groups.deep_size_of();
+        state.insert(
+            vec![1.into()],
+            vec![vec![1.into(), "first row, on the heap".into()]],
+        );
+        state.insert(
+            vec![2.into()],
+            vec![vec![2.into(), "second row, on the heap".into()]],
+        );
+        state.insert(
+            vec![1.into()],
+            vec![
+                vec![1.into(), "a longer replacement row".into()],
+                vec![1.into(), "c".into()],
+            ],
+        );
+        assert_eq!(state.deep_size_of(), measured(&state));
+
+        let freed = state.evict(&KeyComparison::Equal(vec1::vec1![1.into()]));
+        assert!(freed > 0);
+        assert_eq!(state.deep_size_of(), measured(&state));
+        state.evict(&KeyComparison::from_range(
+            &(vec1::vec1![0.into()]..=vec1::vec1![5.into()]),
+        ));
+        assert_eq!(state.deep_size_of(), measured(&state));
+    }
 
     fn setup(reversed: bool) -> (ops::test::MockGraph, IndexPair) {
         let cmp_rows = if reversed {

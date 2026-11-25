@@ -211,14 +211,6 @@ impl Builder {
         self.config.background_recovery_interval = background_recovery_interval;
     }
 
-    /// Set the value of [`DomainConfig::aggressively_update_state_sizes`][0]. See the documentation
-    /// of that field for more information
-    ///
-    /// [0]: readyset_dataflow::Config::aggressively_update_state_sizes.
-    pub fn set_aggressively_update_state_sizes(&mut self, value: bool) {
-        self.config.domain_config.aggressively_update_state_sizes = value;
-    }
-
     /// Sets the URL for the database to fallback to
     pub fn set_upstream_db_url(&mut self, url: &str) {
         self.config.replicator_config.upstream_db_url = url

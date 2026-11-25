@@ -174,8 +174,10 @@ pub struct AggregatorState {
 }
 
 impl SizeOf for AggregatorState {
+    /// Entries all have the same size, so this multiplies that size by the entry count.
     fn deep_size_of(&self) -> usize {
-        self.count_sum_map.deep_size_of()
+        size_of_val(&self.count_sum_map)
+            + self.count_sum_map.len() * (size_of::<GroupHash>() + size_of::<AverageAccumulator>())
     }
 
     fn size_is_empty(&self) -> bool {
@@ -356,6 +358,35 @@ mod tests {
 
     use super::*;
     use crate::{LookupIndex, ops};
+
+    #[test]
+    fn state_size_matches_measured_size() {
+        let mut state = AggregatorState::default();
+        assert_eq!(state.deep_size_of(), state.count_sum_map.deep_size_of());
+        for (group, out_ty, value) in [
+            (1, DfType::Double, DfValue::try_from(1.5).unwrap()),
+            (2, DfType::Double, DfValue::try_from(2.5).unwrap()),
+            (3, DfType::DEFAULT_NUMERIC, DfValue::from(Decimal::from(7))),
+            (
+                4,
+                DfType::DEFAULT_NUMERIC,
+                DfValue::from(
+                    "123456789012345678901234567890.5"
+                        .parse::<Decimal>()
+                        .unwrap(),
+                ),
+            ),
+            (1, DfType::Double, DfValue::try_from(3.5).unwrap()),
+        ] {
+            state
+                .count_sum_map
+                .entry(group)
+                .or_insert_with(|| AverageAccumulator::for_out_ty(&out_ty, AvgScaleMode::Fixed(0)))
+                .delta(&value, true)
+                .unwrap();
+            assert_eq!(state.deep_size_of(), state.count_sum_map.deep_size_of());
+        }
+    }
 
     fn setup(aggregation: Aggregation, mat: bool) -> ops::test::MockGraph {
         let mut g = ops::test::MockGraph::new();

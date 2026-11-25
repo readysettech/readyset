@@ -5,7 +5,7 @@
 
 use std::time::Duration;
 
-use metrics::{counter, gauge, histogram};
+use metrics::{Gauge, counter, gauge, histogram};
 use readyset_sql::ast::Relation;
 
 use crate::{Packet, PacketDiscriminants};
@@ -147,12 +147,11 @@ impl DomainMetrics {
         .increment(1);
     }
 
-    pub(super) fn set_reader_state_size(&self, name: &Relation, size: usize) {
+    pub(super) fn reader_state_size_gauge(&self, name: &Relation) -> Gauge {
         gauge!(
             metric::READER_STATE_SIZE_BYTES,
             "name" => cache_name_to_string(name),
         )
-        .set(size as f64);
     }
 
     pub(super) fn set_base_table_size(&self, name: &Relation, size: usize) {

@@ -23,7 +23,6 @@ use strawpoll::Strawpoll;
 use tokio::io::{AsyncReadExt, BufStream};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{broadcast, mpsc, oneshot, Mutex};
-use tokio_stream::wrappers::IntervalStream;
 use tracing::{debug, error, info, info_span, trace, warn, Instrument, Span};
 
 use super::{BarrierManager, ChannelCoordinator};
@@ -77,10 +76,6 @@ pub struct Replica {
 
     coord: Arc<ChannelCoordinator>,
 
-    /// How often to update state sizes (hardcoded to 500 ms ATM, should probably change)
-    /// NOTE: if `aggressively_update_state_sizes` updates will happen every packet
-    refresh_sizes: IntervalStream,
-
     /// Incoming TCP connections from base-table writers (the replicator and any
     /// external base writers). Inter-domain traffic stays in-process via
     /// `ChannelCoordinator`.
@@ -123,7 +118,6 @@ impl Replica {
             incoming: Strawpoll::from(on),
             locals,
             out: Outboxes::new(),
-            refresh_sizes: IntervalStream::new(tokio::time::interval(Duration::from_millis(500))),
             requests,
             init_state_reqs,
             replay_rx,
@@ -530,7 +524,6 @@ impl Replica {
         let Replica {
             domain,
             coord,
-            refresh_sizes,
             incoming,
             locals,
             requests,
@@ -605,12 +598,12 @@ impl Replica {
                 // Poll the send packets future and reissue if outstanding packets are present
                 Some(res) = send_packets.next() => res?,
 
-                // Update domain sizes when `refresh_sizes` expires
-                Some(_) = refresh_sizes.next() => domain.update_state_sizes(),
-
                 // Wait for a possible sleep
                 _ = Self::sleep(domain) => domain.handle_timeout()?,
             }
+
+            // Most branches above change state, so store the domain's state sizes after each one.
+            domain.update_state_sizes();
 
             // If the previous batch of send packets is done, issue a new batch if needed
             if send_packets.is_empty() && out.have_messages() {

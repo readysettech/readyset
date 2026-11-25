@@ -86,12 +86,6 @@ const MIGRATION_CACHE_NAME_STUB: &str = "migration";
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Config {
-    /// If set to `true`, the metric tracking the in-memory size of materialized state will be
-    /// updated after every packet is handled, rather than only when requested by the eviction
-    /// worker. This causes a (minor) runtime cost, with the upside being that the materialization
-    /// state sizes will never be out-of-date.
-    pub aggressively_update_state_sizes: bool,
-
     /// The amount of time to wait before timing out a view request to the domain.
     pub view_request_timeout: time::Duration,
 
@@ -666,7 +660,6 @@ impl DomainBuilder {
             process_ptimes: TimerSet::new(),
             total_replay_time: Timer::new(),
             total_forward_time: Timer::new(),
-            aggressively_update_state_sizes: self.config.aggressively_update_state_sizes,
             metrics: domain_metrics::DomainMetrics::new(self.config.verbose_metrics),
             eviction_kind: self.config.eviction_kind,
             unquery_after_eviction: unquery,
@@ -749,6 +742,7 @@ pub struct Domain {
     readers: Readers,
     channel_coordinator: Arc<ChannelCoordinator>,
     delayed_for_self: LenMetric<VecDeque<Packet>>,
+    /// Total bytes of partial state in this domain, read by the eviction worker.
     state_size: Arc<AtomicUsize>,
     total_time: Timer<SimpleTracker, RealTime>,
     total_ptime: Timer<SimpleTracker, ThreadTime>,
@@ -759,11 +753,6 @@ pub struct Domain {
     total_replay_time: Timer<SimpleTracker, RealTime>,
     /// time spent processing ordinary, forward updates
     total_forward_time: Timer<SimpleTracker, RealTime>,
-    /// If set to `true`, the metric tracking the in-memory size of materialized state will be
-    /// updated after every packet is handled, rather than only when requested by the eviction
-    /// worker. This causes a (minor) runtime cost, with the upside being that the materialization
-    /// state sizes will never be out-of-date.
-    pub aggressively_update_state_sizes: bool,
     metrics: domain_metrics::DomainMetrics,
     eviction_kind: crate::EvictionKind,
     unquery_after_eviction: bool,
@@ -2029,7 +2018,7 @@ impl Domain {
         let r = n.as_mut_reader().unwrap();
 
         let name2 = name.clone();
-        let (read, write) = backlog::new_partial(
+        let (read, mut write) = backlog::new_partial(
             num_columns,
             index,
             move |misses| Self::upquery(&txs, node, &name2, &cols, misses),
@@ -2037,6 +2026,7 @@ impl Domain {
             r.reader_processing().clone(),
             node_index,
         );
+        write.set_size_gauge(self.metrics.reader_state_size_gauge(&name));
 
         // TODO(ENG-838): Don't recreate every single node on leader failure.
         // This requires us to overwrite the existing reader.
@@ -2070,6 +2060,8 @@ impl Domain {
             .ok_or_else(|| ReadySetError::NoSuchNode(node.id()))?
             .borrow_mut();
         let name = n.name().clone();
+        // A full reader never counts toward eviction, so its size metric stays at 0.
+        self.metrics.reader_state_size_gauge(&name).set(0.0);
 
         let r = n
             .as_mut_reader()
@@ -4814,7 +4806,6 @@ impl Domain {
             }
 
             debug!(%freed, %node, "evicted from node");
-            self.state_size.fetch_sub(freed, Ordering::AcqRel);
             total_freed += freed;
         }
 
@@ -4840,7 +4831,7 @@ impl Domain {
             .iter()
             .position(|ps| ps.node == dst)
             .ok_or_else(|| ReadySetError::NoSuchNode(dst.id()))?;
-        let aux_freed = Self::walk_path(
+        Self::walk_path(
             &path[i..],
             &keys,
             tag,
@@ -4850,9 +4841,6 @@ impl Domain {
             ex,
             &mut self.auxiliary_node_states,
         )?;
-        if aux_freed > 0 {
-            self.state_size.fetch_sub(aux_freed, Ordering::AcqRel);
-        }
 
         match trigger {
             TriggerEndpoint::End { .. } | TriggerEndpoint::Local(..) => {
@@ -4873,9 +4861,8 @@ impl Domain {
                 })?;
 
                 trace!(local = %destination, ?keys, ?tag, "Evicting keys");
-                if let Some(result) = self.state[destination].evict_keys(tag, &keys) {
-                    let mut freed = result.bytes_freed;
-                    freed += Self::trigger_downstream_evictions(
+                if self.state[destination].evict_keys(tag, &keys).is_some() {
+                    Self::trigger_downstream_evictions(
                         &index,
                         &keys[..],
                         destination,
@@ -4889,7 +4876,6 @@ impl Domain {
                         &mut self.remapped_keys,
                         &mut self.auxiliary_node_states,
                     )?;
-                    self.state_size.fetch_sub(freed, Ordering::AcqRel);
                 }
             }
             TriggerEndpoint::None | TriggerEndpoint::Start(_) => {}
@@ -4935,10 +4921,6 @@ impl Domain {
                                 }
                             };
                             let freed = state.mark_hole(&key_comparison)?;
-                            // TODO(REA-2682): Should reader evictions be accounted for in
-                            // self.state_size anyways? They're not when we evict during
-                            // walk_path().
-                            //
                             // Don't return an evicted key if there was no eviction
                             (freed, if freed > 0 { Some(key) } else { None })
                         }
@@ -5005,7 +4987,6 @@ impl Domain {
                 };
 
                 debug!(%freed, %destination, "evicted from node");
-                self.state_size.fetch_sub(freed, Ordering::AcqRel);
                 Ok(eviction)
             }
             TriggerEndpoint::None | TriggerEndpoint::Start { .. } => {
@@ -5043,48 +5024,30 @@ impl Domain {
         self.index()
     }
 
-    pub fn update_state_sizes(&mut self) {
-        let mut reader_size = 0;
-        let total = self
-            .nodes
+    /// Stores this domain's partial state size for the eviction worker, and sets each partial
+    /// reader's size metric. States keep running sizes, so this reads one number per state.
+    pub fn update_state_sizes(&self) {
+        let readers: usize = self
+            .reader_write_handles
             .values()
-            .map(|nd| {
-                let n = &*nd.borrow();
-                let local_index = n.local_addr();
-
-                if n.is_reader() {
-                    // We are a reader, which has its own kind of state
-                    let mut size = 0;
-                    if let Some(wh) = self.reader_write_handles.get(local_index)
-                        && wh.is_partial()
-                    {
-                        size = wh.deep_size_of();
-                        reader_size += size;
-                    }
-
-                    self.metrics.set_reader_state_size(n.name(), size);
-                    size
-                } else {
-                    // Not a reader, state is with domain. Auxiliary operator state is memory the
-                    // materialized state does not cover but the same evictions release, so it
-                    // counts toward the same partial total.
-                    self.state
-                        .get(local_index)
-                        .filter(|state| state.is_partial())
-                        .map(|s| {
-                            s.deep_size_of()
-                                + self
-                                    .auxiliary_node_states
-                                    .get(local_index)
-                                    .map_or(0, SizeOf::deep_size_of)
-                        })
-                        .unwrap_or(0)
-                }
+            .filter(|wh| wh.is_partial())
+            .map(|wh| wh.update_size_metric())
+            .sum();
+        // Auxiliary operator state is memory the materialized state does not cover but the same
+        // evictions release, so it counts toward the same partial total.
+        let states: usize = self
+            .state
+            .iter()
+            .filter(|(_, state)| state.is_partial())
+            .map(|(node, state)| {
+                state.deep_size_of()
+                    + self
+                        .auxiliary_node_states
+                        .get(node)
+                        .map_or(0, SizeOf::deep_size_of)
             })
             .sum();
-
-        self.state_size.store(total, Ordering::Release);
-        // no response sent, as worker will read the atomic
+        self.state_size.store(readers + states, Ordering::Release);
     }
 
     pub fn estimated_base_tables_size(&self) -> usize {
@@ -5200,10 +5163,6 @@ impl Domain {
             self.handle(message, executor)?;
         }
 
-        if self.aggressively_update_state_sizes {
-            self.update_state_sizes();
-        }
-
         if !self.wait_time.is_running() {
             self.wait_time.start();
         }
@@ -5235,10 +5194,6 @@ impl Domain {
 
         if !self.timed_purges.is_empty() {
             self.handle_timed_purges()?;
-        }
-
-        if self.aggressively_update_state_sizes {
-            self.update_state_sizes();
         }
 
         if !self.wait_time.is_running() {

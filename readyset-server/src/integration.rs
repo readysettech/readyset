@@ -11155,6 +11155,53 @@ async fn evict_single() {
     shutdown_tx.shutdown().await;
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn reader_size_metric_follows_fills_and_evictions() {
+    register_metric_recorder();
+    let (mut g, shutdown_tx) = start_simple_unsharded("reader_size_metric").await;
+    eventually! {
+        g.extend_recipe(
+            ChangeList::from_strings(
+                vec![
+                    "CREATE TABLE t1 (x int, y int);",
+                    "CREATE CACHE reader_size_metric FROM SELECT x FROM t1 WHERE y = ?;",
+                ],
+                Dialect::DEFAULT_MYSQL,
+            )
+            .unwrap(),
+        )
+        .await
+        .is_ok()
+    }
+    let mut t = g.table("t1").await.unwrap();
+    let mut rh = g
+        .view("reader_size_metric")
+        .await
+        .unwrap()
+        .into_reader_handle()
+        .unwrap();
+    t.insert(vec![1.into(), 2.into()]).await.unwrap();
+    rh.lookup(&[2.into()], Dialect::DEFAULT_MYSQL)
+        .await
+        .unwrap();
+
+    let metrics = readyset_metrics::metrics_handle().expect("recorder installed");
+    let size = || {
+        let [size] = metrics.gauges(
+            [metric::READER_STATE_SIZE_BYTES],
+            [("name", "reader_size_metric")],
+        );
+        size.get()
+    };
+    eventually!({ size() > 0.0 });
+    let filled = size();
+
+    g.evict_single(None).await.unwrap().unwrap();
+    eventually!({ size() < filled });
+
+    shutdown_tx.shutdown().await;
+}
+
 /// `evict_key` takes one key out of one node and leaves the node's other keys. The evicted key is
 /// a hole there until a read fills it again. `evict_key` refuses a fully materialized node and a
 /// key that does not fit the node's index.

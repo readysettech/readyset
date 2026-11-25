@@ -12,7 +12,7 @@
 
 use std::borrow::Cow;
 use std::cmp::Ordering;
-use std::collections::BTreeMap;
+use std::collections::{btree_map, BTreeMap};
 use std::fmt::{Display, Formatter, Result};
 use std::sync::Arc;
 
@@ -676,8 +676,9 @@ impl AccumulatorData {
         }
     }
 
-    pub fn add(&mut self, op: &AccumulationOp, value: DfValue) -> ReadySetResult<()> {
-        match self {
+    /// Adds `value` and returns the bytes it adds to [`SizeOf::deep_size_of`].
+    pub fn add(&mut self, op: &AccumulationOp, value: DfValue) -> ReadySetResult<usize> {
+        let added = match self {
             AccumulatorData::Simple(v) => {
                 if op.is_distinct() {
                     return Err(internal_err!(
@@ -685,28 +686,43 @@ impl AccumulatorData {
                         <&str>::from(op)
                     ));
                 }
-                if matches!(op, AccumulationOp::JsonObjectAgg { .. }) {
+                let value = if matches!(op, AccumulationOp::JsonObjectAgg { .. }) {
                     // Parse the JSON string once on entry and store as a [key, value] array,
                     // avoiding repeated JSON parsing in apply_json_object_agg().
-                    v.push(json_kv_to_array(value)?);
+                    json_kv_to_array(value)?
                 } else {
-                    v.push(value);
-                }
+                    value
+                };
+                let added = value.deep_size_of();
+                v.push(value);
+                added
             }
             AccumulatorData::DistinctOrdered(v) => {
                 let order_by = op.order_by();
-                let key = OrderableDfValue { value, order_by };
-                v.entry(key).and_modify(|cnt| *cnt += 1).or_insert(1);
+                match v.entry(OrderableDfValue { value, order_by }) {
+                    btree_map::Entry::Occupied(mut e) => {
+                        *e.get_mut() += 1;
+                        0
+                    }
+                    btree_map::Entry::Vacant(e) => {
+                        let added = e.key().deep_size_of() + size_of::<usize>();
+                        e.insert(1);
+                        added
+                    }
+                }
             }
             AccumulatorData::Ordered { values, .. } => {
+                let added = value.deep_size_of();
                 values.push(value);
+                added
             }
-        }
-        Ok(())
+        };
+        Ok(added)
     }
 
-    pub fn remove(&mut self, op: &AccumulationOp, value: DfValue) -> ReadySetResult<()> {
-        match self {
+    /// Removes `value` and returns the bytes it takes off [`SizeOf::deep_size_of`].
+    pub fn remove(&mut self, op: &AccumulationOp, value: DfValue) -> ReadySetResult<usize> {
+        let freed = match self {
             AccumulatorData::Simple(v) => {
                 let search_value = if matches!(op, AccumulationOp::JsonObjectAgg { .. }) {
                     // Convert the incoming JSON string to the same [key, value] array format
@@ -722,7 +738,7 @@ impl AccumulatorData {
                     .iter()
                     .rposition(|x| x == &search_value)
                     .ok_or_else(|| internal_err!("accumulator couldn't remove value from data"))?;
-                v.remove(item_pos);
+                v.remove(item_pos).deep_size_of()
             }
             AccumulatorData::DistinctOrdered(v) => {
                 let key = OrderableDfValue {
@@ -730,28 +746,28 @@ impl AccumulatorData {
                     order_by: op.order_by(),
                 };
                 match v.get_mut(&key) {
+                    Some(cnt) if *cnt == 1 => v
+                        .remove_entry(&key)
+                        .map_or(0, |(key, cnt)| key.deep_size_of() + cnt.deep_size_of()),
                     Some(cnt) => {
-                        if *cnt == 1 {
-                            v.remove(&key);
-                        } else {
-                            *cnt -= 1;
-                        }
+                        *cnt -= 1;
+                        0
                     }
                     None => {
                         return Err(internal_err!("accumulator couldn't remove value from data"));
                     }
-                };
+                }
             }
             AccumulatorData::Ordered { values, .. } => {
                 let item_pos = values
                     .iter()
                     .rposition(|x| x == &value)
                     .ok_or_else(|| internal_err!("accumulator couldn't remove value from data"))?;
-                values.swap_remove(item_pos);
+                values.swap_remove(item_pos).deep_size_of()
             }
-        }
+        };
 
-        Ok(())
+        Ok(freed)
     }
 
     fn is_empty(&self) -> bool {
@@ -964,6 +980,45 @@ mod tests {
                     null_order: NullOrder::NullsFirst,
                 })
                 .collect(),
+        }
+    }
+
+    #[test]
+    fn add_and_remove_report_their_size_changes() {
+        let ops = [
+            AccumulationOp::ArrayAgg {
+                distinct: false.into(),
+                order_by: None,
+            },
+            AccumulationOp::ArrayAgg {
+                distinct: true.into(),
+                order_by: None,
+            },
+            AccumulationOp::ArrayAgg {
+                distinct: false.into(),
+                order_by: Some((OrderType::OrderAscending, NullOrder::NullsFirst)),
+            },
+            AccumulationOp::JsonObjectAgg {
+                allow_duplicate_keys: true,
+            },
+        ];
+        for op in ops {
+            let value = |i: usize| match op {
+                AccumulationOp::JsonObjectAgg { .. } => {
+                    DfValue::from(format!("{{\"a key stored on the heap {i}\":{i}}}"))
+                }
+                _ => DfValue::from(format!("a value stored on the heap {}", i % 3)),
+            };
+            let mut data = AccumulatorData::from(&op);
+            let mut size = data.deep_size_of();
+            for i in 0..6 {
+                size += data.add(&op, value(i)).unwrap();
+                assert_eq!(size, data.deep_size_of(), "{op:?} after adding {i}");
+            }
+            for i in 0..6 {
+                size -= data.remove(&op, value(i)).unwrap();
+                assert_eq!(size, data.deep_size_of(), "{op:?} after removing {i}");
+            }
         }
     }
 

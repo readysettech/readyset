@@ -513,6 +513,12 @@ async fn evict_check(
             .iter()
             .filter_map(|(domain, size_atom)| {
                 let size = size_atom.load(Ordering::Acquire);
+                // No allocation exceeds isize::MAX bytes, so a larger size has wrapped.
+                antithesis_sdk::assert_always!(
+                    size <= isize::MAX as usize,
+                    "a domain's reported state size never wraps",
+                    &serde_json::json!({ "domain": domain.index(), "size": size })
+                );
                 if size == 0 {
                     return None;
                 }
