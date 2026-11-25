@@ -23,6 +23,23 @@ struct LastState {
     data: AccumulatorData,
 }
 
+impl LastState {
+    fn new(op: &AccumulationOp) -> Self {
+        Self {
+            last_output: None,
+            data: AccumulatorData::from(op),
+        }
+    }
+
+    fn add(&mut self, op: &AccumulationOp, value: DfValue) -> ReadySetResult<()> {
+        self.data.add(op, value)
+    }
+
+    fn remove(&mut self, op: &AccumulationOp, value: DfValue) -> ReadySetResult<()> {
+        self.data.remove(op, value)
+    }
+}
+
 impl SizeOf for LastState {
     fn deep_size_of(&self) -> usize {
         self.last_output.deep_size_of() + self.data.deep_size_of()
@@ -164,13 +181,13 @@ impl GroupedOperation for Accumulator {
             .ok_or_else(|| internal_err!("accumulator received no diffs"))?;
         let group = first_diff.group_hash;
 
-        let last_state = match auxiliary_node_state {
-            Some(AuxiliaryNodeState::Accumulator(acc_state)) => &mut acc_state.last_state,
+        let acc_state = match auxiliary_node_state {
+            Some(AuxiliaryNodeState::Accumulator(acc_state)) => acc_state,
             Some(_) => internal!("Incorrect auxiliary state for Accumulator node"),
             None => internal!("Missing auxiliary state for Accumulator node"),
         };
 
-        let mut ls = last_state.remove(&group);
+        let mut ls = acc_state.take(group);
         // check that the `current` value, as known by node owning operator,
         // is the same value that was last emitted from this function.
         // if they don't match, something's gone wrong and we need to rebuild.
@@ -187,10 +204,7 @@ impl GroupedOperation for Accumulator {
                 return Ok(None);
             }
             // if we're recreating or this is the first record for the group, make a new state
-            None => LastState {
-                last_output: None,
-                data: (&self.op).into(),
-            },
+            None => LastState::new(&self.op),
         };
 
         for AccumulationDiff {
@@ -205,9 +219,9 @@ impl GroupedOperation for Accumulator {
 
             invariant_eq!(group_hash, group);
             if is_positive {
-                prev_state.data.add(&self.op, value)?;
+                prev_state.add(&self.op, value)?;
             } else {
-                prev_state.data.remove(&self.op, value)?;
+                prev_state.remove(&self.op, value)?;
             }
         }
         let output_value = if self.skip_finalization {
@@ -216,7 +230,7 @@ impl GroupedOperation for Accumulator {
             self.op.apply(&mut prev_state.data)?
         };
         prev_state.last_output = Some(output_value.clone());
-        last_state.insert(group, prev_state);
+        acc_state.put(group, prev_state);
         Ok(Some(output_value))
     }
 
@@ -323,6 +337,16 @@ impl GroupedOperation for Accumulator {
 /// Auxiliary State for accumulation operations, which is owned by a Domain.
 pub struct AccumulatorState {
     last_state: HashMap<GroupHash, LastState>,
+}
+
+impl AccumulatorState {
+    fn take(&mut self, group: GroupHash) -> Option<LastState> {
+        self.last_state.remove(&group)
+    }
+
+    fn put(&mut self, group: GroupHash, state: LastState) {
+        self.last_state.insert(group, state);
+    }
 }
 
 impl SizeOf for AccumulatorState {

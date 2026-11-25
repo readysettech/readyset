@@ -27,7 +27,56 @@ use crate::processing::{ColumnSource, IngredientLookupResult, LookupIndex, Looku
 /// track the state of the TopK operator per key/group.
 /// The Auxiliary State is used instead of the main State, because
 /// we want to keep a buffer zone of rows past the top k rows.
-pub type TopKState = HashMap<Vec<DfValue>, Vec<Vec<DfValue>>>;
+#[derive(Debug, Default)]
+pub struct TopKState {
+    groups: HashMap<Vec<DfValue>, Vec<Vec<DfValue>>>,
+}
+
+impl TopKState {
+    fn get(&self, group: &[DfValue]) -> Option<&Vec<Vec<DfValue>>> {
+        self.groups.get(group)
+    }
+
+    fn insert(&mut self, group: Vec<DfValue>, rows: Vec<Vec<DfValue>>) {
+        self.groups.insert(group, rows);
+    }
+
+    /// Removes the groups `key` covers and returns the bytes freed.
+    fn evict(&mut self, key: &KeyComparison) -> usize {
+        match key {
+            KeyComparison::Equal(exact) => self
+                .groups
+                .remove_entry(exact.as_slice())
+                .map_or(0, |(group, rows)| {
+                    group.deep_size_of() + rows.deep_size_of()
+                }),
+            KeyComparison::Range(_) => {
+                // Range evictions don't normally reach here: TopK is hash-indexed and sits near
+                // leaves, so memory pressure produces point evictions for it. We handle Range
+                // defensively in case a future dataflow shape routes one through.
+                let mut freed = 0;
+                self.groups.retain(|group, rows| {
+                    let keep = !key.contains(group.iter());
+                    if !keep {
+                        freed += group.deep_size_of() + rows.deep_size_of();
+                    }
+                    keep
+                });
+                freed
+            }
+        }
+    }
+}
+
+impl SizeOf for TopKState {
+    fn deep_size_of(&self) -> usize {
+        self.groups.deep_size_of()
+    }
+
+    fn size_is_empty(&self) -> bool {
+        self.groups.is_empty()
+    }
+}
 
 /// Data structure used internally by TopK to track rows within a group.
 /// Sorted and searched using [`TopK::total_cmp`], not the standard `Ord` trait.
@@ -360,31 +409,7 @@ impl Ingredient for TopK {
             return 0;
         };
 
-        let mut freed = 0;
-        for key in keys {
-            match key {
-                KeyComparison::Equal(exact) => {
-                    if let Some((group_key, rows)) = aux_state.remove_entry(exact.as_slice()) {
-                        freed += group_key.deep_size_of() + rows.deep_size_of();
-                    }
-                }
-                KeyComparison::Range(_) => {
-                    // Range evictions don't normally reach here: TopK is
-                    // hash-indexed and sits near leaves, so memory pressure
-                    // produces point evictions for it. We handle Range
-                    // defensively in case a future dataflow shape routes
-                    // one through.
-                    aux_state.retain(|group_key, rows| {
-                        let keep = !key.contains(group_key.iter());
-                        if !keep {
-                            freed += group_key.deep_size_of() + rows.deep_size_of();
-                        }
-                        keep
-                    });
-                }
-            }
-        }
-        freed
+        keys.iter().map(|key| aux_state.evict(key)).sum()
     }
 
     #[allow(clippy::cognitive_complexity)]
