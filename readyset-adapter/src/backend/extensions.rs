@@ -2201,19 +2201,16 @@ where
     ) -> ReadySetResult<noria_connector::QueryResult<'static>> {
         // Without ALL, list only the session's database's caches.
         let database = connectors.noria.upstream_database().cloned();
-        let views = if all || database.is_none() {
-            connectors.noria.verbose_views(None, None).await?
-        } else {
-            vec![]
-        };
+        let views = connectors.noria.verbose_views(None, None).await?;
         let mut results: Vec<(Option<SqlIdentifier>, String)> = views
             .into_iter()
+            .filter(|view| all || view.catalog == database)
             .map(|view| {
                 let off = state.query_status_cache.keeps_literals_inline(&view.name);
+                let catalog = view.catalog.clone();
                 let mut create = CreateCacheStatement::from(view);
                 create.autoparam.off = off;
-                // Deep caches use the upstream URL's database.
-                (None, create.display(DB::SQL_DIALECT).to_string())
+                (catalog, create.display(DB::SQL_DIALECT).to_string())
             })
             .collect();
         results.extend(

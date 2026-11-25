@@ -216,6 +216,25 @@ async fn cache_databases(conn: &Client, name: &str) -> Vec<String> {
         .collect()
 }
 
+/// The sorted `query` and `database` columns of the `EXPLAIN CACHES` statement `explain`.
+async fn explained_caches(conn: &Client, explain: &str) -> Vec<(String, Option<String>)> {
+    let mut caches: Vec<_> = conn
+        .simple_query(explain)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter_map(|msg| match msg {
+            SimpleQueryMessage::Row(row) => {
+                let database = row.try_get("database").ok().flatten().map(String::from);
+                row.get("query").map(|query| (query.to_string(), database))
+            }
+            _ => None,
+        })
+        .collect();
+    caches.sort();
+    caches
+}
+
 /// A session on a replicated database reads that database's rows from its own deep caches.
 #[tokio::test(flavor = "multi_thread")]
 #[tags(serial)]
@@ -280,6 +299,19 @@ async fn caches_each_database() {
     assert_eq!(cache_databases(&url_rs, "q").await, [url_db.as_str()]);
     let shown = cache_databases(&url_rs, "q_other").await;
     assert_eq!(shown, [other_db.as_str()]);
+    // Without ALL, a session explains the caches in its own database.
+    let all = explained_caches(&url_rs, "EXPLAIN ALL CACHES").await;
+    for (conn, database, has_q_other) in [(&url_rs, &url_db, false), (&other_rs, &other_db, true)] {
+        let expected: Vec<_> = all
+            .iter()
+            .filter(|(_, shown)| shown.as_ref() == Some(database))
+            .map(|(query, _)| (query.clone(), None))
+            .collect();
+        assert!(!expected.is_empty());
+        assert_eq!(explained_caches(conn, "EXPLAIN CACHES").await, expected);
+        let q_other = expected.iter().any(|(query, _)| query.contains("q_other"));
+        assert_eq!(q_other, has_q_other);
+    }
     other_rs.simple_query("DROP CACHE q_other").await.unwrap();
     other_rs
         .simple_query("SELECT a FROM t WHERE b = 20")
