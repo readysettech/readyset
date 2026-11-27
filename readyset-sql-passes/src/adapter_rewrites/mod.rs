@@ -160,10 +160,17 @@ fn use_fallback_pagination(
     server_supports_pagination: bool,
     server_supports_topk: bool,
     limit_clause: &LimitClause,
+    ungrouped_aggregate: bool,
 ) -> bool {
     // Neither node the server might build can key on a placeholder LIMIT, so one falls back to
     // adapter post-processing wherever it appears -- beside an OFFSET as much as without one.
     if matches!(limit_clause.limit(), Some(Literal::Placeholder(_))) {
+        return true;
+    }
+
+    // An ungrouped aggregate's only row may be its default row, which only a read that sees the
+    // OFFSET's value can skip or keep.
+    if ungrouped_aggregate && limit_clause.offset().is_some() {
         return true;
     }
 
@@ -546,6 +553,7 @@ pub fn rewrite_for_readyset(
         flags.server_supports_pagination,
         flags.server_supports_topk,
         &query.limit_clause,
+        query.group_by.is_none() && query.contains_aggregate_select(),
     );
     let limit_clause = if force_paginate_in_adapter {
         mem::take(&mut query.limit_clause)
@@ -3681,6 +3689,49 @@ mod tests {
                 lim_off_paginate(
                     "SELECT a FROM t WHERE x = ? ORDER BY a LIMIT 2 OFFSET ?",
                     &[1.into(), 3.into()],
+                ),
+                (None, None)
+            );
+        }
+
+        /// An ungrouped aggregate's OFFSET is applied by the adapter even where the server could
+        /// paginate, so a read sees the OFFSET's value and can drop the default row.
+        #[test]
+        fn ungrouped_aggregate_offset_falls_back() {
+            let lim_off_paginate = |query: &str, params: &[DfValue]| {
+                let mut flags = rewrite_params(Dialect::MySQL);
+                flags.server_supports_topk = true;
+                flags.server_supports_pagination = true;
+                let proc = rewrite_query(
+                    &mut parse_select_statement(query, Dialect::MySQL),
+                    flags,
+                    rewrite_context(Dialect::MySQL),
+                )
+                .unwrap();
+                proc.limit_offset_params(params).unwrap()
+            };
+
+            assert_eq!(
+                lim_off_paginate("SELECT count(*) FROM t LIMIT 2 OFFSET ?", &[0.into()]),
+                (Some(2), Some(0))
+            );
+            assert_eq!(
+                lim_off_paginate("SELECT count(*) FROM t ORDER BY 1 LIMIT 2 OFFSET 1", &[]),
+                (Some(2), Some(1))
+            );
+            // A range predicate, which server-side pagination cannot key on.
+            assert_eq!(
+                lim_off_paginate(
+                    "SELECT count(*) FROM t WHERE x > ? LIMIT 2 OFFSET ?",
+                    &[5.into(), 1.into()],
+                ),
+                (Some(2), Some(1))
+            );
+            // With a GROUP BY the server still paginates.
+            assert_eq!(
+                lim_off_paginate(
+                    "SELECT a, count(*) FROM t GROUP BY a ORDER BY a LIMIT 2 OFFSET ?",
+                    &[1.into()],
                 ),
                 (None, None)
             );
