@@ -41,7 +41,9 @@ pub use crate::backlog::{LookupError, ReaderUpdatedNotifier, SingleReadHandle};
 pub use crate::domain::channel::{
     BaseWriteStream, ChannelCoordinator, DomainReceiver, DomainSender, ReplayReceiver, ReplaySender,
 };
-pub use crate::domain::{Domain, DomainBuilder, DomainIndex, ReplayPath, ReplayPathWithContext};
+pub use crate::domain::{
+    Domain, DomainBuilder, DomainIndex, ReplayPath, ReplayPathWithContext, StateSizes,
+};
 pub use crate::node_map::NodeMap;
 pub use crate::payload::{
     DomainRequest, Packet, PacketDiscriminants, ReplayPathSegment, TriggerEndpoint,

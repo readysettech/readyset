@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
 use std::pin::{pin, Pin};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::task::{ready, Context, Poll, Waker};
 use std::time::{Duration, Instant};
@@ -30,11 +30,13 @@ use crate::worker::replica::WrappedDomainRequest;
 use dataflow::payload::{packets::Evict, Eviction};
 use dataflow::{
     BarrierCredit, ChannelCoordinator, Domain, DomainBuilder, DomainRequest, Packet, Readers,
+    StateSizes,
 };
 use readyset_alloc::StdThreadBuildWrapper;
 use readyset_client::internal::DomainIndex;
 use readyset_client::TableStatus;
 use readyset_errors::{internal_err, ReadySetError, ReadySetResult};
+use readyset_util::logging::{rate_limit, EVICTION_WORKER_LIMIT_UNREACHABLE};
 use readyset_util::shutdown::ShutdownReceiver;
 use readyset_util::{select, time_scope};
 use replica::Replica;
@@ -159,7 +161,7 @@ pub struct Worker {
     /// prevents the historical worker↔controller loopback deadlock.
     domain_exited_tx: UnboundedSender<DomainIndex>,
     /// A store of the current state size of each domain, used for eviction purposes.
-    state_sizes: Arc<Mutex<HashMap<DomainIndex, Arc<AtomicUsize>>>>,
+    state_sizes: Arc<Mutex<HashMap<DomainIndex, Arc<StateSizes>>>>,
     /// Read handles.
     readers: Readers,
     /// Handles to domains currently being run by this worker.
@@ -291,11 +293,11 @@ impl Worker {
         // buffer with a size bigger than one.
         let (init_state_tx, init_state_rx) = tokio::sync::mpsc::channel(1);
 
-        let state_size = Arc::new(AtomicUsize::new(0));
+        let state_sizes = Arc::new(StateSizes::default());
         let (dataflow_domain, replay_rx) = builder.build(
             self.readers.clone(),
             self.coord.clone(),
-            state_size.clone(),
+            state_sizes.clone(),
             init_state_tx,
             self.unquery,
             self.table_status_tx.clone(),
@@ -314,7 +316,7 @@ impl Worker {
         self.coord.insert_local(domain, local_tx);
         self.coord.insert_remote(domain, bind_external);
 
-        self.state_sizes.lock().await.insert(domain, state_size);
+        self.state_sizes.lock().await.insert(domain, state_sizes);
 
         let replica = Replica::new(
             dataflow_domain,
@@ -492,43 +494,45 @@ async fn evict_check(
     limit: usize,
     coord: Arc<ChannelCoordinator>,
     tracker: MemoryTracker,
-    state_sizes: Arc<Mutex<HashMap<DomainIndex, Arc<AtomicUsize>>>>,
+    state_sizes: Arc<Mutex<HashMap<DomainIndex, Arc<StateSizes>>>>,
     bmgr: Arc<BarrierManager>,
 ) -> ReadySetResult<()> {
     let start = Instant::now();
 
     let used = tracker.allocated_bytes()?;
     gauge!(metric::EVICTION_WORKER_HEAP_ALLOCATED_BYTES).set(used as f64);
+
+    // Eviction only frees partial state, so domains are weighed by their partial size.
+    let (mut sizes, total_reported, total_full) = {
+        let state_sizes = state_sizes.lock().await;
+        let (mut sizes, mut total_reported, mut total_full) = (Vec::new(), 0, 0);
+        for (domain, domain_sizes) in state_sizes.iter() {
+            let partial = domain_sizes.partial.load(Ordering::Acquire);
+            let full = domain_sizes.full.load(Ordering::Acquire);
+            // No allocation exceeds isize::MAX bytes, so a larger size has wrapped.
+            antithesis_sdk::assert_always!(
+                partial <= isize::MAX as usize && full <= isize::MAX as usize,
+                "a domain's reported state size never wraps",
+                &serde_json::json!({ "domain": domain.index(), "partial": partial, "full": full })
+            );
+            total_full += full;
+            if partial == 0 {
+                continue;
+            }
+            trace!("domain {} state size is {} bytes", domain, partial);
+            total_reported += partial;
+            sizes.push((*domain, partial));
+        }
+        (sizes, total_reported, total_full)
+    };
+    gauge!(metric::EVICTION_WORKER_PARTIAL_STATE_BYTES).set(total_reported as f64);
+    gauge!(metric::EVICTION_WORKER_FULL_STATE_BYTES).set(total_full as f64);
+
     if used < limit {
         return Ok(());
     }
     counter!(metric::EVICTION_WORKER_EVICTION_RUNS).increment(1);
-
-    // add current state sizes (could be out of date, as packet sent below is not
-    // necessarily received immediately)
-    let (mut sizes, total_reported) = {
-        let state_sizes = state_sizes.lock().await;
-        let mut total_reported = 0;
-        let sizes = state_sizes
-            .iter()
-            .filter_map(|(domain, size_atom)| {
-                let size = size_atom.load(Ordering::Acquire);
-                // No allocation exceeds isize::MAX bytes, so a larger size has wrapped.
-                antithesis_sdk::assert_always!(
-                    size <= isize::MAX as usize,
-                    "a domain's reported state size never wraps",
-                    &serde_json::json!({ "domain": domain.index(), "size": size })
-                );
-                if size == 0 {
-                    return None;
-                }
-                trace!("domain {} state size is {} bytes", domain, size);
-                total_reported += size;
-                Some((*domain, size))
-            })
-            .collect::<Vec<_>>();
-        (sizes, total_reported)
-    };
+    warn_if_eviction_cannot_reach_limit(used, limit, total_reported, total_full);
 
     let actual_over = used - limit;
 
@@ -610,6 +614,63 @@ async fn evict_check(
     Ok(())
 }
 
+/// Why eviction can't bring memory under the limit.
+#[derive(Debug, PartialEq, Eq)]
+enum EvictionShortfall {
+    /// The caches hold only fully materialized state, which eviction can't free.
+    NoPartialState,
+    /// Fully materialized state is estimated to hold this many bytes, at least the limit.
+    FullStateOverLimit(usize),
+}
+
+/// Says why eviction can't bring `used` under `limit`, when the reported sizes show it can't.
+///
+/// Reported sizes undercount real memory, so full state's share of `used` is estimated from its
+/// share of the reported sizes.
+fn eviction_shortfall(
+    used: usize,
+    limit: usize,
+    partial: usize,
+    full: usize,
+) -> Option<EvictionShortfall> {
+    if partial == 0 {
+        // With nothing cached, such as during the initial snapshot, eviction isn't the problem.
+        return (full > 0).then_some(EvictionShortfall::NoPartialState);
+    }
+    let estimated = (full as f64 / (partial + full) as f64 * used as f64) as usize;
+    (estimated >= limit).then_some(EvictionShortfall::FullStateOverLimit(estimated))
+}
+
+fn warn_if_eviction_cannot_reach_limit(used: usize, limit: usize, partial: usize, full: usize) {
+    match eviction_shortfall(used, limit, partial, full) {
+        Some(EvictionShortfall::NoPartialState) => {
+            rate_limit(true, EVICTION_WORKER_LIMIT_UNREACHABLE, || {
+                warn!(
+                    used,
+                    limit,
+                    full,
+                    "Memory is over the limit and the caches hold only fully materialized \
+                     state, which eviction can't free. Drop some caches or raise the memory \
+                     limit"
+                )
+            });
+        }
+        Some(EvictionShortfall::FullStateOverLimit(estimated_full_bytes)) => {
+            rate_limit(true, EVICTION_WORKER_LIMIT_UNREACHABLE, || {
+                warn!(
+                    used,
+                    limit,
+                    estimated_full_bytes,
+                    "Fully materialized caches are estimated to fill the memory limit on their \
+                     own, and eviction can't free them. Drop some of these caches or raise the \
+                     memory limit"
+                )
+            });
+        }
+        None => {}
+    }
+}
+
 /// Calculate the total memory used by the process (by querying [`jemalloc_ctl`]), then perform an
 /// eviction if that's over the configured `memory_limit`.
 ///
@@ -624,7 +685,7 @@ async fn evict_start(
     limit: usize,
     coord: Arc<ChannelCoordinator>,
     tracker: MemoryTracker,
-    state_sizes: Arc<Mutex<HashMap<DomainIndex, Arc<AtomicUsize>>>>,
+    state_sizes: Arc<Mutex<HashMap<DomainIndex, Arc<StateSizes>>>>,
     is_evicting: Arc<AtomicBool>,
     barriers: Arc<BarrierManager>,
 ) -> ReadySetResult<()> {
@@ -890,6 +951,22 @@ mod test {
         )
         .unwrap();
         (worker, exited_rx)
+    }
+
+    #[test]
+    fn eviction_shortfall_from_reported_sizes() {
+        // Full state is 3/4 of the reported sizes, so it holds about 750 of the 1000 bytes used.
+        assert_eq!(
+            eviction_shortfall(1000, 700, 25, 75),
+            Some(EvictionShortfall::FullStateOverLimit(750))
+        );
+        assert_eq!(eviction_shortfall(1000, 800, 25, 75), None);
+        assert_eq!(
+            eviction_shortfall(1000, 700, 0, 75),
+            Some(EvictionShortfall::NoPartialState)
+        );
+        // Nothing cached yet.
+        assert_eq!(eviction_shortfall(1000, 700, 0, 0), None);
     }
 
     /// A domain's state size is forgotten once the domain is killed or cleared, so eviction weighs

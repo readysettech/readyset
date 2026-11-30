@@ -597,7 +597,7 @@ impl DomainBuilder {
         self,
         readers: Readers,
         channel_coordinator: Arc<ChannelCoordinator>,
-        state_size: Arc<AtomicUsize>,
+        state_sizes: Arc<StateSizes>,
         init_state_tx: Sender<MaterializedState>,
         unquery: bool,
         table_status_tx: UnboundedSender<(Relation, TableStatus)>,
@@ -652,7 +652,7 @@ impl DomainBuilder {
             timed_purges: LenMetric::new_meta("timed_purges", &meta),
             pending_publishes: HashSet::new(),
             delayed_for_self: LenMetric::new_meta("delayed_for_self", &meta),
-            state_size,
+            state_sizes,
             total_time: Timer::new(),
             total_ptime: Timer::new(),
             wait_time: Timer::new(),
@@ -685,6 +685,16 @@ struct TimedPurge {
     view: LocalNodeIndex,
     keys: ReplayKeys,
 }
+
+/// A domain's in-memory state sizes in bytes, split by whether eviction can free the state.
+#[derive(Debug, Default)]
+pub struct StateSizes {
+    /// Partially materialized state, which eviction can free.
+    pub partial: AtomicUsize,
+    /// Fully materialized state, which eviction can't free.
+    pub full: AtomicUsize,
+}
+
 /// A [`Domain`] is a well-connected sub-graph of the overall dataflow graph, used as the unit
 /// of execution of the dataflow engine. The dataflow graph is split up into domains using
 /// [heuristics](../src/readyset_server/controller/migrate/assignment.rs.html)
@@ -742,8 +752,8 @@ pub struct Domain {
     readers: Readers,
     channel_coordinator: Arc<ChannelCoordinator>,
     delayed_for_self: LenMetric<VecDeque<Packet>>,
-    /// Total bytes of partial state in this domain, read by the eviction worker.
-    state_size: Arc<AtomicUsize>,
+    /// Bytes of state in this domain, read by the eviction worker.
+    state_sizes: Arc<StateSizes>,
     total_time: Timer<SimpleTracker, RealTime>,
     total_ptime: Timer<SimpleTracker, ThreadTime>,
     wait_time: Timer<SimpleTracker, RealTime>,
@@ -2060,8 +2070,6 @@ impl Domain {
             .ok_or_else(|| ReadySetError::NoSuchNode(node.id()))?
             .borrow_mut();
         let name = n.name().clone();
-        // A full reader never counts toward eviction, so its size metric stays at 0.
-        self.metrics.reader_state_size_gauge(&name).set(0.0);
 
         let r = n
             .as_mut_reader()
@@ -2070,12 +2078,13 @@ impl Domain {
                 expected_type: ErrorNodeType::Reader,
             })?;
 
-        let (read, write) = backlog::new(
+        let (read, mut write) = backlog::new(
             num_columns,
             index,
             r.reader_processing().clone(),
             node_index,
         );
+        write.set_size_gauge(self.metrics.reader_state_size_gauge(&name));
 
         // TODO(ENG-838): Don't recreate every single node on leader failure.
         // This requires us to overwrite the existing reader.
@@ -5024,30 +5033,39 @@ impl Domain {
         self.index()
     }
 
-    /// Stores this domain's partial state size for the eviction worker, and sets each partial
-    /// reader's size metric. States keep running sizes, so this reads one number per state.
+    /// Stores this domain's state sizes for the eviction worker, and sets each reader's size
+    /// metric. States keep running sizes, so this reads one number per state.
     pub fn update_state_sizes(&self) {
-        let readers: usize = self
-            .reader_write_handles
-            .values()
-            .filter(|wh| wh.is_partial())
-            .map(|wh| wh.update_size_metric())
-            .sum();
-        // Auxiliary operator state is memory the materialized state does not cover but the same
-        // evictions release, so it counts toward the same partial total.
-        let states: usize = self
-            .state
-            .iter()
-            .filter(|(_, state)| state.is_partial())
-            .map(|(node, state)| {
-                state.deep_size_of()
-                    + self
-                        .auxiliary_node_states
-                        .get(node)
-                        .map_or(0, SizeOf::deep_size_of)
-            })
-            .sum();
-        self.state_size.store(readers + states, Ordering::Release);
+        let (mut partial, mut full) = (0, 0);
+        for wh in self.reader_write_handles.values() {
+            let size = wh.update_size_metric();
+            if wh.is_partial() {
+                partial += size;
+            } else {
+                full += size;
+            }
+        }
+        for (node, state) in self.state.iter() {
+            // Persistent state lives on disk, so it doesn't count toward memory.
+            let memory = match state {
+                MaterializedNodeState::Memory(ms) => ms.deep_size_of(),
+                _ => 0,
+            };
+            // Auxiliary operator state is memory the materialized state does not cover, so it
+            // counts with its node's state.
+            let size = memory
+                + self
+                    .auxiliary_node_states
+                    .get(node)
+                    .map_or(0, SizeOf::deep_size_of);
+            if state.is_partial() {
+                partial += size;
+            } else {
+                full += size;
+            }
+        }
+        self.state_sizes.partial.store(partial, Ordering::Release);
+        self.state_sizes.full.store(full, Ordering::Release);
     }
 
     pub fn estimated_base_tables_size(&self) -> usize {

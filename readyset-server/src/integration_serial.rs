@@ -5,6 +5,7 @@
 
 use std::collections::HashMap;
 use std::slice;
+use std::time::Duration;
 
 use common::Index;
 use dataflow::node::special::Base;
@@ -45,6 +46,14 @@ rusty_fork_test! {
         rt.block_on(it_works_basic_standalone_impl());
     }
 
+    #[test]
+    fn eviction_worker_reports_full_state_separately() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(eviction_worker_reports_full_state_separately_impl());
+    }
 }
 
 async fn it_works_basic_impl() {
@@ -301,6 +310,50 @@ async fn it_works_basic_standalone_impl() {
         res,
         vec![vec![id.clone(), 2.into()], vec![id.clone(), 4.into()]]
     );
+
+    shutdown_tx.shutdown().await;
+}
+
+async fn eviction_worker_reports_full_state_separately_impl() {
+    register_metric_recorder();
+    let (mut g, shutdown_tx) = {
+        let mut builder = builder_for_tests();
+        builder.set_persistence(get_persistence_params("full_state_sizes"));
+        builder.disable_partial();
+        builder.set_memory_limit(usize::MAX, Duration::from_millis(10));
+        builder.start_local()
+    }
+    .await
+    .unwrap();
+
+    eventually! {
+        g.extend_recipe(
+            ChangeList::from_strings(
+                vec![
+                    "CREATE TABLE t1 (x int, y int);",
+                    "CREATE CACHE q FROM SELECT x FROM t1 WHERE y = ?;",
+                ],
+                Dialect::DEFAULT_MYSQL,
+            )
+            .unwrap(),
+        )
+        .await
+        .is_ok()
+    }
+    let mut t = g.table("t1").await.unwrap();
+    t.insert(vec![1.into(), 2.into()]).await.unwrap();
+
+    let metrics = readyset_metrics::metrics_handle().expect("recorder installed");
+    eventually!({
+        let [partial, full] = metrics.gauges(
+            [
+                metric::EVICTION_WORKER_PARTIAL_STATE_BYTES,
+                metric::EVICTION_WORKER_FULL_STATE_BYTES,
+            ],
+            [],
+        );
+        partial.get() == 0.0 && full.get() > 0.0
+    });
 
     shutdown_tx.shutdown().await;
 }
