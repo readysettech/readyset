@@ -36,7 +36,9 @@ use readyset_alloc::StdThreadBuildWrapper;
 use readyset_client::internal::DomainIndex;
 use readyset_client::TableStatus;
 use readyset_errors::{internal_err, ReadySetError, ReadySetResult};
-use readyset_util::logging::{rate_limit, EVICTION_WORKER_LIMIT_UNREACHABLE};
+use readyset_util::logging::{
+    rate_limit, EVICTION_WORKER_CHECK_FAILED, EVICTION_WORKER_LIMIT_UNREACHABLE,
+};
 use readyset_util::shutdown::ShutdownReceiver;
 use readyset_util::{select, time_scope};
 use replica::Replica;
@@ -694,13 +696,28 @@ async fn evict_start(
         return Ok(()); // Already evicting, nothing to do
     }
 
+    let _guard = EvictingGuard(is_evicting);
     counter!(metric::EVICTION_WORKER_EVICTION_CHECKS).increment(1);
     let res = evict_check(limit, coord, tracker, state_sizes, barriers)
         .instrument(info_span!("evicting"))
         .await;
-
-    is_evicting.store(false, Ordering::Relaxed);
+    if let Err(error) = &res {
+        rate_limit(
+            true,
+            EVICTION_WORKER_CHECK_FAILED,
+            || warn!(%error, "eviction check failed"),
+        );
+    }
     res
+}
+
+/// Clears `is_evicting` when dropped, so a check that panics doesn't stop later checks.
+struct EvictingGuard(Arc<AtomicBool>);
+
+impl Drop for EvictingGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Relaxed);
+    }
 }
 
 impl Drop for Worker {
@@ -951,6 +968,19 @@ mod test {
         )
         .unwrap();
         (worker, exited_rx)
+    }
+
+    #[tokio::test]
+    async fn a_panicking_eviction_check_clears_the_flag() {
+        let is_evicting = Arc::new(AtomicBool::new(true));
+        let guard = EvictingGuard(Arc::clone(&is_evicting));
+        let check = tokio::spawn(async move {
+            let _guard = guard;
+            panic!("eviction check panicked");
+        });
+
+        assert!(check.await.is_err_and(|e| e.is_panic()));
+        assert!(!is_evicting.load(Ordering::Relaxed));
     }
 
     #[test]

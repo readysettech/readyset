@@ -42,6 +42,9 @@ pub const ADAPTER_ACL_DECLINED: &str = "ADAPTER_ACL_DECLINED";
 /// Key for eviction being unable to bring memory under the limit.
 pub const EVICTION_WORKER_LIMIT_UNREACHABLE: &str = "EVICTION_WORKER_LIMIT_UNREACHABLE";
 
+/// Key for an eviction check that returned an error.
+pub const EVICTION_WORKER_CHECK_FAILED: &str = "EVICTION_WORKER_CHECK_FAILED";
+
 fn interval_for_key(key: &str) -> Duration {
     let var_name = format!("{}_LOG_RATE_LIMIT_SECS", key.to_ascii_uppercase());
     std::env::var(var_name)
