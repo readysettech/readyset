@@ -263,12 +263,9 @@ async fn a_values_column_of_mixed_types_matches_mysql() {
     .await;
 }
 
-// MySQL 9.3 and later round a DECIMAL quotient to its scale before using it, so there `i * (1 / 3)`
-// is `i * 0.3333`. Readyset keeps every digit, so the test leaves out MySQL 9.7.
-// TODO(REA-7268): Keep a quotient's digits as each MySQL version does.
 #[tokio::test]
 #[tags(serial)]
-#[upstream(mysql, [57, 80, 84])]
+#[upstream(mysql)]
 async fn constant_expressions_match_mysql() {
     compare(
         INTEGER_ROWS,
@@ -280,13 +277,27 @@ async fn constant_expressions_match_mysql() {
                     "10 / 4".into(),
                     "0.0000001 + 0".into(),
                     format!("{a} * (10 / 4)"),
-                    format!("{a} * (1 / 3)"),
                     format!("{a} / (1e0 + 2)"),
                     format!("{a} * (1e0 / 4)"),
                     format!("{a} / (CAST(2 AS DOUBLE) + 0)"),
                 ]
             })
             .into(),
+    )
+    .await;
+}
+
+// MySQL 9.3 and later round a DECIMAL quotient to its scale before using it, so there `i * (1 / 3)`
+// is `i * 0.3333`. Readyset keeps every digit, so the test leaves out MySQL 9.7.
+// TODO(REA-7268): Keep a quotient's digits as each MySQL version does.
+#[tokio::test]
+#[tags(serial)]
+#[upstream(mysql, [57, 80, 84])]
+async fn product_with_a_quotient_matches_mysql() {
+    compare(
+        INTEGER_ROWS,
+        "m",
+        vec![vec!["i * (1 / 3)".into(), "ubi * (1 / 3)".into()]],
     )
     .await;
 }
