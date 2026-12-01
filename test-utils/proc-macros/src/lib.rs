@@ -3,7 +3,7 @@ extern crate proc_macro;
 use std::mem;
 
 use proc_macro::TokenStream;
-use proc_macro2::{Span, TokenTree};
+use proc_macro2::{Delimiter, Span, TokenTree};
 use quote::{ToTokens, quote};
 use syn::{Error, Ident, ItemFn, parse_macro_input, parse_quote};
 
@@ -120,7 +120,7 @@ impl Family {
 enum VersionSet {
     All,
     Modern,
-    Single(u32),
+    List(Vec<u32>),
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -231,19 +231,33 @@ fn parse_structured_args(args: proc_macro2::TokenStream) -> Result<ParsedArgs, E
                     }
                 }
             }
-            TokenTree::Literal(lit) => {
-                let ver: u32 = lit
-                    .to_string()
-                    .replace('_', "")
-                    .trim_end_matches(|c: char| c.is_alphabetic())
-                    .parse()
-                    .map_err(|_| Error::new(lit.span(), "expected an integer version number"))?;
-                (VersionSet::Single(ver), lit.span())
+            TokenTree::Literal(lit) => (VersionSet::List(vec![parse_version(lit)?]), lit.span()),
+            TokenTree::Group(group) if group.delimiter() == Delimiter::Bracket => {
+                let versions = group
+                    .stream()
+                    .into_iter()
+                    .filter(|tt| !matches!(tt, TokenTree::Punct(p) if p.as_char() == ','))
+                    .map(|tt| match tt {
+                        TokenTree::Literal(lit) => parse_version(&lit),
+                        other => Err(Error::new(
+                            other.span(),
+                            "expected an integer version number",
+                        )),
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                if versions.is_empty() {
+                    return Err(Error::new(
+                        group.span(),
+                        "expected at least one version number",
+                    ));
+                }
+                (VersionSet::List(versions), group.span())
             }
             other => {
                 return Err(Error::new(
                     other.span(),
-                    "expected a version set ('all', 'modern') or integer version number",
+                    "expected a version set ('all', 'modern'), an integer version number, or a \
+                     list of them like [80, 84]",
                 ));
             }
         }
@@ -300,6 +314,14 @@ fn parse_structured_args(args: proc_macro2::TokenStream) -> Result<ParsedArgs, E
     })
 }
 
+fn parse_version(lit: &proc_macro2::Literal) -> Result<u32, Error> {
+    lit.to_string()
+        .replace('_', "")
+        .trim_end_matches(|c: char| c.is_alphabetic())
+        .parse()
+        .map_err(|_| Error::new(lit.span(), "expected an integer version number"))
+}
+
 /// A resolved variant: the generated identifier plus the structured metadata that produced it.
 #[derive(Debug)]
 struct ResolvedVariant {
@@ -324,22 +346,26 @@ fn resolve_variants(args: &ParsedArgs) -> Result<Vec<ResolvedVariant>, Error> {
             .filter(|(ver, _)| *ver >= MYSQL_MODERN_MIN)
             .copied()
             .collect(),
-        VersionSet::Single(target) => {
-            let found = versions.iter().find(|(ver, _)| ver == target);
-            match found {
-                Some(entry) => vec![*entry],
-                None => {
-                    let valid: Vec<String> = versions.iter().map(|(v, _)| v.to_string()).collect();
-                    return Err(Error::new(
-                        args.version_span,
-                        format!(
-                            "unknown version '{target}' for {family_name}; \
-                             valid versions are: {}",
-                            valid.join(", ")
-                        ),
-                    ));
-                }
+        VersionSet::List(targets) => {
+            if let Some(target) = targets
+                .iter()
+                .find(|target| !versions.iter().any(|(ver, _)| ver == *target))
+            {
+                let valid: Vec<String> = versions.iter().map(|(v, _)| v.to_string()).collect();
+                return Err(Error::new(
+                    args.version_span,
+                    format!(
+                        "unknown version '{target}' for {family_name}; \
+                         valid versions are: {}",
+                        valid.join(", ")
+                    ),
+                ));
             }
+            versions
+                .iter()
+                .filter(|(ver, _)| targets.contains(ver))
+                .copied()
+                .collect()
         }
     };
 
@@ -395,19 +421,10 @@ fn resolve_variants(args: &ParsedArgs) -> Result<Vec<ResolvedVariant>, Error> {
 /// #[upstream(mysql, modern)]            // MySQL 8.0+
 /// #[upstream(mysql, modern, gtid)]      // MySQL 8.0+ with gtid flag
 /// #[upstream(mysql, 84, gtid)]          // single version with flag
+/// #[upstream(mysql, [57, 80, 84])]      // a list of versions
 /// #[upstream(postgres)]                 // all PostgreSQL versions
 /// #[upstream(postgres, 15)]             // single PostgreSQL version
 /// ```
-///
-/// # Limitations
-///
-/// The version set is a single token — either a named group (`all`, `modern`) or one integer
-/// version number. There is no way to specify an arbitrary multi-version list like
-/// `#[upstream(mysql, 80, 84, gtid)]`. If a new subset is needed, the options are:
-///
-/// 1. Add a named version set (e.g. `v8` for all 8.x versions) to [`MYSQL_VERSIONS`] /
-///    [`parse_structured_args`].
-/// 2. Support a list syntax such as `#[upstream(mysql, [80, 84], gtid)]`.
 ///
 /// # Expansion example
 ///
