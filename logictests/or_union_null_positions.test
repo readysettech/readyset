@@ -1,4 +1,4 @@
-# An OR of filters lowers to a bag union of the filtered rows, which counts each row by identity.
+# An OR of filters lowers to a bag union of the filtered rows.
 # The rows (1, NULL) and (NULL, 1) are two rows, one through each branch, so the union must pass
 # both on.
 

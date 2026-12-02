@@ -122,11 +122,11 @@ pub enum PassThroughFormat {
     Text,
 }
 
-/// Returns a 64-bit hash of a row, consistent with [`rows_identical`].
-pub fn hash_row_identical(row: &[DfValue]) -> u64 {
+/// Returns a 64-bit hash of a row. Rows that compare equal have the same hash.
+pub fn hash_row(row: &[DfValue]) -> u64 {
     let mut hasher = DefaultHasher::new();
     for value in row {
-        value.hash_identical(&mut hasher);
+        value.hash_exact(&mut hasher);
     }
     hasher.finish()
 }
@@ -414,30 +414,27 @@ impl DfValue {
         }
     }
 
-    /// Hashes a value consistently with [`DfValue::is_identical`].
-    /// Equal values with different identities feed different inputs to the hasher. The resulting
-    /// 64-bit hashes can still collide.
-    pub fn hash_identical<H: Hasher>(&self, state: &mut H) {
+    /// Hashes a value so that equal values of the same kind have the same hash. For example, 'abc'
+    /// and 'ABC' hash alike under a case-insensitive collation, and so do 1.0 and 1.00.
+    ///
+    /// Unlike [`Hash`], this hashes the kind of the value first, so the rows (1, NULL) and
+    /// (NULL, 1) hash differently. It also hashes integers and numerics exactly, so -1 and
+    /// `u64::MAX` hash differently, and so do two numerics that round to the same float.
+    pub fn hash_exact<H: Hasher>(&self, state: &mut H) {
         self.identity_kind().hash(state);
         match self {
             Self::Int(n) => i128::from(*n).hash(state),
             Self::UnsignedInt(n) => i128::from(*n).hash(state),
-            Self::Array(a) => a.hash_identical(state),
+            Self::Array(a) => a.hash_exact(state),
             Self::Numeric(d) => {
                 std::mem::discriminant(d.as_ref()).hash(state);
                 if let Decimal::Number(x) = d.as_ref() {
-                    let (digits, scale) = x.as_bigint_and_scale();
+                    let (digits, scale) = x.normalized().into_bigint_and_scale();
                     digits.hash(state);
                     scale.hash(state);
                 }
             }
-            _ => match (self.collation(), <&str>::try_from(self)) {
-                (Some(collation), Ok(s)) => {
-                    (collation as u8).hash(state);
-                    s.hash(state);
-                }
-                _ => self.hash(state),
-            },
+            _ => self.hash(state),
         }
     }
 
@@ -2751,52 +2748,51 @@ mod tests {
         }
     }
 
-    /// A NULL counts in a row's identity hash wherever it stands: `(1, NULL)` and `(NULL, 1)` are
-    /// different rows, and so are `(NULL)` and `(DEFAULT)`, and `(NULL, 1)` and `(1)`.
     #[test]
-    fn hash_row_identical_tells_null_positions_apart() {
+    fn hash_row_tells_null_positions_apart() {
         let one = || DfValue::Int(1);
         for (a, b) in [
             (vec![one(), DfValue::None], vec![DfValue::None, one()]),
             (vec![DfValue::None], vec![DfValue::Default]),
             (vec![DfValue::None, one()], vec![one()]),
         ] {
-            assert!(!rows_identical(&a, &b), "{a:?} {b:?}");
-            assert_ne!(
-                hash_row_identical(&a),
-                hash_row_identical(&b),
-                "{a:?} {b:?}"
-            );
+            assert_ne!(a, b);
+            assert_ne!(hash_row(&a), hash_row(&b), "{a:?} {b:?}");
         }
     }
 
     #[test]
-    fn hash_identical_follows_is_identical() {
+    fn hash_exact_follows_eq() {
         let h = |v: &DfValue| {
             let mut hasher = DefaultHasher::new();
-            v.hash_identical(&mut hasher);
+            v.hash_exact(&mut hasher);
             hasher.finish()
         };
         let ci = |s| DfValue::from_str_and_collation(s, Collation::Utf8AiCi);
+        let cs = |s| DfValue::from_str_and_collation(s, Collation::Utf8);
         let dec = |mantissa, scale| DfValue::from(Decimal::new(mantissa, scale));
         let arr = |s| DfValue::from(vec![ci(s)]);
         for (a, b) in [
             (ci("abc"), ci("ABC")),
             (dec(10, 1), dec(100, 2)),
+            (dec(0, 0), dec(0, 3)),
+            (dec(10, -1), dec(1, -2)),
             (arr("abc"), arr("ABC")),
         ] {
             assert_eq!(a, b);
-            assert_ne!(h(&a), h(&b), "{a:?} {b:?}");
-            assert_eq!(h(&a), h(&a.clone()), "{a:?}");
+            assert_eq!(h(&a), h(&b), "{a:?} {b:?}");
         }
-        assert_eq!(h(&DfValue::Int(7)), h(&DfValue::Int(7)));
+        for (a, b) in [(cs("abc"), cs("ABC")), (dec(10, 1), dec(11, 1))] {
+            assert_ne!(a, b);
+            assert_ne!(h(&a), h(&b), "{a:?} {b:?}");
+        }
     }
 
     #[test]
-    fn hash_identical_distinguishes_integer_sign_and_max() {
+    fn hash_exact_distinguishes_integer_sign_and_max() {
         let h = |v: DfValue| {
             let mut hasher = DefaultHasher::new();
-            v.hash_identical(&mut hasher);
+            v.hash_exact(&mut hasher);
             hasher.finish()
         };
         assert_ne!(h(DfValue::Int(-1)), h(DfValue::UnsignedInt(u64::MAX)));
@@ -2805,24 +2801,24 @@ mod tests {
     }
 
     #[test]
-    fn hash_identical_distinguishes_numeric_arrays_beyond_float_range() {
+    fn hash_exact_distinguishes_numeric_arrays_beyond_float_range() {
         let h = |v: &DfValue| {
             let mut hasher = DefaultHasher::new();
-            v.hash_identical(&mut hasher);
+            v.hash_exact(&mut hasher);
             hasher.finish()
         };
         let array = |mantissa| DfValue::from(vec![DfValue::from(Decimal::new(mantissa, -400))]);
         let (a, b) = (array(1), array(2));
-        assert!(!a.is_identical(&b));
+        assert_ne!(a, b);
         assert_ne!(h(&a), h(&b));
     }
 
     #[test]
-    fn hash_row_identical_distinguishes_large_decimals() {
+    fn hash_row_distinguishes_large_decimals() {
         let [a, b] = [9_007_199_254_740_992, 9_007_199_254_740_993]
             .map(|value| [DfValue::from(Decimal::new(value, 0))]);
-        assert!(!rows_identical(&a, &b));
-        assert_ne!(hash_row_identical(&a), hash_row_identical(&b));
+        assert_ne!(a, b);
+        assert_ne!(hash_row(&a), hash_row(&b));
     }
 
     #[test]

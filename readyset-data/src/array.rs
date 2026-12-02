@@ -108,11 +108,11 @@ impl Array {
         self.contents.iter()
     }
 
-    pub(crate) fn hash_identical<H: Hasher>(&self, state: &mut H) {
+    pub(crate) fn hash_exact<H: Hasher>(&self, state: &mut H) {
         self.lower_bounds.hash(state);
         self.contents.shape().hash(state);
         for value in self.values() {
-            value.hash_identical(state);
+            value.hash_exact(state);
         }
     }
 
