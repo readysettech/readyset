@@ -108,6 +108,12 @@ impl Dialect {
         self.engine == SqlEngine::MySQL && self.version() >= (9, 7, 0)
     }
 
+    /// Returns true if the TIMESTAMP range ends on 3001-01-18, as on MySQL 8.0.28 and later.
+    /// Earlier versions end it on 2038-01-19.
+    pub fn timestamp_reaches_3001(self) -> bool {
+        self.engine == SqlEngine::MySQL && self.version() >= (8, 0, 28)
+    }
+
     /// Returns the default subsecond digit count for time types.
     ///
     /// This value is also known as fractional second precision (FSP), and can be queried via

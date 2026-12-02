@@ -25,7 +25,11 @@ pub use crate::lower::{literal_type, values_column_type, LowerContext};
 #[strum_discriminants(derive(Serialize, Deserialize, EnumIter))]
 pub enum BuiltinFunction {
     /// [`convert_tz`](https://dev.mysql.com/doc/refman/8.0/en/date-and-time-functions.html#function_convert-tz)
-    ConvertTZ([Expr; 3]),
+    ConvertTZ {
+        args: [Expr; 3],
+        /// True if the TIMESTAMP range reaches 3001, as on MySQL 8.0.28 and later.
+        timestamp_reaches_3001: bool,
+    },
     /// [`dayofweek`](https://dev.mysql.com/doc/refman/8.0/en/date-and-time-functions.html#function_dayofweek)
     DayOfWeek(Expr),
     /// [`ifnull`](https://dev.mysql.com/doc/refman/8.0/en/flow-control-functions.html#function_ifnull)
@@ -264,7 +268,10 @@ impl Display for BuiltinFunction {
         write!(f, "{}", self.name())?;
 
         match self {
-            ConvertTZ([arg1, arg2, arg3]) => {
+            ConvertTZ {
+                args: [arg1, arg2, arg3],
+                ..
+            } => {
                 write!(f, "({arg1}, {arg2}, {arg3})")
             }
             DayOfWeek(arg) => {

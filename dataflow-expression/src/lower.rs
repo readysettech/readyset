@@ -600,11 +600,14 @@ impl BuiltinFunction {
                         .unwrap_or_else(|| dialect.default_subsecond_digits()),
                 };
                 (
-                    Self::ConvertTZ([
-                        try_cast(input, DfType::Timestamp { subsecond_digits }),
-                        cast(src, DfType::DEFAULT_TEXT),
-                        cast(target, DfType::DEFAULT_TEXT),
-                    ]),
+                    Self::ConvertTZ {
+                        args: [
+                            try_cast(input, DfType::Timestamp { subsecond_digits }),
+                            cast(src, DfType::DEFAULT_TEXT),
+                            cast(target, DfType::DEFAULT_TEXT),
+                        ],
+                        timestamp_reaches_3001: dialect.timestamp_reaches_3001(),
+                    },
                     DfType::DateTime { subsecond_digits },
                 )
             }

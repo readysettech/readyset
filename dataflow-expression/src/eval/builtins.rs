@@ -218,7 +218,12 @@ impl ConvertTzZone {
 /// The `[NaiveDateTime]` is interpreted as having the timezone specified by the
 /// `src` parameter, and then it's transformed to timezone specified by the `target` parameter.
 /// Each timezone is an IANA name or a UTC offset such as `+05:30`.
-fn convert_tz(datetime: &NaiveDateTime, src: &str, target: &str) -> ReadySetResult<NaiveDateTime> {
+fn convert_tz(
+    datetime: &NaiveDateTime,
+    src: &str,
+    target: &str,
+    timestamp_reaches_3001: bool,
+) -> ReadySetResult<NaiveDateTime> {
     let mk_err = |message: &str| ReadySetError::ProjectExprBuiltInFunctionError {
         function: "convert_tz".to_owned(),
         message: message.to_owned(),
@@ -234,6 +239,19 @@ fn convert_tz(datetime: &NaiveDateTime, src: &str, target: &str) -> ReadySetResu
     let utc = src_tz
         .local_to_utc(datetime)
         .ok_or_else(|| mk_err("Failed to transform the datetime to a different timezone"))?;
+    // MySQL returns the value unchanged when its UTC time is outside the TIMESTAMP range.
+    let last = if timestamp_reaches_3001 {
+        NaiveDate::from_ymd_opt(3001, 1, 18).and_then(|d| d.and_hms_micro_opt(23, 59, 59, 999_999))
+    } else {
+        NaiveDate::from_ymd_opt(2038, 1, 19).and_then(|d| d.and_hms_micro_opt(3, 14, 7, 999_999))
+    };
+    let in_timestamp_range = NaiveDate::from_ymd_opt(1970, 1, 1)
+        .and_then(|d| d.and_hms_opt(0, 0, 1))
+        .zip(last)
+        .is_some_and(|(first, last)| (first..=last).contains(&utc));
+    if !in_timestamp_range {
+        return Ok(*datetime);
+    }
     Ok(target_tz.utc_to_local(&utc))
 }
 
@@ -1014,7 +1032,10 @@ impl BuiltinFunction {
         D: Borrow<DfValue>,
     {
         match self {
-            BuiltinFunction::ConvertTZ([arg1, arg2, arg3]) => {
+            BuiltinFunction::ConvertTZ {
+                args: [arg1, arg2, arg3],
+                timestamp_reaches_3001,
+            } => {
                 let dt_val = non_null!(arg1.eval(record)?);
                 if is_zero_date(&dt_val) {
                     return Ok(DfValue::None);
@@ -1023,6 +1044,7 @@ impl BuiltinFunction {
                     &(&dt_val).try_into()?,
                     (&non_null!(arg2.eval(record)?)).try_into()?,
                     (&non_null!(arg3.eval(record)?)).try_into()?,
+                    *timestamp_reaches_3001,
                 ) {
                     Ok(v) => Ok(DfValue::TimestampTz(v.into())),
                     Err(_) => Ok(DfValue::None),
@@ -1877,7 +1899,11 @@ mod tests {
         else {
             panic!("CONVERT_TZ lowers to a call");
         };
-        let BuiltinFunction::ConvertTZ([input, _, _]) = *func else {
+        let BuiltinFunction::ConvertTZ {
+            args: [input, _, _],
+            timestamp_reaches_3001,
+        } = *func
+        else {
             panic!("CONVERT_TZ lowers to ConvertTZ");
         };
         let zone = |index| Expr::Column {
@@ -1885,7 +1911,10 @@ mod tests {
             ty: DfType::DEFAULT_TEXT,
         };
         Expr::Call {
-            func: Box::new(BuiltinFunction::ConvertTZ([input, zone(1), zone(2)])),
+            func: Box::new(BuiltinFunction::ConvertTZ {
+                args: [input, zone(1), zone(2)],
+                timestamp_reaches_3001,
+            }),
             ty,
         }
     }
@@ -1965,6 +1994,35 @@ mod tests {
         ] {
             assert_eq!(eval("+00:00", bad), DfValue::None, "target {bad:?}");
         }
+    }
+
+    #[test]
+    fn eval_call_convert_tz_outside_the_timestamp_range() {
+        let convert = |datetime: &str, version| {
+            let expr = format!("convert_tz('{datetime}', '+00:00', '+01:00')");
+            let result = lower_for_mysql(&expr, version).eval::<DfValue>(&[]);
+            result.unwrap().to_string()
+        };
+        assert_eq!(
+            convert("2038-01-19 03:14:07", "8.0.27"),
+            "2038-01-19 04:14:07"
+        );
+        assert_eq!(
+            convert("2038-01-19 03:14:08", "8.0.27"),
+            "2038-01-19 03:14:08"
+        );
+        assert_eq!(
+            convert("2038-01-19 03:14:08", "8.0.28"),
+            "2038-01-19 04:14:08"
+        );
+        assert_eq!(
+            convert("3001-01-18 23:59:59", "8.0.28"),
+            "3001-01-19 00:59:59"
+        );
+        assert_eq!(
+            convert("3001-01-19 00:00:00", "8.0.28"),
+            "3001-01-19 00:00:00"
+        );
     }
 
     #[test]
@@ -2725,6 +2783,7 @@ mod tests {
             &datetime,
             &Atlantic::Cape_Verde.to_string(),
             &Asia::Kathmandu.to_string(),
+            true,
         )
         .unwrap_err();
     }
@@ -2745,12 +2804,13 @@ mod tests {
             .unwrap()
             .with_timezone(&target_tz)
             .naive_local();
+        let convert_tz = |src: &str, target: &str| super::convert_tz(&datetime, src, target, true);
         assert_eq!(
-            super::convert_tz(&datetime, &src_tz.to_string(), &target_tz.to_string()).unwrap(),
+            convert_tz(&src_tz.to_string(), &target_tz.to_string()).unwrap(),
             expected
         );
-        super::convert_tz(&datetime, "invalid timezone", &target_tz.to_string()).unwrap_err();
-        super::convert_tz(&datetime, &src_tz.to_string(), "invalid timezone").unwrap_err();
+        convert_tz("invalid timezone", &target_tz.to_string()).unwrap_err();
+        convert_tz(&src_tz.to_string(), "invalid timezone").unwrap_err();
     }
 
     #[tags(no_retry)]
