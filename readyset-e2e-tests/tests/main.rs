@@ -86,6 +86,7 @@ mod terminate_psql;
 mod text_placeholders_mysql;
 mod text_placeholders_psql;
 mod text_to_float_coercion;
+mod time_expressions_mysql;
 mod timestamp_bool_key_mysql;
 mod topk_mysql;
 mod trx_cache_policy;

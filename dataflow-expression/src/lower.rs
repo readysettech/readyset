@@ -678,7 +678,9 @@ impl BuiltinFunction {
                     }
                 }
 
-                (Self::Addtime(base_time, next_arg()?), ty)
+                let null_past_range =
+                    matches!(ty, DfType::Time { .. }) && dialect.addtime_past_range_is_null();
+                (Self::Addtime(base_time, next_arg()?, null_past_range), ty)
             }
             "date_format" => {
                 antithesis_sdk::assert_reachable!(

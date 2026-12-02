@@ -35,7 +35,10 @@ pub enum BuiltinFunction {
     /// [`timediff`](https://dev.mysql.com/doc/refman/8.0/en/date-and-time-functions.html#function_timediff)
     Timediff(Expr, Expr),
     /// [`addtime`](https://dev.mysql.com/doc/refman/8.0/en/date-and-time-functions.html#function_addtime)
-    Addtime(Expr, Expr),
+    ///
+    /// The bool is true if the first argument is a TIME and a result past the TIME range is NULL,
+    /// as on MySQL 9.5 and later.
+    Addtime(Expr, Expr, bool),
     /// [`date_format`](https://dev.mysql.com/doc/refman/8.0/en/date-and-time-functions.html#function_date-format)
     DateFormat(Expr, Expr),
     /// [`round`](https://dev.mysql.com/doc/refman/8.0/en/mathematical-functions.html#function_round)
@@ -273,7 +276,7 @@ impl Display for BuiltinFunction {
             Timediff(arg1, arg2) => {
                 write!(f, "({arg1}, {arg2})")
             }
-            Addtime(arg1, arg2) => {
+            Addtime(arg1, arg2, _) => {
                 write!(f, "({arg1}, {arg2})")
             }
             DateFormat(arg1, arg2) => {

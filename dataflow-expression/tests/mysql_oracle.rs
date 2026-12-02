@@ -70,9 +70,13 @@ async fn mysql_type(expr: &str, conn: &mut Conn) -> DfType {
     conn.query_drop("SET NAMES 'utf8mb4'").await.unwrap();
 
     conn.query_drop("DROP TABLE IF EXISTS t").await.unwrap();
-    conn.query_drop(format!("CREATE TEMPORARY TABLE t AS SELECT {expr} AS r"))
-        .await
-        .unwrap();
+    // Strict mode fails this statement on a warning, such as the one for ADDTIME past the TIME
+    // range. With IGNORE, the table gets the value the SELECT returns.
+    conn.query_drop(format!(
+        "CREATE TEMPORARY TABLE t IGNORE AS SELECT {expr} AS r"
+    ))
+    .await
+    .unwrap();
     let col: Row = conn
         .query_first("SHOW COLUMNS FROM t;")
         .await
@@ -211,6 +215,9 @@ async fn example_exprs_eval_same_as_mysql() {
         "'asdfadsf' = 'asdfadsf'",
         "'12345' > '00012345'",
         "timediff('2004-01-01 12:30:00', '2004-01-01 12:00:00') = '00:30:00'",
+        "addtime(cast('838:00:00' as time), '00:59:59')",
+        "addtime(cast('838:00:00' as time), '01:00:00')",
+        "addtime(cast('-838:00:00' as time), '-01:00:00')",
         "convert_tz('2004-01-01 12:00:00','GMT','MET')",
         "convert_tz('asdfadsf','asdf','MET')",
         "convert_tz('asdfadsf','asdf',null)",

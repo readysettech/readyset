@@ -96,6 +96,12 @@ impl Dialect {
         self.engine == SqlEngine::MySQL && self.version() >= (9, 3, 0)
     }
 
+    /// Returns true if ADDTIME on a TIME returns NULL when the result is past the TIME range, as on
+    /// MySQL 9.5 and later. Earlier versions return the end of the range.
+    pub fn addtime_past_range_is_null(self) -> bool {
+        self.engine == SqlEngine::MySQL && self.version() >= (9, 5, 0)
+    }
+
     /// Returns the default subsecond digit count for time types.
     ///
     /// This value is also known as fractional second precision (FSP), and can be queried via

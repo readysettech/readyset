@@ -1079,7 +1079,7 @@ impl BuiltinFunction {
                 };
                 Ok(DfValue::Time(time))
             }
-            BuiltinFunction::Addtime(arg1, arg2) => {
+            BuiltinFunction::Addtime(arg1, arg2, null_past_range) => {
                 let param1 = arg1.eval(record)?;
                 let param2 = arg2.eval(record)?;
                 if is_zero_date(&param1) || is_zero_date(&param2) {
@@ -1103,10 +1103,13 @@ impl BuiltinFunction {
                         .into(),
                     ))
                 } else {
-                    Ok(DfValue::Time(addtime_times(
-                        &(MySqlTime::try_from(&time_param1)?),
-                        &(MySqlTime::try_from(&time_param2)?),
-                    )))
+                    let time1 = MySqlTime::try_from(&time_param1)?;
+                    let time2 = MySqlTime::try_from(&time_param2)?;
+                    let sum = Duration::from(time1) + Duration::from(time2);
+                    if *null_past_range && sum.abs() > Duration::from(MySqlTime::MAX) {
+                        return Ok(DfValue::None);
+                    }
+                    Ok(DfValue::Time(addtime_times(&time1, &time2)))
                 }
             }
             BuiltinFunction::DateFormat(arg1, arg2) => {
@@ -1859,6 +1862,12 @@ mod tests {
         Expr::lower(ast, expr_dialect, &numbered_columns()).unwrap()
     }
 
+    fn lower_for_mysql(expr: &str, version: &str) -> Expr {
+        let ast = parse_expr(MySQL, expr).unwrap();
+        let dialect = crate::Dialect::DEFAULT_MYSQL.with_version(version);
+        Expr::lower(ast, dialect, &numbered_columns()).unwrap()
+    }
+
     /// `convert_tz(c0, c1, c2)` as lowering builds it for literal zones. Lowering leaves a zone
     /// that is not a literal to the upstream, but evaluation must handle every zone a literal names.
     fn convert_tz_over_columns() -> Expr {
@@ -2316,6 +2325,28 @@ mod tests {
                 (-param2 * 1_000_000_f64) as i64
             ))
         );
+    }
+
+    #[test]
+    fn eval_call_addtime_past_the_time_range() {
+        let addtime = |version| lower_for_mysql("addtime(cast(c0 as time), c1)", version);
+        let limit = DfValue::Time(MySqlTime::MAX);
+        for (args, before_9_5, from_9_5) in [
+            (["838:00:00", "00:59:59"], &limit, &limit),
+            (["838:00:00", "01:00:00"], &limit, &DfValue::None),
+            (
+                ["-838:00:00", "-01:00:00"],
+                &DfValue::Time(MySqlTime::MIN),
+                &DfValue::None,
+            ),
+        ] {
+            let args = args.map(DfValue::from);
+            assert_eq!(
+                &addtime("9.4.0").eval::<DfValue>(&args).unwrap(),
+                before_9_5
+            );
+            assert_eq!(&addtime("9.5.0").eval::<DfValue>(&args).unwrap(), from_9_5);
+        }
     }
 
     #[test]
