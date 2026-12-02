@@ -123,10 +123,10 @@ fn mysql_quotient_digits(left: u64, right: u64, integer: u64) -> u64 {
     digits.min(81u64.saturating_sub(round_up_to_words(integer)))
 }
 
-/// Divides two MySQL decimals. If `round` is true, as on MySQL 9.3 and later, it cuts the quotient
-/// to a multiple of 9 digits, then rounds it to the scale of its type, `ty`. `scales` are the
-/// scales of the operands' own types, since MySQL counts the digits after the point that the type
-/// has.
+/// Divides two MySQL decimals, keeping the digits after the point that MySQL keeps. MySQL cuts the
+/// quotient to a multiple of 9 digits, and if `round` is true, as on 9.3 and later, rounds it to
+/// the scale of its type, `ty`. `scales` are the scales of the operands' own types, since MySQL
+/// counts the digits after the point that the type has.
 fn eval_decimal_divide(
     round: bool,
     scales: [u8; 2],
@@ -138,9 +138,6 @@ fn eval_decimal_divide(
     let (DfValue::Numeric(q), DfType::Numeric { scale, .. }) = (&quotient, ty) else {
         return Ok(quotient);
     };
-    if !round {
-        return Ok(quotient);
-    }
     // An operand has the digits after the point of its type, or more if its value has more, as a
     // quotient can.
     let digits_after_point = |value: &DfValue, declared: u8| {
@@ -161,7 +158,11 @@ fn eval_decimal_divide(
     };
     let digits = mysql_quotient_digits(left_digits, right_digits, integer) as i64;
     let q = q.round_dp_with_strategy(digits, RoundingMode::Down);
-    let q = q.round_half_up(i64::from(*scale)).unwrap_or(q);
+    let q = if round {
+        q.round_half_up(i64::from(*scale)).unwrap_or(q)
+    } else {
+        q
+    };
     Ok(DfValue::Numeric(q.into()))
 }
 
