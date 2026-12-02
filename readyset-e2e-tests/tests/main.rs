@@ -23,6 +23,7 @@ mod bytea_text_psql;
 mod cache_acl_mysql;
 mod cache_acl_psql;
 mod cache_mode;
+mod cache_name_rebind_prepared_psql;
 mod coercion_miss_on_type_mismatch;
 mod collation_mysql;
 mod commit_and_chain_mysql;

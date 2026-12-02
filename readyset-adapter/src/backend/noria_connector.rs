@@ -21,6 +21,7 @@ use readyset_errors::{
     ReadySetError, ReadySetResult, internal_err, invariant_eq, table_err, unsupported,
     unsupported_err,
 };
+use readyset_server::NodeIndex;
 use readyset_server::worker::readers::ReadRequestHandler;
 use readyset_sql::ast::{
     self, ColumnConstraint, CreateViewStatement, DeleteStatement, Expr, InsertStatement, Literal,
@@ -42,6 +43,9 @@ use crate::utils;
 #[derive(Clone, Debug)]
 pub struct PreparedSelectStatement {
     name: Relation,
+    /// The reader `name` resolved to at prepare. The name may later be given to another query's
+    /// cache, which is a different reader.
+    reader: Option<NodeIndex>,
     processed_query_params: DfQueryParameters,
 }
 
@@ -1625,6 +1629,7 @@ impl NoriaConnector {
 
         let statement = PreparedSelectStatement {
             name: qname.clone(),
+            reader: reader.map(|r| *r.node()),
             processed_query_params,
         };
 
@@ -1673,16 +1678,18 @@ impl NoriaConnector {
         event: &mut readyset_client_metrics::QueryExecutionEvent,
     ) -> ReadySetResult<QueryResult<'_>> {
         let start = event.recording.then(Instant::now);
-        let (qname, processed_query_params, keys) = match ctx {
+        let (qname, bound_reader, processed_query_params, keys) = match ctx {
             ExecuteSelectContext::Prepared {
                 ps:
                     PreparedSelectStatement {
                         name,
+                        reader,
                         processed_query_params,
                     },
                 params,
             } => (
                 Cow::Borrowed(name),
+                *reader,
                 Cow::Borrowed(processed_query_params),
                 Keys::Client(params),
             ),
@@ -1694,6 +1701,7 @@ impl NoriaConnector {
                 offset,
             } => (
                 Cow::Borrowed(name),
+                None,
                 Cow::Borrowed(params),
                 Keys::Canonical {
                     values,
@@ -1719,6 +1727,7 @@ impl NoriaConnector {
                     .await?;
                 (
                     Cow::Owned(name),
+                    None,
                     Cow::Owned(processed_query_params),
                     Keys::Client(&[]),
                 )
@@ -1727,6 +1736,15 @@ impl NoriaConnector {
 
         let view_failed = self.failed_views.take(qname.as_ref()).is_some();
         let getter = self.inner.get_noria_view(&qname, view_failed).await?;
+
+        if let (Some(bound), View::Single(handle)) = (bound_reader, &*getter)
+            && *handle.node() != bound
+        {
+            // The name now belongs to another query, so this connection forgets which queries it
+            // resolved to it, and the statement resolves its query again.
+            self.view_name_cache.remove_local_val(qname.as_ref());
+            return Err(ReadySetError::ViewDestroyed);
+        }
 
         let plan = processed_query_params.post_lookup_plan();
         let (limit, offset, raw_keys) = match keys {
@@ -1757,8 +1775,13 @@ impl NoriaConnector {
         )
         .await;
 
-        if res.is_err() {
+        if let Err(error) = &res {
             self.failed_views.insert(qname.clone().into_owned());
+            // The name may now belong to another query, so this connection forgets which queries
+            // it resolved to it and resolves them again.
+            if error.caused_by_view_destroyed() {
+                self.view_name_cache.remove_local_val(qname.as_ref());
+            }
         }
 
         let res = res?;

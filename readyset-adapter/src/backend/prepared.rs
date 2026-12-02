@@ -1263,6 +1263,7 @@ where
         exec_meta: &'a DB::ExecMeta,
         ex_info: Option<&mut ExecutionInfo>,
         event: &mut QueryExecutionEvent,
+        view_destroyed: &mut bool,
     ) -> Result<QueryResult<'a, DB>, DB::Error> {
         let noria_res = Self::execute_noria(noria, noria_prep, params, event).await;
         match noria_res {
@@ -1273,6 +1274,7 @@ where
                 Ok(noria_ok)
             }
             Err(noria_err) => {
+                *view_destroyed = noria_err.caused_by_view_destroyed();
                 if let Some(info) = ex_info {
                     if noria_err.is_networking_related() {
                         info.execute_network_failure();
@@ -1668,6 +1670,7 @@ where
             }
         };
 
+        let mut view_destroyed = false;
         let result = match &cached_statement.prep.inner {
             PrepareResultInner::Noria(prep) => match inline {
                 Some((hit, limit, offset)) => {
@@ -1766,6 +1769,7 @@ where
                         exec_meta,
                         cached_statement.execution_info.as_mut(),
                         &mut event,
+                        &mut view_destroyed,
                     )
                     .await
                 }
@@ -1803,6 +1807,14 @@ where
                 .await
             }
         };
+
+        // The view the statement was bound to is gone, and its name may now belong to another
+        // query. Dropping the binding sends the next execute through the pending path, which
+        // resolves the query again.
+        if view_destroyed {
+            cached_statement.migration_state = MigrationState::Pending;
+            cached_statement.prep.make_upstream_only();
+        }
 
         // Mirror a session-mutating prepared statement (PostgREST's set_config
         // batch today; future SET LOCAL / SET ROLE shapes tomorrow) into the
