@@ -33,7 +33,10 @@ pub enum BuiltinFunction {
     /// [`month`](https://dev.mysql.com/doc/refman/8.0/en/date-and-time-functions.html#function_month)
     Month(Expr),
     /// [`timediff`](https://dev.mysql.com/doc/refman/8.0/en/date-and-time-functions.html#function_timediff)
-    Timediff(Expr, Expr),
+    ///
+    /// The bool is true if a date beside a datetime reads as midnight of that day, as on MySQL 9.7
+    /// and later.
+    Timediff(Expr, Expr, bool),
     /// [`addtime`](https://dev.mysql.com/doc/refman/8.0/en/date-and-time-functions.html#function_addtime)
     ///
     /// The bool is true if the first argument is a TIME and a result past the TIME range is NULL,
@@ -273,7 +276,7 @@ impl Display for BuiltinFunction {
             Month(arg) => {
                 write!(f, "({arg})")
             }
-            Timediff(arg1, arg2) => {
+            Timediff(arg1, arg2, _) => {
                 write!(f, "({arg1}, {arg2})")
             }
             Addtime(arg1, arg2, _) => {

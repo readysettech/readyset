@@ -102,6 +102,12 @@ impl Dialect {
         self.engine == SqlEngine::MySQL && self.version() >= (9, 5, 0)
     }
 
+    /// Returns true if TIMEDIFF of a date and a datetime reads the date as midnight of that day, as
+    /// on MySQL 9.7 and later. Earlier versions return NULL.
+    pub fn timediff_reads_date_as_midnight(self) -> bool {
+        self.engine == SqlEngine::MySQL && self.version() >= (9, 7, 0)
+    }
+
     /// Returns the default subsecond digit count for time types.
     ///
     /// This value is also known as fractional second precision (FSP), and can be queried via

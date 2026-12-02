@@ -655,7 +655,11 @@ impl BuiltinFunction {
                     r#"{"id":"Built-in function","sub":"timediff","tags":["exclude-nightly"]}"#
                 );
                 (
-                    Self::Timediff(next_arg()?, next_arg()?),
+                    Self::Timediff(
+                        next_arg()?,
+                        next_arg()?,
+                        dialect.timediff_reads_date_as_midnight(),
+                    ),
                     // type is always time
                     DfType::Time {
                         subsecond_digits: dialect.default_subsecond_digits(),

@@ -215,6 +215,8 @@ async fn example_exprs_eval_same_as_mysql() {
         "'asdfadsf' = 'asdfadsf'",
         "'12345' > '00012345'",
         "timediff('2004-01-01 12:30:00', '2004-01-01 12:00:00') = '00:30:00'",
+        "timediff(cast('2024-01-02' as date), cast('2024-01-01 12:00:00' as datetime))",
+        "timediff(cast('2024-01-02 00:00:00' as datetime), cast('2024-01-01' as date))",
         "addtime(cast('838:00:00' as time), '00:59:59')",
         "addtime(cast('838:00:00' as time), '01:00:00')",
         "addtime(cast('-838:00:00' as time), '-01:00:00')",

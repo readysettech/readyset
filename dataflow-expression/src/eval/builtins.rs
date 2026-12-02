@@ -1053,7 +1053,7 @@ impl BuiltinFunction {
                     month(&(NaiveDate::try_from(&v)?)) as u64
                 ))
             }
-            BuiltinFunction::Timediff(arg1, arg2) => {
+            BuiltinFunction::Timediff(arg1, arg2, date_as_midnight) => {
                 let beside_a_date = [arg1.ty(), arg2.ty()]
                     .into_iter()
                     .any(|ty| *ty == DfType::Date || ty.is_date_and_time());
@@ -1063,7 +1063,9 @@ impl BuiltinFunction {
                 ) else {
                     return Ok(DfValue::None);
                 };
-                if kind1 != kind2 {
+                let date_and_datetime =
+                    *date_as_midnight && kind1 != TimediffKind::Time && kind2 != TimediffKind::Time;
+                if kind1 != kind2 && !date_and_datetime {
                     return Ok(DfValue::None);
                 }
                 let time = if kind1 != TimediffKind::Time {
@@ -2102,21 +2104,31 @@ mod tests {
     }
 
     #[test]
-    fn eval_call_timediff_of_a_date_and_a_datetime_is_null() {
+    fn eval_call_timediff_of_a_date_and_a_datetime() {
         let date = NaiveDate::from_ymd_opt(2020, 1, 1).unwrap();
         let dt = date.and_hms_opt(12, 30, 45).unwrap();
-        for (expr, args) in [
+        for (expr, args, positive) in [
             (
                 "timediff(cast(c0 as datetime), cast(c1 as date))",
                 [dt.into(), date.into()],
+                true,
             ),
             (
                 "timediff(cast(c0 as date), cast(c1 as datetime))",
                 [date.into(), dt.into()],
+                false,
             ),
         ] {
-            let result = parse_and_lower(expr, MySQL).eval::<DfValue>(&args).unwrap();
-            assert_eq!(result, DfValue::None);
+            let eval = |version| {
+                lower_for_mysql(expr, version)
+                    .eval::<DfValue>(&args)
+                    .unwrap()
+            };
+            assert_eq!(eval("9.6.0"), DfValue::None);
+            assert_eq!(
+                eval("9.7.0"),
+                DfValue::Time(MySqlTime::from_hmsus(positive, 12, 30, 45, 0))
+            );
         }
         assert_eq!(
             parse_and_lower("timediff(cast(c0 as date), cast(c1 as date))", MySQL)
