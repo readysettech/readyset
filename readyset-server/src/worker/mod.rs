@@ -252,7 +252,8 @@ impl Worker {
                 let _ = done_tx.send(report_err(self.run_domain_impl(builder).await));
             }
             WorkerRequest::KillDomains { domains, done_tx } => {
-                let _ = done_tx.send(report_err(self.kill_domains_impl(domains).await));
+                self.kill_domains_impl(domains).await;
+                let _ = done_tx.send(Ok(()));
             }
             WorkerRequest::DomainRequest {
                 domain_index,
@@ -291,21 +292,15 @@ impl Worker {
         Ok(())
     }
 
-    /// Shut down an old instance before a new instance of the same domain opens its state.
-    async fn retire_stale_instance(&mut self, domain: DomainIndex) {
-        if self.domains.contains_key(&domain) {
-            if let Err(error) = self.kill_domains_impl(Vec1::new(domain)).await {
-                warn!(%domain, %error, "Could not cleanly shut down the replaced domain instance");
-            }
-        }
-    }
-
     async fn run_domain_impl(&mut self, builder: DomainBuilder) -> ReadySetResult<()> {
         let domain = builder.address();
         let span = info_span!("domain", address = %domain);
         span.in_scope(|| debug!("received domain to run"));
 
-        self.retire_stale_instance(domain).await;
+        // Shut down an old instance before a new instance of the same domain opens its state.
+        if self.domains.contains_key(&domain) {
+            self.kill_domains_impl(Vec1::new(domain)).await;
+        }
         let bind_on = self.domain_bind;
         let listener = tokio::net::TcpListener::bind(&SocketAddr::new(bind_on, 0))
             .map_err(|e| internal_err!("failed to bind domain {} on {}: {}", domain, bind_on, e))
@@ -408,11 +403,9 @@ impl Worker {
             .push(FinishedDomain(task, domain, generation));
     }
 
-    async fn kill_domains_impl(&mut self, domains: Vec1<DomainIndex>) -> ReadySetResult<()> {
+    /// Shut down `domains`. A domain that already exited counts as shut down.
+    async fn kill_domains_impl(&mut self, domains: Vec1<DomainIndex>) {
         for addr in domains {
-            let nsde = || ReadySetError::DomainNotFound {
-                domain_index: addr.index(),
-            };
             self.state_sizes.lock().await.remove(&addr);
             match self.domains.remove(&addr) {
                 Some(domain) => {
@@ -421,15 +414,13 @@ impl Worker {
                     // tell the domain to cleanly shut down. note: this serially shuts down
                     // the domains; it could be done in parallel.
                     let (tx, rx) = oneshot::channel();
-                    domain
-                        .req_tx
-                        .send(WrappedDomainRequest {
-                            req: DomainRequest::Shutdown,
-                            done_tx: tx,
-                        })
-                        .await
-                        .map_err(|_| nsde())?;
-                    let _ = rx.await.map_err(|_| nsde())?;
+                    let shutdown = domain.req_tx.send(WrappedDomainRequest {
+                        req: DomainRequest::Shutdown,
+                        done_tx: tx,
+                    });
+                    if shutdown.await.is_ok() {
+                        let _ = rx.await;
+                    }
 
                     // now, shut down the actual thread for the domain
                     let _ = domain.abort.send(());
@@ -437,7 +428,6 @@ impl Worker {
                 None => warn!(domain = %addr, "Asked to kill domain that is not running"),
             }
         }
-        Ok(())
     }
 
     async fn domain_request_impl(
@@ -510,9 +500,7 @@ impl Worker {
                     debug!("worker shutting down after shutdown signal received");
                     let keys: Vec<_> = self.domains.keys().cloned().collect();
                     if let Ok(keys) = Vec1::try_from_vec(keys) {
-                        if let Err(e) = self.kill_domains_impl(keys).await {
-                            warn!(error = %e, "error on shutting down domains");
-                        }
+                        self.kill_domains_impl(keys).await;
                     }
                     return;
                 }
@@ -1090,13 +1078,28 @@ mod test {
                 .insert(index, Default::default());
         }
 
-        worker.kill_domains_impl(Vec1::new(killed)).await.unwrap();
+        worker.kill_domains_impl(Vec1::new(killed)).await;
         let known: Vec<_> = worker.state_sizes.lock().await.keys().copied().collect();
         assert_eq!(known, [cleared], "a killed domain's size was kept");
 
         worker.clear_domains_impl().await.unwrap();
         let known: Vec<_> = worker.state_sizes.lock().await.keys().copied().collect();
         assert_eq!(known, [cleared; 0], "a cleared domain's size was kept");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn exited_domains_count_as_killed() {
+        let (mut worker, _exited) = worker();
+        let domains = Vec1::try_from_vec(vec![DomainIndex::new(7), DomainIndex::new(8)]).unwrap();
+        for &domain in &domains {
+            // An exited domain has dropped its end of the request channel.
+            let (req_tx, _) = tokio::sync::mpsc::channel(1);
+            let (abort, _) = oneshot::channel();
+            worker.register_domain(domain, req_tx, abort, tokio::spawn(async { Ok(()) }));
+        }
+
+        worker.kill_domains_impl(domains).await;
+        assert!(worker.domains.is_empty());
     }
 
     #[tokio::test]
