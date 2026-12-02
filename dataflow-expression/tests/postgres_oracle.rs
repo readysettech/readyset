@@ -95,6 +95,12 @@ fn example_exprs_eval_same_as_postgres() {
         "null != null",
         "1 = null",
         "null != 1",
+        // PostgreSQL 13 computes these in double precision, so the last digit can differ from
+        // the exact value.
+        "extract(second from '2024-01-02 03:04:01.118'::timestamp)",
+        "extract(milliseconds from '2024-01-02 03:04:01.016464'::timestamp)",
+        "extract(second from '03:04:01.118'::time)",
+        "extract(milliseconds from '03:04:01.016464'::time)",
         "substring('abcdef' for 3)",
         "substring('abcdef', 3)",
         "substring('abcdef', 3, 2)",

@@ -37,6 +37,7 @@ mod duplicate_projected_columns;
 mod encoding_mysql;
 mod enum_params_psql;
 mod explain_last_statement_mysql;
+mod extract_psql;
 mod failover;
 mod failover_psql;
 mod functional_index_keys;

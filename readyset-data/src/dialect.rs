@@ -120,6 +120,13 @@ impl Dialect {
         self.engine == SqlEngine::MySQL && self.version() >= (8, 0, 19)
     }
 
+    /// Returns true if EXTRACT returns a double precision and reads a date as midnight for a time
+    /// field such as hour, as on PostgreSQL before 14. Later versions return a numeric and reject a
+    /// time field of a date.
+    pub fn extract_gives_double(self) -> bool {
+        self.engine == SqlEngine::PostgreSQL && self.version() < (14, 0, 0)
+    }
+
     /// Returns the default subsecond digit count for time types.
     ///
     /// This value is also known as fractional second precision (FSP), and can be queried via

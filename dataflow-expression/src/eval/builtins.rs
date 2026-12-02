@@ -1608,6 +1608,26 @@ impl BuiltinFunction {
             }
             BuiltinFunction::Extract(field, expr) => {
                 let ts = non_null!(expr.eval(record)?);
+                // PostgreSQL 13 computes the second fields in double precision from the whole
+                // seconds and the microseconds, so its last digit can differ from the exact value.
+                let units_in_second = match field {
+                    TimestampField::Second => Some(1.0),
+                    TimestampField::Milliseconds => Some(1000.0),
+                    _ => None,
+                };
+                if let (DfType::Double, Some(units)) = (ty, units_in_second) {
+                    let (seconds, micros) = match &ts {
+                        DfValue::TimestampTz(tz) => {
+                            let dt = tz.to_chrono().naive_utc();
+                            (dt.second(), dt.nanosecond() / NANOS_IN_MICRO)
+                        }
+                        DfValue::Time(tm) => (u32::from(tm.seconds()), tm.microseconds()),
+                        _ => internal!("EXTRACT function input expected to be DfValue::TimestampTz or DfValue::Time. Found {}", ts),
+                    };
+                    return Ok(DfValue::Double(
+                        f64::from(seconds) * units + f64::from(micros) / (1_000_000.0 / units),
+                    ));
+                }
                 if let DfValue::TimestampTz(tz) = ts {
                     extract_from_timestamptz(*field, &tz)
                 } else if let DfValue::Time(tm) = ts {

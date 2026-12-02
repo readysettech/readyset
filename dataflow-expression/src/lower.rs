@@ -2271,8 +2271,28 @@ impl Expr {
                 Ok(Self::Call { func, ty })
             }
             AstExpr::Call(FunctionExpr::Extract { field, expr }) => {
-                let expr = Self::lower(*expr, dialect, context)?;
-                let ty = DfType::Numeric { prec: 20, scale: 6 };
+                let mut expr = Self::lower(*expr, dialect, context)?;
+                let double = dialect.extract_gives_double();
+                let time_field = {
+                    use readyset_sql::ast::TimestampField::*;
+                    matches!(field, Hour | Minute | Second | Microseconds | Milliseconds)
+                };
+                // PostgreSQL 13 reads a date as midnight for a time field such as hour.
+                if double && time_field && *expr.ty() == DfType::Date {
+                    expr = Self::Cast {
+                        expr: Box::new(expr),
+                        ty: DfType::Timestamp {
+                            subsecond_digits: 6,
+                        },
+                        null_on_failure: false,
+                        dialect,
+                    };
+                }
+                let ty = if double {
+                    DfType::Double
+                } else {
+                    DfType::Numeric { prec: 20, scale: 6 }
+                };
                 let func = Box::new(BuiltinFunction::Extract(field, expr));
 
                 Ok(Self::Call { func, ty })
@@ -5033,5 +5053,26 @@ pub(crate) mod tests {
             MYSQL_TEXT,
             "no text args should fall back to dialect default"
         );
+    }
+
+    #[test]
+    fn postgres_13_extracts_a_double() {
+        let lower = |expr, version| {
+            let ast = parse_expr(ParserDialect::PostgreSQL, expr).unwrap();
+            let dialect = Dialect::DEFAULT_POSTGRESQL.with_version(version);
+            Expr::lower(ast, dialect, &no_op_lower_context()).unwrap()
+        };
+        let year = "extract(year from cast('2024-01-02' as date))";
+        assert_eq!(lower(year, "13.0").ty(), &DfType::Double);
+        assert_eq!(
+            lower(year, "14.0").ty(),
+            &DfType::Numeric { prec: 20, scale: 6 }
+        );
+        let hour = "extract(hour from cast('2024-01-02' as date))";
+        assert_eq!(
+            lower(hour, "13.0").eval::<DfValue>(&[]).unwrap(),
+            DfValue::Double(0.0)
+        );
+        assert!(lower(hour, "14.0").eval::<DfValue>(&[]).is_err());
     }
 }
