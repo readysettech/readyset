@@ -1200,14 +1200,23 @@ async fn a_kept_literal_cache_survives_a_schema_change_that_keeps_it() {
     upstream_conn.query_drop(T).await.unwrap();
     sleep().await;
 
+    // MySQL 9.3 and later round 1 / 3 to 0.3333, so on those versions the cache is filed with that
+    // constant folded, and has to be filed again the same way.
+    // TODO(REA-7337): earlier versions leave the quotient out. They keep it unfolded, and a kept
+    // cache with an unfolded quotient is not filed again after a schema change.
+    let quotient = if upstream_conn.server_version() >= (9, 3, 0) {
+        " AND v > 1 / 3"
+    } else {
+        ""
+    };
     rs_conn
-        .query_drop(
+        .query_drop(format!(
             "CREATE CACHE kept WITH (AUTOPARAM OFF) \
-             FROM SELECT v FROM t WHERE id = ? AND status = 'active'",
-        )
+             FROM SELECT v FROM t WHERE id = ? AND status = 'active'{quotient}"
+        ))
         .await
         .unwrap();
-    let read = "SELECT v FROM t WHERE id = 1 AND status = 'active'";
+    let read = &format!("SELECT v FROM t WHERE id = 1 AND status = 'active'{quotient}");
     let served = QueryDestination::Readyset(Some("kept".into()));
     let rows: Vec<i32> = eventually_readyset(&mut rs_conn, read, served.clone()).await;
     assert_eq!(rows, vec![10]);

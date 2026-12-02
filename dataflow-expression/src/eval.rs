@@ -3,6 +3,7 @@ use std::sync::Arc;
 
 use cached::cached;
 use readyset_data::{Array, ArrayD, Collation, DfType, DfValue, IxDyn, TimestampTz};
+use readyset_decimal::RoundingMode;
 use readyset_errors::{
     internal_err, invalid_query_err, unsupported, ReadySetError, ReadySetResult,
 };
@@ -106,6 +107,64 @@ fn sql_float(value: &DfValue) -> Cow<'_, DfValue> {
     }
 }
 
+/// Returns how many digits after the point MySQL keeps in a DECIMAL quotient before it rounds it.
+/// `left` and `right` are the digits after the point in the dividend and the divisor, and `integer`
+/// is the digits before the point in the quotient.
+///
+/// MySQL stores a decimal in words of 9 digits, so it rounds each side's digits up to whole words.
+/// It then adds the 4 digits of `div_precision_increment`, less the digits that rounding added, and
+/// rounds the sum up to whole words again. The quotient has at most 81 digits, counting the digits
+/// before the point in whole words.
+fn mysql_quotient_digits(left: u64, right: u64, integer: u64) -> u64 {
+    let round_up_to_words = |digits: u64| digits.div_ceil(9) * 9;
+    let (left_rounded, right_rounded) = (round_up_to_words(left), round_up_to_words(right));
+    let increment = 4u64.saturating_sub(left_rounded - left + right_rounded - right);
+    let digits = round_up_to_words(left_rounded + right_rounded + increment);
+    digits.min(81u64.saturating_sub(round_up_to_words(integer)))
+}
+
+/// Divides two MySQL decimals. If `round` is true, as on MySQL 9.3 and later, it cuts the quotient
+/// to a multiple of 9 digits, then rounds it to the scale of its type, `ty`. `scales` are the
+/// scales of the operands' own types, since MySQL counts the digits after the point that the type
+/// has.
+fn eval_decimal_divide(
+    round: bool,
+    scales: [u8; 2],
+    left: &DfValue,
+    right: &DfValue,
+    ty: &DfType,
+) -> ReadySetResult<DfValue> {
+    let quotient = (non_null!(left) / non_null!(right))?;
+    let (DfValue::Numeric(q), DfType::Numeric { scale, .. }) = (&quotient, ty) else {
+        return Ok(quotient);
+    };
+    if !round {
+        return Ok(quotient);
+    }
+    // An operand has the digits after the point of its type, or more if its value has more, as a
+    // quotient can.
+    let digits_after_point = |value: &DfValue, declared: u8| {
+        let declared = u64::from(declared);
+        match value {
+            DfValue::Numeric(d) => d
+                .digits_around_point()
+                .map(|(_, digits)| digits.max(declared)),
+            _ => Some(declared),
+        }
+    };
+    let (Some(left_digits), Some(right_digits), Some((integer, _))) = (
+        digits_after_point(left, scales[0]),
+        digits_after_point(right, scales[1]),
+        q.digits_around_point(),
+    ) else {
+        return Ok(quotient);
+    };
+    let digits = mysql_quotient_digits(left_digits, right_digits, integer) as i64;
+    let q = q.round_dp_with_strategy(digits, RoundingMode::Down);
+    let q = q.round_half_up(i64::from(*scale)).unwrap_or(q);
+    Ok(DfValue::Numeric(q.into()))
+}
+
 fn eval_binary_op(op: BinaryOperator, left: &DfValue, right: &DfValue) -> ReadySetResult<DfValue> {
     use BinaryOperator::*;
 
@@ -129,6 +188,7 @@ fn eval_binary_op(op: BinaryOperator, left: &DfValue, right: &DfValue) -> ReadyS
         Subtract => Ok((non_null!(left) - non_null!(right))?),
         Multiply => Ok((non_null!(left) * non_null!(right))?),
         Divide => Ok((non_null!(left) / non_null!(right))?),
+        DecimalDivide(..) => Err(internal_err!("DecimalDivide is evaluated with its type")),
         Modulo => Ok((non_null!(left) % non_null!(right))?),
         // Three-valued logic: a known operand that decides the result decides it even when the
         // other operand is NULL.
@@ -407,12 +467,18 @@ impl Expr {
                 .ok_or(ReadySetError::ProjectExprInvalidColumnIndex(*index)),
             Expr::Literal { val, .. } => Ok(val.clone()),
             Expr::Op {
-                op, left, right, ..
+                op,
+                left,
+                right,
+                ty,
             } => {
                 let left_val = left.eval(record)?;
                 let right_val = right.eval(record)?;
-                match (left.ty(), right.ty()) {
-                    (DfType::Row(_), DfType::Row(_)) => {
+                match (op, left.ty(), right.ty()) {
+                    (BinaryOperator::DecimalDivide(round, scales), ..) => {
+                        eval_decimal_divide(*round, *scales, &left_val, &right_val, ty)
+                    }
+                    (_, DfType::Row(_), DfType::Row(_)) => {
                         eval_row_comparison(*op, &left_val, &right_val)
                     }
                     _ => eval_binary_op(*op, &left_val, &right_val),
@@ -2139,5 +2205,19 @@ mod tests {
                 false.into()
             );
         }
+    }
+
+    #[test]
+    fn mysql_quotient_digits_round_up_to_whole_words() {
+        // 1 / 3, 1.0 / 3, 1.00 / 3.00, and 1.12345678 / 3. The last adds only 3 digits, since
+        // rounding its 8 digits up to 9 already added one.
+        assert_eq!(mysql_quotient_digits(0, 0, 0), 9);
+        assert_eq!(mysql_quotient_digits(1, 0, 0), 9);
+        assert_eq!(mysql_quotient_digits(2, 2, 0), 18);
+        assert_eq!(mysql_quotient_digits(8, 0, 0), 18);
+        // A quotient has at most 81 digits, so 9 digits before the point leave 72 after it, and 37
+        // leave 36.
+        assert_eq!(mysql_quotient_digits(36, 36, 9), 72);
+        assert_eq!(mysql_quotient_digits(36, 36, 37), 36);
     }
 }

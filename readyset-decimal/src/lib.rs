@@ -184,6 +184,22 @@ impl Decimal {
         self.mantissa_and_scale().map(|(_, scale)| scale)
     }
 
+    /// Returns the number of digits before and after the point, or `None` for a special value.
+    pub fn digits_around_point(&self) -> Option<(u64, u64)> {
+        match self {
+            Self::Number(value) => {
+                let scale = value.fractional_digit_count();
+                let integer = i128::from(value.digits()) - i128::from(scale);
+                // Clamps at 0, since 0.001 has -2 digits before the point and 1E+5 has -5 after it.
+                Some((
+                    u64::try_from(integer).unwrap_or(0),
+                    u64::try_from(scale).unwrap_or(0),
+                ))
+            }
+            _ => None,
+        }
+    }
+
     pub fn normalize(&self) -> Self {
         match self {
             Self::Number(value) => Self::Number(value.normalized()),

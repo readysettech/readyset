@@ -55,6 +55,11 @@ pub enum BinaryOperator {
     /// `/`
     Divide,
 
+    /// `/` on two MySQL decimals. The bool is true if the quotient is rounded to the scale of its
+    /// type, as on MySQL 9.3 and later, and the array holds the scale of each operand's own type,
+    /// which lowering's casts can widen.
+    DecimalDivide(bool, [u8; 2]),
+
     /// `%`
     Modulo,
 
@@ -147,7 +152,7 @@ impl fmt::Display for BinaryOperator {
             Self::Subtract | Self::JsonSubtract => "-",
             Self::JsonSubtractPath => "#-",
             Self::Multiply => "*",
-            Self::Divide => "/",
+            Self::Divide | Self::DecimalDivide(..) => "/",
             Self::Modulo => "%",
             Self::JsonExists => "?",
             Self::JsonAnyExists => "?|",

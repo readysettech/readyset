@@ -6,11 +6,12 @@ use std::assert_matches;
 
 use mysql_async::Row;
 use mysql_async::prelude::Queryable;
-use readyset_client::consensus::AuthorityControl;
+use readyset_client::consensus::{AuthorityControl, CacheDDLRequest};
 use readyset_client_metrics::QueryDestination;
 use readyset_client_test_helpers::mysql_helpers::{self, MySQLAdapter, last_query_info};
 use readyset_client_test_helpers::psql_helpers::PostgreSQLAdapter;
 use readyset_client_test_helpers::{Adapter, TestBuilder, derive_test_name};
+use readyset_data::Dialect;
 use readyset_util::eventually;
 use replication_offset::ReplicationOffset;
 use replication_offset::postgres::PostgresPosition;
@@ -291,6 +292,82 @@ async fn catalog_schema_replication_offsets_survive_controller_restart() {
     });
 
     shutdown_tx.shutdown().await;
+}
+
+/// Saves a cache with `saved` as its dialect, restarts Readyset, and checks that the cache uses the
+/// upstream's current version. The upstream must round a quotient, as MySQL 9.3 and later do, and
+/// `saved` must not.
+async fn a_restart_gives_a_saved_cache_the_upstream_version(saved: Dialect) {
+    readyset_tracing::init_test_logging();
+    let db_name = derive_test_name();
+    mysql_helpers::recreate_database(&db_name).await;
+
+    let upstream_opts = mysql_helpers::upstream_config().db_name(Some(&db_name));
+    let mut upstream_conn = mysql_async::Conn::new(upstream_opts).await.unwrap();
+    upstream_conn
+        .query_drop("CREATE TABLE t (id INT PRIMARY KEY, i INT)")
+        .await
+        .unwrap();
+    upstream_conn
+        .query_drop("INSERT INTO t VALUES (1, 1000000)")
+        .await
+        .unwrap();
+    let query = "SELECT i * (1 / 3) FROM t WHERE id = ?";
+    let expected: Option<String> = upstream_conn.exec_first(query, (1,)).await.unwrap();
+
+    let (rs_opts, handle, shutdown_tx) = TestBuilder::default()
+        .recreate_database(false)
+        .replicate_db(&db_name)
+        .fallback(true)
+        .build::<MySQLAdapter>()
+        .await;
+    let mut rs_conn = mysql_async::Conn::new(rs_opts).await.unwrap();
+    eventually!(run_test: {
+        readyset_status(&mut rs_conn).await
+    }, then_assert: |status| {
+        assert_eq!(status, "Online");
+    });
+    rs_conn
+        .query_drop(format!("CREATE CACHE FROM {query}"))
+        .await
+        .unwrap();
+    drop(rs_conn);
+    let authority = handle.authority();
+    for req in authority.cache_ddl_requests().await.unwrap() {
+        let req = CacheDDLRequest {
+            dialect: saved,
+            ..req
+        };
+        authority.add_cache_ddl_request(req).await.unwrap();
+    }
+
+    let (rs_opts, _handle, shutdown_tx) = shutdown_tx.restart(handle).await;
+    let mut rs_conn = mysql_async::Conn::new(rs_opts).await.unwrap();
+    eventually!(run_test: {
+        let actual: Option<String> = rs_conn.exec_first(query, (1,)).await.unwrap();
+        (actual, last_query_info(&mut rs_conn).await.destination)
+    }, then_assert: |(actual, destination)| {
+        assert_matches!(destination, QueryDestination::Readyset(_));
+        assert_eq!(actual, expected);
+    });
+
+    shutdown_tx.shutdown().await;
+}
+
+// A Readyset from before the version existed saved caches without one, which reads as MySQL 8.4.
+#[tokio::test(flavor = "multi_thread")]
+#[tags(serial)]
+#[upstream(mysql, [97])]
+async fn a_cache_saved_without_the_upstream_version_gets_it_on_restart() {
+    a_restart_gives_a_saved_cache_the_upstream_version(Dialect::DEFAULT_MYSQL).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[tags(serial)]
+#[upstream(mysql, [97])]
+async fn a_cache_saved_before_an_upstream_upgrade_gets_the_new_version_on_restart() {
+    let saved = Dialect::DEFAULT_MYSQL.with_version("9.2.0");
+    a_restart_gives_a_saved_cache_the_upstream_version(saved).await;
 }
 
 // Tables are rebuilt from the saved schema on restart, with the upstream's version in the dialect.

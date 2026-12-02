@@ -202,6 +202,7 @@ async fn example_exprs_eval_same_as_mysql() {
         "'7' + 5",
         "5 < '5.0'",
         "'5.0' > 5",
+        "(1 / 3) = 0.3333",
         "'2004-01-01 12:00:00' = convert_tz('2004-01-01 12:00:00','GMT','MET')",
         "'asdfadsf' = 'asdfadsf'",
         "'12345' > '00012345'",
@@ -321,6 +322,29 @@ async fn example_exprs_eval_same_as_mysql() {
             .unwrap_err();
             assert!(error.is_unsupported(), "{expr}: {error}");
         }
+    }
+}
+
+// Readyset keeps every digit of a quotient before MySQL 9.3, so only later versions are checked.
+#[tokio::test]
+#[tags(serial)]
+#[upstream(mysql, [97])]
+async fn decimal_quotients_eval_same_as_mysql() {
+    let mut conn = connect().await;
+    for expr in [
+        // MySQL cuts a quotient to whole words of 9 digits before it rounds, which leaves these
+        // with no digit to round.
+        "2.00000 / 3",
+        "-2.00000 / 3",
+        "(2.00000 / 3) * 1000000000",
+        "2.00000000000000 / 3",
+        // MySQL counts the digits after the point that an operand's type has. It returns only the
+        // digits after the point that its type has, so the quotient is multiplied to show them all.
+        "(CAST(1 AS DECIMAL(20,6)) / 3) * 1000000000000000000",
+        // A quotient is rounded to the scale of its type before it is divided again.
+        "((1 / 3) / 3) * 1000000000000000000",
+    ] {
+        compare_eval(expr, &mut conn).await;
     }
 }
 

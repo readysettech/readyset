@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::DfType;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum SqlEngine {
     PostgreSQL,
     MySQL,
@@ -26,7 +26,7 @@ impl fmt::Display for SqlEngine {
 /// As a rule, [`readyset_sql::Dialect`] is for configuring *parsing*, whereas this type is for
 /// configuring *semantics of evaluation*. Besides the engine, this type has the upstream's version,
 /// since some expressions give different results on different versions.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Dialect {
     engine: SqlEngine,
     /// The upstream's version as (major, minor, patch), if known.
@@ -88,6 +88,12 @@ impl Dialect {
             SqlEngine::MySQL => Self::DEFAULT_MYSQL_VERSION,
             SqlEngine::PostgreSQL => Self::DEFAULT_POSTGRESQL_VERSION,
         })
+    }
+
+    /// Returns true if a DECIMAL quotient is rounded to the scale of its type before it's used, as
+    /// on MySQL 9.3 and later.
+    pub fn rounds_decimal_quotient(self) -> bool {
+        self.engine == SqlEngine::MySQL && self.version() >= (9, 3, 0)
     }
 
     /// Returns the default subsecond digit count for time types.
@@ -197,5 +203,15 @@ mod tests {
         let version = "13.23 (Debian 13.23-1.pgdg13+1) Readyset";
         assert_eq!(postgres.with_version(version).version(), (13, 23, 0));
         assert_eq!(postgres.version(), Dialect::DEFAULT_POSTGRESQL_VERSION);
+    }
+
+    #[test]
+    fn rounds_decimal_quotient_from_mysql_9_3() {
+        let mysql = Dialect::DEFAULT_MYSQL;
+        assert!(!mysql.rounds_decimal_quotient());
+        assert!(!mysql.with_version("9.2.0").rounds_decimal_quotient());
+        assert!(mysql.with_version("9.3.0").rounds_decimal_quotient());
+        let postgres = Dialect::DEFAULT_POSTGRESQL.with_version("17.0");
+        assert!(!postgres.rounds_decimal_quotient());
     }
 }

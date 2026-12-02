@@ -1735,6 +1735,8 @@ impl BinaryOperator {
 
         use BinaryOperator::*;
         let (left_coerce, right_coerce) = match self {
+            // Lowering turns a `Divide` into a `DecimalDivide` after computing its coercions.
+            DecimalDivide(..) => (None, None),
             Add | Subtract | Multiply | Divide | Modulo | And | Or => match dialect.engine() {
                 // Postgres computes a numeric with an integer as two numerics, and with a float as
                 // two doubles. It computes a real with an integer as two doubles too.
@@ -2337,6 +2339,24 @@ impl Expr {
                 let out = op.output_type(dialect, left.ty(), right.ty())?;
                 let (left_coerce_target, right_coerce_target) =
                     op.argument_type_coercions(&left, &right, dialect)?;
+                // MySQL versions keep different digits after the point in a decimal quotient,
+                // counting the digits after the point in each operand's own type.
+                let op = match op {
+                    BinaryOperator::Divide
+                        if dialect.engine() == SqlEngine::MySQL
+                            && matches!(out, DfType::Numeric { .. }) =>
+                    {
+                        let scale = |ty: &DfType| match ty {
+                            DfType::Numeric { scale, .. } => *scale,
+                            _ => 0,
+                        };
+                        BinaryOperator::DecimalDivide(
+                            dialect.rounds_decimal_quotient(),
+                            [scale(left.ty()), scale(right.ty())],
+                        )
+                    }
+                    op => op,
+                };
 
                 // Cast each operand to the type the operator works in, unless both it and the result
                 // already have that type. An integer is never cast to another integer type: the
