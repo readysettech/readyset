@@ -114,6 +114,12 @@ impl Dialect {
         self.engine == SqlEngine::MySQL && self.version() >= (8, 0, 28)
     }
 
+    /// Returns true if UTC offsets range from -13:59 to +14:00, as on MySQL 8.0.19 and later.
+    /// Earlier versions accept offsets from -12:59 to +13:00.
+    pub fn utc_offsets_reach_14_hours(self) -> bool {
+        self.engine == SqlEngine::MySQL && self.version() >= (8, 0, 19)
+    }
+
     /// Returns the default subsecond digit count for time types.
     ///
     /// This value is also known as fractional second precision (FSP), and can be queried via

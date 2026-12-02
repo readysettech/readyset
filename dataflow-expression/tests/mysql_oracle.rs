@@ -309,7 +309,8 @@ async fn example_exprs_eval_same_as_mysql() {
 
     for offset in [
         "+5:00", "+05:3", "+005:30", "+05:030", "+:30", "+:5", "+0530", "+05:30 ", "+05:",
-        "-12:59", "+13:00", "-14:00", "+14:01", "+00:60", "-00:00",
+        "-12:59", "+13:00", "-13:00", "+13:01", "-13:59", "+14:00", "-14:00", "+14:01", "+00:60",
+        "-00:00",
     ] {
         for expr in [
             format!("convert_tz('2004-01-01 12:00:00','+00:00','{offset}')"),
@@ -318,14 +319,9 @@ async fn example_exprs_eval_same_as_mysql() {
             compare_eval(&expr, &mut conn).await;
         }
     }
-    // MySQL 5.7 reads an offset from -12:59 to +13:00 and 8.0.19 and later from -13:59 to +14:00,
-    // and reads each digit run into a counter that wraps around, so Readyset leaves an offset
-    // between those ranges, or one with long digit runs, to the upstream.
+    // MySQL reads the hours and minutes of an offset into counters that wrap around, so Readyset
+    // sends a zone with a long run of digits to the upstream.
     for offset in [
-        "-13:59",
-        "-13:00",
-        "+13:01",
-        "+14:00",
         "+14:18446744073709551616",
         "+18446744073709551616:30",
         "+00:18446744073709551646",

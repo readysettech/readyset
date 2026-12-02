@@ -29,6 +29,8 @@ pub enum BuiltinFunction {
         args: [Expr; 3],
         /// True if the TIMESTAMP range reaches 3001, as on MySQL 8.0.28 and later.
         timestamp_reaches_3001: bool,
+        /// True if UTC offsets range from -13:59 to +14:00, as on MySQL 8.0.19 and later.
+        utc_offsets_reach_14_hours: bool,
     },
     /// [`dayofweek`](https://dev.mysql.com/doc/refman/8.0/en/date-and-time-functions.html#function_dayofweek)
     DayOfWeek(Expr),

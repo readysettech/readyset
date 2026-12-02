@@ -18,7 +18,7 @@ use readyset_sql::{DialectDisplay, TryIntoDialect as _};
 use readyset_util::redacted::Sensitive;
 use vec1::Vec1;
 
-use crate::eval::builtins::{convert_tz_zone_depends_on_mysql_version, round_digits};
+use crate::eval::builtins::{convert_tz_zone_wraps, round_digits};
 use crate::{
     BinaryOperator, BuiltinFunction, CaseWhenBranch, Dialect, Expr, NullValueTreatmentArg,
 };
@@ -568,22 +568,21 @@ impl BuiltinFunction {
                 }
                 let input = next_arg()?;
                 let (src, target) = (next_arg()?, next_arg()?);
-                // MySQL 5.7 and 8.0.19 or later read UTC offsets over different ranges, and the
-                // upstream's version is not known here, so a zone they could read differently is
-                // left to the upstream.
+                // MySQL reads the hours and minutes of an offset into counters that wrap around, so
+                // a zone with a long run of digits goes to the upstream. So does a zone that isn't
+                // a literal, since it can't be checked here.
                 for zone in [&src, &target] {
-                    let same_everywhere = match zone {
+                    let readable = match zone {
                         Expr::Literal {
                             val: DfValue::None, ..
                         } => true,
-                        Expr::Literal { val, .. } => <&str>::try_from(val)
-                            .is_ok_and(|zone| !convert_tz_zone_depends_on_mysql_version(zone)),
+                        Expr::Literal { val, .. } => {
+                            <&str>::try_from(val).is_ok_and(|zone| !convert_tz_zone_wraps(zone))
+                        }
                         _ => false,
                     };
-                    if !same_everywhere {
-                        unsupported!(
-                            "CONVERT_TZ with a time zone that MySQL versions read differently"
-                        );
+                    if !readable {
+                        unsupported!("CONVERT_TZ with a time zone that may have long digit runs");
                     }
                 }
                 // MySQL returns a `datetime` whatever the type of the argument. It keeps the
@@ -607,6 +606,7 @@ impl BuiltinFunction {
                             cast(target, DfType::DEFAULT_TEXT),
                         ],
                         timestamp_reaches_3001: dialect.timestamp_reaches_3001(),
+                        utc_offsets_reach_14_hours: dialect.utc_offsets_reach_14_hours(),
                     },
                     DfType::DateTime { subsecond_digits },
                 )
@@ -4291,12 +4291,10 @@ pub(crate) mod tests {
         lower(ParserDialect::MySQL, Dialect::DEFAULT_MYSQL).unwrap();
     }
 
-    /// MySQL 5.7 reads a UTC offset only from -12:59 to +13:00, and 8.0.19 and later from -13:59
-    /// to +14:00, so a CONVERT_TZ whose result could depend on the server version is left to the
-    /// upstream: an offset between those ranges, a zone that is not a literal, or an offset whose
-    /// digits MySQL reads into a counter that wraps around. Either zone position counts.
+    /// CONVERT_TZ goes to the upstream when either zone is an offset with a long run of digits, or
+    /// isn't a literal.
     #[test]
-    fn call_convert_tz_declines_zones_the_mysql_versions_read_differently() {
+    fn call_convert_tz_declines_zones_with_long_digit_runs() {
         let lower = |sql: &str| {
             Expr::lower(
                 parse_expr(ParserDialect::MySQL, sql).unwrap(),
@@ -4311,10 +4309,6 @@ pub(crate) mod tests {
             ]
         };
         for zone in [
-            "'-13:59'",
-            "'-13:00'",
-            "'+13:01'",
-            "'+14:00'",
             "'+100:00'",
             "'+00000000000000000000123:00'",
             "'+14:18446744073709551616'",
@@ -4329,6 +4323,10 @@ pub(crate) mod tests {
             }
         }
         for zone in [
+            "'-13:59'",
+            "'-13:00'",
+            "'+13:01'",
+            "'+14:00'",
             "'-12:59'",
             "'+13:00'",
             "'-14:00'",

@@ -156,40 +156,32 @@ fn utc_offset_seconds(s: &str) -> Option<i32> {
     })
 }
 
-/// Whether MySQL 5.7 and MySQL 8.0.19 or later may convert with `zone` differently: an offset that
-/// one of them accepts and the other does not, or one with more than two significant digits in its
-/// hours or minutes, which MySQL reads into a counter that wraps around where this parser saturates.
-pub(crate) fn convert_tz_zone_depends_on_mysql_version(zone: &str) -> bool {
-    let Some((hours, minutes)) = offset_digits(zone) else {
-        return false;
-    };
-    if [hours, minutes]
-        .iter()
-        .any(|digits| digits.trim_start_matches('0').len() > 2)
-    {
-        return true;
-    }
-    utc_offset_seconds(zone).is_some_and(|seconds| {
-        CONVERT_TZ_OFFSETS.contains(&seconds) && !CONVERT_TZ_OFFSETS_5_7.contains(&seconds)
+/// Returns true if `zone` is an offset with more than two significant digits in its hours or
+/// minutes. MySQL reads those digits into a counter that wraps around, but this parser saturates.
+pub(crate) fn convert_tz_zone_wraps(zone: &str) -> bool {
+    offset_digits(zone).is_some_and(|(hours, minutes)| {
+        [hours, minutes]
+            .iter()
+            .any(|digits| digits.trim_start_matches('0').len() > 2)
     })
 }
 
-impl FromStr for ConvertTzZone {
-    type Err = ();
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        if !s.starts_with(['+', '-']) {
-            return s.parse().map(Self::Named).map_err(|_| ());
-        }
-        let seconds = utc_offset_seconds(s).ok_or(())?;
-        if !CONVERT_TZ_OFFSETS.contains(&seconds) {
-            return Err(());
-        }
-        FixedOffset::east_opt(seconds).map(Self::Offset).ok_or(())
-    }
-}
-
 impl ConvertTzZone {
+    /// Parses `zone` the way MySQL does, with offsets up to +14:00 if `utc_offsets_reach_14_hours`
+    /// or up to +13:00 otherwise, or returns `None` if MySQL rejects it.
+    fn parse(zone: &str, utc_offsets_reach_14_hours: bool) -> Option<Self> {
+        if !zone.starts_with(['+', '-']) {
+            return zone.parse().ok().map(Self::Named);
+        }
+        let offsets = if utc_offsets_reach_14_hours {
+            CONVERT_TZ_OFFSETS
+        } else {
+            CONVERT_TZ_OFFSETS_5_7
+        };
+        let seconds = utc_offset_seconds(zone).filter(|seconds| offsets.contains(seconds))?;
+        FixedOffset::east_opt(seconds).map(Self::Offset)
+    }
+
     /// Interprets `datetime` as local time in this zone and returns the same instant as a UTC
     /// datetime, or `None` if the local time does not exist or is ambiguous in this zone.
     fn local_to_utc(&self, datetime: &NaiveDateTime) -> Option<NaiveDateTime> {
@@ -223,18 +215,17 @@ fn convert_tz(
     src: &str,
     target: &str,
     timestamp_reaches_3001: bool,
+    utc_offsets_reach_14_hours: bool,
 ) -> ReadySetResult<NaiveDateTime> {
     let mk_err = |message: &str| ReadySetError::ProjectExprBuiltInFunctionError {
         function: "convert_tz".to_owned(),
         message: message.to_owned(),
     };
 
-    let src_tz: ConvertTzZone = src
-        .parse()
-        .map_err(|_| mk_err("Failed to parse the source timezone"))?;
-    let target_tz: ConvertTzZone = target
-        .parse()
-        .map_err(|_| mk_err("Failed to parse the target timezone"))?;
+    let src_tz = ConvertTzZone::parse(src, utc_offsets_reach_14_hours)
+        .ok_or_else(|| mk_err("Failed to parse the source timezone"))?;
+    let target_tz = ConvertTzZone::parse(target, utc_offsets_reach_14_hours)
+        .ok_or_else(|| mk_err("Failed to parse the target timezone"))?;
 
     let utc = src_tz
         .local_to_utc(datetime)
@@ -1035,6 +1026,7 @@ impl BuiltinFunction {
             BuiltinFunction::ConvertTZ {
                 args: [arg1, arg2, arg3],
                 timestamp_reaches_3001,
+                utc_offsets_reach_14_hours,
             } => {
                 let dt_val = non_null!(arg1.eval(record)?);
                 if is_zero_date(&dt_val) {
@@ -1045,6 +1037,7 @@ impl BuiltinFunction {
                     (&non_null!(arg2.eval(record)?)).try_into()?,
                     (&non_null!(arg3.eval(record)?)).try_into()?,
                     *timestamp_reaches_3001,
+                    *utc_offsets_reach_14_hours,
                 ) {
                     Ok(v) => Ok(DfValue::TimestampTz(v.into())),
                     Err(_) => Ok(DfValue::None),
@@ -1902,6 +1895,7 @@ mod tests {
         let BuiltinFunction::ConvertTZ {
             args: [input, _, _],
             timestamp_reaches_3001,
+            utc_offsets_reach_14_hours,
         } = *func
         else {
             panic!("CONVERT_TZ lowers to ConvertTZ");
@@ -1914,6 +1908,7 @@ mod tests {
             func: Box::new(BuiltinFunction::ConvertTZ {
                 args: [input, zone(1), zone(2)],
                 timestamp_reaches_3001,
+                utc_offsets_reach_14_hours,
             }),
             ty,
         }
@@ -1994,6 +1989,23 @@ mod tests {
         ] {
             assert_eq!(eval("+00:00", bad), DfValue::None, "target {bad:?}");
         }
+    }
+
+    #[test]
+    fn eval_call_convert_tz_offset_range_by_version() {
+        let convert = |zone: &str, version| {
+            let expr = format!("convert_tz('2020-01-01 10:00:00', '+00:00', '{zone}')");
+            let result = lower_for_mysql(&expr, version).eval::<DfValue>(&[]);
+            result.unwrap().to_string()
+        };
+        assert_eq!(convert("+13:00", "8.0.18"), "2020-01-01 23:00:00");
+        assert_eq!(convert("-12:59", "8.0.18"), "2019-12-31 21:01:00");
+        assert_eq!(convert("+13:01", "8.0.18"), "NULL");
+        assert_eq!(convert("-13:00", "8.0.18"), "NULL");
+        assert_eq!(convert("+14:00", "8.0.19"), "2020-01-02 00:00:00");
+        assert_eq!(convert("-13:59", "8.0.19"), "2019-12-31 20:01:00");
+        assert_eq!(convert("+14:01", "8.0.19"), "NULL");
+        assert_eq!(convert("-14:00", "8.0.19"), "NULL");
     }
 
     #[test]
@@ -2784,6 +2796,7 @@ mod tests {
             &Atlantic::Cape_Verde.to_string(),
             &Asia::Kathmandu.to_string(),
             true,
+            true,
         )
         .unwrap_err();
     }
@@ -2804,7 +2817,8 @@ mod tests {
             .unwrap()
             .with_timezone(&target_tz)
             .naive_local();
-        let convert_tz = |src: &str, target: &str| super::convert_tz(&datetime, src, target, true);
+        let convert_tz =
+            |src: &str, target: &str| super::convert_tz(&datetime, src, target, true, true);
         assert_eq!(
             convert_tz(&src_tz.to_string(), &target_tz.to_string()).unwrap(),
             expected
