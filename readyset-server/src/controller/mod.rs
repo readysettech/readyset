@@ -110,11 +110,7 @@ impl Debug for ControllerState {
 impl ControllerState {
     /// Initialize a new, empty [`ControllerState`] with the given configuration, and with the given
     /// value for the `permissive_writes` setting
-    fn new(
-        config: Config,
-        permissive_writes: bool,
-        dialect: Option<readyset_sql::Dialect>,
-    ) -> Self {
+    fn new(config: Config, permissive_writes: bool, dialect: Option<Dialect>) -> Self {
         let mut g = petgraph::Graph::new();
         // Create the root node in the graph.
         let source = g.add_node(node::Node::new::<_, _, Vec<Column>, _>(
@@ -132,16 +128,16 @@ impl ControllerState {
         // a fresh one is harmless because nothing reads through this field until then.
         let channel_coordinator = Arc::new(ChannelCoordinator::new());
 
-        let dialect = dialect
-            .unwrap_or_else(|| {
+        let dialect = dialect.unwrap_or_else(|| {
+            readyset_sql::Dialect::from(
                 config
                     .replicator_config
                     .preferred_cdc_url()
                     .expect("Failed to get CDC database URL; provide URL or explicit dialect")
-                    .database_type()
-                    .into()
-            })
-            .into();
+                    .database_type(),
+            )
+            .into()
+        });
 
         let recipe = Recipe::with_config(
             dialect,
@@ -508,7 +504,7 @@ pub struct Controller {
     /// Whether or not to consider failed writes to base tables as no-ops
     permissive_writes: bool,
     /// Explicit dialect to use when creating ControllerState
-    dialect: Option<readyset_sql::Dialect>,
+    dialect: Option<Dialect>,
     /// The currently known state for all tables (if we're the leader).
     table_statuses: TableStatusState,
     /// Any TableStatus updates sent here will be sent to the leading controller.
@@ -537,7 +533,7 @@ impl Controller {
         telemetry_sender: TelemetrySender,
         config: Config,
         parsing_preset: ParsingPreset,
-        dialect: Option<readyset_sql::Dialect>,
+        dialect: Option<Dialect>,
         table_status_tx: UnboundedSender<(Relation, TableStatus)>,
         table_status_rx: UnboundedReceiver<(Relation, TableStatus)>,
         events_handle: EventsHandle,
@@ -1834,12 +1830,13 @@ impl Controller {
         &self,
         ddl_reqs: Vec<CacheDDLRequest>,
     ) -> ReadySetResult<Vec<ChangeList>> {
-        let (adapter_rewrite_params, schema_catalog) =
+        let (adapter_rewrite_params, schema_catalog, dialect) =
             if let Some(ref inner) = *self.inner.read().await {
                 let ds = inner.dataflow_state_handle.read().await;
                 (
                     ds.recipe.adapter_rewrite_params(),
                     Arc::new(ds.recipe.schema_catalog(ds.schema_generation())),
+                    ds.recipe.dialect(),
                 )
             } else {
                 return Err(ReadySetError::NotLeader);
@@ -1854,6 +1851,8 @@ impl Controller {
         Ok(ddl_reqs
             .into_iter()
             .filter_map(|ddl_req| {
+                // A saved request has no upstream version, so the cache uses the current one.
+                let ddl_req = CacheDDLRequest { dialect, ..ddl_req };
                 let rewrite_context = schema_catalog::RewriteContext::new(
                     ddl_req.dialect,
                     schema_catalog.clone(),
@@ -1967,7 +1966,7 @@ struct AuthorityLeaderElectionState {
     /// Whether or not to treat failed writes to base nodes as no-ops
     permissive_writes: bool,
     /// Explicit dialect to use when creating ControllerState
-    dialect: Option<readyset_sql::Dialect>,
+    dialect: Option<Dialect>,
 }
 
 impl AuthorityLeaderElectionState {
@@ -1978,7 +1977,7 @@ impl AuthorityLeaderElectionState {
         permissive_writes: bool,
         config: Config,
         leader_eligible: bool,
-        dialect: Option<readyset_sql::Dialect>,
+        dialect: Option<Dialect>,
     ) -> Self {
         Self {
             event_tx,
@@ -2269,7 +2268,7 @@ async fn authority_inner(
     worker_descriptor: WorkerDescriptor,
     config: Config,
     permissive_writes: bool,
-    dialect: Option<readyset_sql::Dialect>,
+    dialect: Option<Dialect>,
 ) -> anyhow::Result<()> {
     authority.init().await?;
 
@@ -2334,7 +2333,7 @@ pub(crate) async fn authority_runner(
     worker_descriptor: WorkerDescriptor,
     config: Config,
     permissive_writes: bool,
-    dialect: Option<readyset_sql::Dialect>,
+    dialect: Option<Dialect>,
     mut shutdown_rx: ShutdownReceiver,
 ) -> anyhow::Result<()> {
     tokio::select! {

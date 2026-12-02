@@ -2,10 +2,13 @@
 //! store and base-table storage. Exercises the schema_catalog write-on-commit and the recovery
 //! replay in `update_leader_state` end-to-end.
 
+use std::assert_matches;
+
 use mysql_async::Row;
 use mysql_async::prelude::Queryable;
 use readyset_client::consensus::AuthorityControl;
-use readyset_client_test_helpers::mysql_helpers::{self, MySQLAdapter};
+use readyset_client_metrics::QueryDestination;
+use readyset_client_test_helpers::mysql_helpers::{self, MySQLAdapter, last_query_info};
 use readyset_client_test_helpers::psql_helpers::PostgreSQLAdapter;
 use readyset_client_test_helpers::{Adapter, TestBuilder, derive_test_name};
 use readyset_util::eventually;
@@ -285,6 +288,70 @@ async fn catalog_schema_replication_offsets_survive_controller_restart() {
         handle.replication_offsets(Some("db2".into())).await.ok().and_then(|o| o.schema)
     }, then_assert: |schema| {
         assert_eq!(schema, Some(offset.clone()));
+    });
+
+    shutdown_tx.shutdown().await;
+}
+
+// Tables are rebuilt from the saved schema on restart, with the upstream's version in the dialect.
+// A minimal row image leaves out the columns an insert didn't set, and Readyset fills them with
+// their defaults, which for a NOT NULL column without one is MySQL's implicit default.
+#[tokio::test(flavor = "multi_thread")]
+#[tags(serial)]
+#[upstream(mysql, modern)]
+async fn a_restart_keeps_implicit_defaults_for_minimal_row_images() {
+    readyset_tracing::init_test_logging();
+    let db_name = derive_test_name();
+    mysql_helpers::recreate_database(&db_name).await;
+
+    let upstream_opts = mysql_helpers::upstream_config().db_name(Some(&db_name));
+    let mut upstream_conn = mysql_async::Conn::new(upstream_opts).await.unwrap();
+    upstream_conn
+        .query_drop("CREATE TABLE t (id INT PRIMARY KEY, s VARCHAR(10) NOT NULL)")
+        .await
+        .unwrap();
+
+    let (rs_opts, handle, shutdown_tx) = TestBuilder::default()
+        .recreate_database(false)
+        .replicate_db(&db_name)
+        .fallback(true)
+        .build::<MySQLAdapter>()
+        .await;
+    let mut rs_conn = mysql_async::Conn::new(rs_opts).await.unwrap();
+    eventually!(run_test: {
+        readyset_status(&mut rs_conn).await
+    }, then_assert: |status| {
+        assert_eq!(status, "Online");
+    });
+    drop(rs_conn);
+
+    let (rs_opts, _handle, shutdown_tx) = shutdown_tx.restart(handle).await;
+    let mut rs_conn = mysql_async::Conn::new(rs_opts).await.unwrap();
+    eventually!(run_test: {
+        readyset_status(&mut rs_conn).await
+    }, then_assert: |status| {
+        assert_eq!(status, "Online");
+    });
+
+    upstream_conn
+        .query_drop("SET SESSION binlog_row_image = 'MINIMAL', SESSION sql_mode = ''")
+        .await
+        .unwrap();
+    upstream_conn
+        .query_drop("INSERT INTO t (id) VALUES (1)")
+        .await
+        .unwrap();
+    let query = "SELECT s FROM t WHERE id = ?";
+    rs_conn
+        .query_drop(format!("CREATE CACHE FROM {query}"))
+        .await
+        .unwrap();
+    eventually!(run_test: {
+        let actual: Option<Option<String>> = rs_conn.exec_first(query, (1,)).await.unwrap();
+        (actual, last_query_info(&mut rs_conn).await.destination)
+    }, then_assert: |(actual, destination)| {
+        assert_matches!(destination, QueryDestination::Readyset(_));
+        assert_eq!(actual, Some(Some(String::new())));
     });
 
     shutdown_tx.shutdown().await;

@@ -30,7 +30,7 @@ pub struct Builder {
     pub telemetry: TelemetrySender,
     wait_for_failpoint: bool,
     unquery: bool,
-    dialect: Option<readyset_sql::Dialect>,
+    dialect: Option<readyset_data::Dialect>,
 }
 
 impl Default for Builder {
@@ -356,8 +356,8 @@ impl Builder {
         self.parsing_preset = value;
     }
 
-    pub fn set_dialect(&mut self, dialect: readyset_sql::Dialect) {
-        self.dialect = Some(dialect);
+    pub fn set_dialect(&mut self, dialect: impl Into<readyset_data::Dialect>) {
+        self.dialect = Some(dialect.into());
     }
 
     /// Start a server instance and return a handle to it. This method also returns a

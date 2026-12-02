@@ -33,13 +33,15 @@ fn postgres_eval(expr: &str, client: &mut Client) -> Result<DfValue, postgres::E
     Ok(client.query_one(&format!("SELECT {expr};"), &[])?.get(0))
 }
 
+/// Returns the dialect of the server that `client` is connected to.
+fn dialect(client: &mut Client) -> dataflow_expression::Dialect {
+    let version: String = client.query_one("SHOW server_version", &[]).unwrap().get(0);
+    dataflow_expression::Dialect::DEFAULT_POSTGRESQL.with_version(&version)
+}
+
 fn compare_eval(expr: &str, client: &mut Client) {
-    let our_result = parse_lower_eval(
-        expr,
-        readyset_sql::Dialect::PostgreSQL,
-        dataflow_expression::Dialect::DEFAULT_POSTGRESQL,
-    )
-    .unwrap_or_else(|e| panic!("Error evaluating `{expr}`: {e}"));
+    let our_result = parse_lower_eval(expr, readyset_sql::Dialect::PostgreSQL, dialect(client))
+        .unwrap_or_else(|e| panic!("Error evaluating `{expr}`: {e}"));
     let pg_result =
         postgres_eval(expr, client).unwrap_or_else(|e| panic!("Error evaluating `{expr}`: {e}"));
     assert_eq!(

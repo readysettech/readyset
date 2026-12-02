@@ -63,7 +63,7 @@ use readyset_adapter::{
 use readyset_alloc::{StdThreadBuildWrapper, ThreadBuildWrapper};
 use readyset_alloc_metrics::report_allocator_metrics;
 use readyset_client::consensus::{
-    AllowedUsersMap, AuthorityControl, AuthorityType, PersistedUpstreamServers,
+    AllowedUsersMap, AuthorityControl, AuthorityType, CacheDDLRequest, PersistedUpstreamServers,
     UpstreamServerStore, UserCredentials, UserStore,
 };
 use readyset_client::{CacheMode, ReadySetHandle};
@@ -1948,6 +1948,7 @@ where
             return Ok(());
         };
         init_system_props(&sys_props);
+        self.expr_dialect = self.expr_dialect.with_version(&sys_props.db_version);
 
         if let MigrationMode::OutOfBand = migration_mode {
             set_failpoint!(failpoints::ADAPTER_OUT_OF_BAND);
@@ -2131,6 +2132,7 @@ where
             let r = readers.clone();
 
             builder.set_replicator_statement_logging(options.tracing.statement_logging);
+            builder.set_dialect(self.expr_dialect);
 
             builder.set_telemetry_sender(telemetry_sender.clone());
 
@@ -2310,8 +2312,14 @@ where
             }
         }
         // A cache that keeps its author's literals inline takes a form no read produces, so it
-        // is registered here from the same persisted DDL the controller replays.
+        // is registered here from the same persisted DDL the controller replays, using the current
+        // upstream version.
         if let Ok(cache_ddl_requests) = rt.block_on(adapter_authority.cache_ddl_requests()) {
+            let dialect = self.expr_dialect;
+            let cache_ddl_requests = cache_ddl_requests
+                .into_iter()
+                .map(|req| CacheDDLRequest { dialect, ..req })
+                .collect();
             if let Err(e) = rt.block_on(readyset_adapter::recreate_inline_literal_caches(
                 query_status_cache,
                 schema_catalog.clone(),

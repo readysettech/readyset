@@ -556,7 +556,7 @@ fn make_base_node(
                 )
                 .map_err(|e| internal_err!("Failed to convert SQL type to DfType: {}", e))?;
                 return df.coerce_to(&dftype_to, &df.infer_dataflow_type());
-            } else if cs.is_not_null() && mig.dialect == readyset_sql::Dialect::MySQL.into() {
+            } else if cs.is_not_null() && mig.dialect.engine() == SqlEngine::MySQL {
                 // this branch is really only to support mysql minimal row-based replication.
                 let dftype_to = DfType::from_sql_type(
                     &cs.sql_type,

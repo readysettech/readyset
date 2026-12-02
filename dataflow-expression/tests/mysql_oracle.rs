@@ -89,14 +89,16 @@ async fn mysql_type(expr: &str, conn: &mut Conn) -> DfType {
     .unwrap()
 }
 
+/// Returns the dialect of the server that `conn` is connected to.
+fn dialect(conn: &Conn) -> dataflow_expression::Dialect {
+    let (major, minor, patch) = conn.server_version();
+    dataflow_expression::Dialect::DEFAULT_MYSQL.with_version(&format!("{major}.{minor}.{patch}"))
+}
+
 async fn compare_eval(expr: &str, conn: &mut Conn) {
     let mysql_result = mysql_eval(expr, conn).await;
-    let our_result = parse_lower_eval(
-        expr,
-        readyset_sql::Dialect::MySQL,
-        dataflow_expression::Dialect::DEFAULT_MYSQL,
-    )
-    .unwrap_or_else(|e| panic!("Error evaluating `{expr}`: {e}"));
+    let our_result = parse_lower_eval(expr, readyset_sql::Dialect::MySQL, dialect(conn))
+        .unwrap_or_else(|e| panic!("Error evaluating `{expr}`: {e}"));
     assert_eq!(
         our_result, mysql_result,
         "mismatched results for {expr} (left: us, right: mysql)"
@@ -105,11 +107,7 @@ async fn compare_eval(expr: &str, conn: &mut Conn) {
 
 async fn compare_type(expr: &str, conn: &mut Conn) {
     let mysql_type = mysql_type(expr, conn).await;
-    let ours = parse_lower(
-        expr,
-        readyset_sql::Dialect::MySQL,
-        dataflow_expression::Dialect::DEFAULT_MYSQL,
-    );
+    let ours = parse_lower(expr, readyset_sql::Dialect::MySQL, dialect(conn));
     assert_eq!(
         ours.ty(),
         &mysql_type,

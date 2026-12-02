@@ -1179,8 +1179,8 @@ impl DfValue {
     ///
     /// The implicit default value for the column.
     pub fn implicit_default(collation: Collation, dftype: DfType, dialect: Dialect) -> Self {
-        match dialect {
-            Dialect::DEFAULT_MYSQL => {
+        match dialect.engine() {
+            SqlEngine::MySQL => {
                 // Yay, MySQL has implicit defaults if you omit a column that is not null and has no default
                 if matches!(dftype, DfType::Blob) {
                     return DfValue::ByteArray(vec![].into());
@@ -1243,7 +1243,7 @@ impl DfValue {
                 }
                 DfValue::None
             }
-            Dialect::DEFAULT_POSTGRESQL => DfValue::None,
+            SqlEngine::PostgreSQL => DfValue::None,
         }
     }
 }

@@ -55,7 +55,7 @@ async fn start_noria_server(
         // makes the server refuse a parameterized LIMIT, which other scripts use.
         builder.set_pagination(run_opts.enable_pagination);
         builder.set_parsing_preset(run_opts.parsing_preset);
-        builder.set_dialect(run_opts.database_type.into());
+        builder.set_dialect(readyset_sql::Dialect::from(run_opts.database_type));
 
         if run_opts.enable_reuse {
             builder.set_reuse(Some(ReuseConfigType::Finkelstein))

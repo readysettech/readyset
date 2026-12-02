@@ -36,7 +36,7 @@ use readyset_adapter::{
     ReadySetStatusReporter, UpstreamConfig, UpstreamDatabase, ViewsSynchronizer,
 };
 use readyset_client::consensus::{
-    Authority, AuthorityControl, LocalAuthorityStore, UpstreamServerStore,
+    Authority, AuthorityControl, CacheDDLRequest, LocalAuthorityStore, UpstreamServerStore,
 };
 use readyset_client::status::CurrentStatus;
 use readyset_client_metrics::QueryLogMode;
@@ -667,6 +667,15 @@ impl TestBuilder {
             }
         }
 
+        let expr_dialect = match &cdc_url_and_db_name {
+            Some((url, _)) => A::make_upstream(url.clone())
+                .await
+                .map_or(A::EXPR_DIALECT, |upstream| {
+                    A::EXPR_DIALECT.with_version(&upstream.version())
+                }),
+            None => A::EXPR_DIALECT,
+        };
+
         let authority = self.authority.unwrap_or_else(|| {
             Arc::new(Authority::from(LocalAuthority::new_with_store(Arc::new(
                 LocalAuthorityStore::new(),
@@ -685,7 +694,7 @@ impl TestBuilder {
         builder.set_pagination(false);
         builder.set_mixed_comparisons(self.mixed_comparisons);
         builder.set_parsing_preset(self.parsing_preset);
-        builder.set_dialect(A::DIALECT);
+        builder.set_dialect(expr_dialect);
         builder.set_upquery_timeout(self.upquery_timeout);
         if let Some(external_addr) = self.external_addr {
             builder.set_external_addr(external_addr);
@@ -809,9 +818,18 @@ impl TestBuilder {
         }
         let shallow = Arc::new(shallow);
 
-        // Replay any persisted caches that keep their literals inline, mirroring the production
-        // adapter startup.
-        let cache_ddl = authority.cache_ddl_requests().await.unwrap_or_default();
+        // Replay any persisted caches that keep their literals inline with the current upstream
+        // version, mirroring the production adapter startup.
+        let cache_ddl = authority
+            .cache_ddl_requests()
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .map(|req| CacheDDLRequest {
+                dialect: expr_dialect,
+                ..req
+            })
+            .collect();
         recreate_inline_literal_caches(
             query_status_cache,
             schema_catalog.clone(),
@@ -1096,7 +1114,7 @@ impl TestBuilder {
                         auto_increments,
                         view_name_cache.new_local(),
                         view_cache.new_local(),
-                        A::EXPR_DIALECT,
+                        expr_dialect,
                         A::DIALECT,
                         sys_props.search_path,
                         adapter_rewrite_params,

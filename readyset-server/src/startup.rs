@@ -60,8 +60,8 @@ use readyset_client::internal::DomainIndex;
 use readyset_client::{
     ControllerConnectionPool, ControllerDescriptor, ReadySetHandle, TableStatus, WorkerDescriptor,
 };
+use readyset_data::Dialect;
 use readyset_sql::ast::Relation;
-use readyset_sql::Dialect;
 use readyset_sql_parsing::ParsingPreset;
 use readyset_telemetry_reporter::{TelemetryBuilder, TelemetryEvent, TelemetrySender};
 #[cfg(feature = "failure_injection")]

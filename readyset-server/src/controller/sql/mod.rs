@@ -432,7 +432,7 @@ impl SqlIncorporator {
                 ref change @ Change::AlterTable(ref alter_table_body) => {
                     // for PG we don't replicate create index. Also Foreign key is not retrieved
                     // as part of SHOW CREATE TABLE so we don't need to modify the base schema
-                    if dialect == Dialect::DEFAULT_MYSQL {
+                    if dialect.engine() == SqlEngine::MySQL {
                         let mut table = alter_table_body.table.clone();
                         self.modify_base_schema(&mut table, &schema_search_path, change)?;
                     }
