@@ -435,8 +435,7 @@ where
         event: &mut QueryExecutionEvent,
     ) -> Result<PrepareResultInner<DB>, DB::Error> {
         Self::check_routing(&self.connectors, &mut self.state).await?;
-        let rewrite_context =
-            Self::rewrite_context(&self.connectors, &self.settings, &self.state, None).await?;
+        let rewrite_context = Self::rewrite_context(&self.connectors, &self.state, None).await?;
         let up_prep: OptionFuture<_> = self
             .connectors
             .upstream
@@ -643,8 +642,7 @@ where
         stmt: SelectStatement,
         is_skip_cache: bool,
     ) -> ReadySetResult<PrepareMeta> {
-        let rewrite_context =
-            Self::rewrite_context(&self.connectors, &self.settings, &self.state, None).await?;
+        let rewrite_context = Self::rewrite_context(&self.connectors, &self.state, None).await?;
         let mut rewritten = stmt.clone();
         let rewrite_params = self.connectors.noria.rewrite_params();
         let equivalent = match adapter_rewrites::rewrite_equivalent_deep(
@@ -1497,7 +1495,7 @@ where
                 .unwrap_or(schema_search_path);
 
             let rewrite_context = RewriteContext::new(
-                self.settings.dialect.into(),
+                noria.dialect(),
                 self.state.schema_handle.get_catalog_retrying().await?,
                 search_path,
                 noria.upstream_database().cloned(),

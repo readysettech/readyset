@@ -1851,7 +1851,8 @@ impl Controller {
         Ok(ddl_reqs
             .into_iter()
             .filter_map(|ddl_req| {
-                // A saved request has no upstream version, so the cache uses the current one.
+                // The upstream may have been upgraded since the request was saved, so the cache
+                // uses its current version.
                 let ddl_req = CacheDDLRequest { dialect, ..ddl_req };
                 let rewrite_context = schema_catalog::RewriteContext::new(
                     ddl_req.dialect,

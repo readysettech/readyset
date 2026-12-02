@@ -507,8 +507,7 @@ where
                 let mut registration = None;
 
                 // Rewrite for deep.
-                let rewrite_context =
-                    Self::rewrite_context(connectors, settings, state, None).await?;
+                let rewrite_context = Self::rewrite_context(connectors, state, None).await?;
                 let schema_generation = rewrite_context.schema_generation();
                 let deep = if settings.cache_mode.is_shallow() {
                     Err(ReadySetError::Unsupported("shallow-only mode".into()))
@@ -1704,7 +1703,7 @@ where
             unparsed_stmt,
             schema_search_path,
             catalog,
-            dialect: DB::SQL_DIALECT.into(),
+            dialect: connectors.noria.dialect(),
             cache_name: None,
         })
     }

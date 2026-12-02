@@ -2068,7 +2068,7 @@ mod failure_injection_tests {
     use lazy_static::lazy_static;
     use readyset_adapter::query_status_cache::MigrationStyle;
     use readyset_client::consensus::{Authority, AuthorityControl, CacheDDLRequest};
-    use readyset_data::Dialect;
+    use readyset_data::{Dialect, SqlEngine};
     use readyset_errors::ReadySetError;
     use readyset_util::failpoints;
     use tokio_postgres::Client;
@@ -2309,14 +2309,18 @@ mod failure_injection_tests {
             setup_reload_controller_state_test("extend_recipe_timeout", &queries).await;
 
         let cache_ddl_requests = authority.cache_ddl_requests().await.unwrap();
+        let saved = cache_ddl_requests.first().unwrap();
+        // Saved with the upstream's version, which differs between upstreams.
+        assert_eq!(saved.dialect.engine(), SqlEngine::PostgreSQL);
+        assert_ne!(saved.dialect, Dialect::DEFAULT_POSTGRESQL);
         let expected = CacheDDLRequest {
             unparsed_stmt: "CREATE CACHE test_query FROM SELECT * FROM users;".to_string(),
             schema_search_path: vec!["postgres".into(), "public".into()],
             catalog: None,
-            dialect: Dialect::DEFAULT_POSTGRESQL,
+            dialect: saved.dialect,
             cache_name: Some("test_query".into()),
         };
-        assert_eq!(expected, *cache_ddl_requests.first().unwrap());
+        assert_eq!(expected, *saved);
 
         let queries = handle.views().await.unwrap();
         assert!(queries.contains_key(&"test_query".into()));

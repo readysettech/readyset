@@ -2801,12 +2801,11 @@ where
 
     async fn rewrite_context(
         connectors: &BackendConnectors<DB>,
-        settings: &BackendSettings,
         state: &BackendState<DB>,
         search_path: Option<Vec<SqlIdentifier>>,
     ) -> ReadySetResult<RewriteContext> {
         Ok(RewriteContext::new(
-            settings.dialect.into(),
+            connectors.noria.dialect(),
             state.schema_handle.get_catalog_retrying().await?,
             search_path.unwrap_or_else(|| connectors.noria.schema_search_path().to_vec()),
             connectors.noria.upstream_database().cloned(),

@@ -960,6 +960,11 @@ impl NoriaConnector {
         self.results_collation
     }
 
+    /// Returns the dialect for evaluating expressions, which has the upstream's version.
+    pub fn dialect(&self) -> Dialect {
+        self.dialect
+    }
+
     /// Return the session variables that affect cached results.
     pub fn session_vars(&self) -> &Arc<BTreeMap<String, Literal>> {
         &self.session_vars

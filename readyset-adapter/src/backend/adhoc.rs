@@ -707,8 +707,7 @@ where
                         .await;
                 }
 
-                let rewrite_context =
-                    Self::rewrite_context(connectors, settings, state, None).await?;
+                let rewrite_context = Self::rewrite_context(connectors, state, None).await?;
                 let params = match adapter_rewrites::rewrite_equivalent_deep(
                     &mut stmt,
                     connectors.noria.rewrite_params(),
