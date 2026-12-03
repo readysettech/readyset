@@ -1,5 +1,6 @@
 use std::env;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::path::Path;
 use std::time::Duration;
 
 use clap::Parser;
@@ -13,7 +14,7 @@ use test_utils::{tags, upstream};
 
 const TEST_METRICS_ADDRESS: &str = "127.0.0.1:6035";
 
-fn upstream_db_url() -> String {
+pub(crate) fn upstream_db_url() -> String {
     format!(
         "postgresql://{user}:{password}@{host}:{port}/noria",
         host = env::var("PGHOST").as_deref().unwrap_or("localhost"),
@@ -23,16 +24,15 @@ fn upstream_db_url() -> String {
     )
 }
 
-/// Start a test instance of the ReadySet adapter in standalone mode
-fn start_adapter(test_db: &str) -> anyhow::Result<()> {
-    let temp_dir = temp_dir::TempDir::new().unwrap();
-    let upstream_db_url = upstream_db_url();
+/// Arguments that run a test instance of the ReadySet adapter in standalone mode, with its state
+/// in `dir`.
+pub(crate) fn adapter_args(test_db: &str, dir: &Path) -> Vec<String> {
+    let dir = dir.to_str().unwrap();
     // The standalone authority stores a deployment's upstream list in a directory named after the
     // deployment, so every process that shares a name reuses the first one's upstream. A name of
     // its own keeps a retry, or another variant, from connecting to a released container.
     let deployment = format!("{test_db}_{}", std::process::id());
-    let options = vec![
-        "adapter_test", // This is equivalent to the program name in argv, ignored
+    [
         "--deployment",
         &deployment,
         "--database-type",
@@ -42,16 +42,26 @@ fn start_adapter(test_db: &str) -> anyhow::Result<()> {
         "--authority",
         "standalone",
         "--authority-address",
-        temp_dir.path().to_str().unwrap(),
+        dir,
+        "--storage-dir",
+        dir,
         "--allow-unauthenticated-connections",
         "--upstream-db-url",
-        &upstream_db_url,
+        &upstream_db_url(),
         "--eviction-policy",
         "lru",
-        "--metrics-address",
-        TEST_METRICS_ADDRESS,
-    ];
+    ]
+    .map(String::from)
+    .to_vec()
+}
 
+/// Start a test instance of the ReadySet adapter in standalone mode
+fn start_adapter(test_db: &str) -> anyhow::Result<()> {
+    let temp_dir = temp_dir::TempDir::new().unwrap();
+    // The first argument stands in for the program name, which is ignored.
+    let mut options = vec!["adapter_test".to_owned()];
+    options.extend(adapter_args(test_db, temp_dir.path()));
+    options.extend(["--metrics-address", TEST_METRICS_ADDRESS].map(String::from));
     let options = Options::parse_from(options);
 
     let mut adapter = NoriaAdapter {
