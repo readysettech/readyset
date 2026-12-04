@@ -357,3 +357,126 @@ async fn eviction_worker_reports_full_state_separately_impl() {
 
     shutdown_tx.shutdown().await;
 }
+
+#[cfg(feature = "failure_injection")]
+mod domain_recovery {
+    use readyset_client::{ReadySetHandle, Table};
+    use readyset_errors::ReadySetResult;
+    use readyset_util::failpoints;
+    use readyset_util::shutdown::ShutdownSender;
+    use tokio::task::JoinHandle;
+
+    use super::*;
+    use crate::Handle;
+
+    rusty_fork_test! {
+        #[test]
+        fn ddl_waits_for_domain_recovery() {
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(ddl_waits_for_domain_recovery_impl());
+        }
+    }
+
+    /// Starts a server with caches `q` and `r` over table `t`, which holds one row.
+    async fn start_with_two_caches(prefix: &str) -> (Handle, ShutdownSender, Table) {
+        let (mut g, shutdown_tx) = start_simple_unsharded(prefix).await;
+        let sql = vec![
+            "CREATE TABLE t (a int, b int);",
+            "CREATE CACHE q FROM SELECT t.b FROM t WHERE t.a = ?;",
+            "CREATE CACHE r FROM SELECT t.a FROM t WHERE t.b = ?;",
+        ];
+        g.extend_recipe(ChangeList::from_strings(sql, Dialect::DEFAULT_MYSQL).unwrap())
+            .await
+            .unwrap();
+        let mut t = g.table("t").await.unwrap();
+        t.insert(vec![1.into(), 10.into()]).await.unwrap();
+        sleep().await;
+        (g, shutdown_tx, t)
+    }
+
+    /// Fails domain 0, which holds the base of `t`, and runs DDL that drops `q` and creates `s`
+    /// while its recovery holds the dataflow state lock. Returns the task running the DDL.
+    async fn run_ddl_during_recovery(g: &Handle, t: &mut Table) -> JoinHandle<ReadySetResult<()>> {
+        let (held_tx, held_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let hold = std::sync::Mutex::new(Some((held_tx, release_rx)));
+        fail::cfg_callback(failpoints::DOMAIN_RECOVERY_PLAN, move || {
+            let Some((held_tx, release_rx)) = hold.lock().unwrap().take() else {
+                return;
+            };
+            fail::cfg(failpoints::HANDLE_PACKET, "off").unwrap();
+            held_tx.send(()).unwrap();
+            // block_in_place moves this runtime worker's other tasks to another thread while it
+            // waits.
+            let _ = tokio::task::block_in_place(|| release_rx.recv());
+        })
+        .unwrap();
+
+        fail::cfg(failpoints::HANDLE_PACKET, "return(0)").unwrap();
+        let _ =
+            tokio::time::timeout(Duration::from_secs(2), t.insert(vec![2.into(), 20.into()])).await;
+        tokio::time::timeout(Duration::from_secs(10), held_rx)
+            .await
+            .expect("recovery did not start")
+            .unwrap();
+
+        let mut c = ReadySetHandle::clone(g);
+        let ddl = vec![
+            "DROP CACHE q;",
+            "CREATE CACHE s FROM SELECT t.a, t.b FROM t WHERE t.a = ?;",
+        ];
+        let changes = ChangeList::from_strings(ddl, Dialect::DEFAULT_MYSQL).unwrap();
+        let ddl = tokio::spawn(async move { c.extend_recipe(changes).await });
+        // Give the DDL time to queue on the lock before recovery continues.
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        drop(release_tx);
+        ddl
+    }
+
+    /// Writes (3, 30) to `t` once the table takes writes again, and waits for `r` and `s` to
+    /// return it.
+    async fn assert_caches_serve_new_writes(g: &mut Handle) {
+        eventually!(attempts: 60, sleep: Duration::from_millis(500), {
+            let Ok(Ok(mut t)) = tokio::time::timeout(Duration::from_secs(2), g.table("t")).await
+            else {
+                return false;
+            };
+            let insert = t.insert(vec![3.into(), 30.into()]);
+            matches!(tokio::time::timeout(Duration::from_secs(2), insert).await, Ok(Ok(())))
+        });
+        assert_lookup(g, "r", 30, vec![vec![3.into()]]).await;
+        assert_lookup(g, "s", 3, vec![vec![3.into(), 30.into()]]).await;
+    }
+
+    /// Waits for `cache` to return `expected` for `key`.
+    async fn assert_lookup(g: &mut Handle, cache: &str, key: i32, expected: Vec<Vec<DfValue>>) {
+        eventually!(attempts: 40, sleep: Duration::from_millis(500), {
+            let Ok(Ok(view)) = tokio::time::timeout(Duration::from_secs(2), g.view(cache)).await
+            else {
+                return false;
+            };
+            let Some(mut reader) = view.into_reader_handle() else { return false };
+            let key = [DfValue::from(key)];
+            let lookup = reader.lookup(&key, Dialect::DEFAULT_MYSQL);
+            let Ok(Ok(rows)) = tokio::time::timeout(Duration::from_secs(2), lookup).await else {
+                return false;
+            };
+            rows.into_vec() == expected
+        });
+    }
+
+    async fn ddl_waits_for_domain_recovery_impl() {
+        let (mut g, shutdown_tx, mut t) =
+            start_with_two_caches("ddl_waits_for_domain_recovery").await;
+        run_ddl_during_recovery(&g, &mut t)
+            .await
+            .await
+            .unwrap()
+            .unwrap();
+        assert_caches_serve_new_writes(&mut g).await;
+        shutdown_tx.shutdown().await;
+    }
+}

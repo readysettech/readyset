@@ -123,3 +123,7 @@ pub const POSTGRES_MIN_PERSISTED_RPC: &str = "postgres-min-persisted-rpc";
 /// sent. Tests hold a reader-migration replay open here so a racing write lands mid-window
 /// (REA-6688).
 pub const FULL_REPLAY_POST_SNAPSHOT: &str = "full-replay-post-snapshot";
+
+/// Controller domain recovery, before it plans, while it holds the dataflow state lock. Tests hold
+/// recovery here so that a migration waits for it.
+pub const DOMAIN_RECOVERY_PLAN: &str = "domain-recovery-plan";

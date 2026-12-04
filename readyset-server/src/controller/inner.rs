@@ -16,7 +16,7 @@ use bytes::Bytes;
 use database_utils::tls::ServerCertVerification;
 use database_utils::{UpstreamConfig, UpstreamFailure, UpstreamServer, UpstreamServers};
 use dataflow::DomainIndex;
-use failpoint_macros::failpoint;
+use failpoint_macros::{failpoint, set_failpoint};
 use futures::future::Fuse;
 use futures::{Future, FutureExt};
 use http::Method;
@@ -1325,6 +1325,7 @@ impl Leader {
             dh.clear_assignment();
 
             let mut domains_to_recover = vec![addr];
+            set_failpoint!(failpoints::DOMAIN_RECOVERY_PLAN);
 
             // 2. Kill and clean up any downstream domains
             let downstream_domains = ds.downstream_domains(addr)?;
@@ -1362,10 +1363,7 @@ impl Leader {
                 );
             }
 
-            dataflow_state_handle.commit(writer, &authority).await?;
-
-            // 4. Apply the plan for recovery.
-            let mut writer = dataflow_state_handle.write().await;
+            // 4. Apply the plan under the same lock, so a migration can't change the graph under it.
             if let Err(error) = dmp.apply(writer.as_mut()).await {
                 error!(%error, "Error applying domain migration plan");
                 Err(error)
