@@ -72,6 +72,14 @@ const EXTEND_RECIPE_MAX_SYNC_TIME: Duration = Duration::from_secs(5);
 /// Timeout for logging slow `external_request` handling
 const SLOW_REQUEST_THRESHOLD: Duration = Duration::from_secs(1);
 
+/// Domain recovery gives up after this many failed attempts, which fails the controller.
+const MAX_DOMAIN_RECOVERY_ATTEMPTS: u32 = 15;
+/// The wait before the first retry of domain recovery. It doubles with each retry, up to
+/// [`DOMAIN_RECOVERY_MAX_RETRY_DELAY`].
+const DOMAIN_RECOVERY_RETRY_DELAY: Duration = Duration::from_millis(100);
+/// The longest wait between two attempts.
+const DOMAIN_RECOVERY_MAX_RETRY_DELAY: Duration = Duration::from_secs(5);
+
 /// A handle to a migration running in the background. Used as part of
 /// [`Leader::running_migrations`].
 type RunningMigration = Fuse<JoinHandle<ReadySetResult<()>>>;
@@ -1324,52 +1332,68 @@ impl Leader {
             };
             dh.clear_assignment();
 
-            let mut domains_to_recover = vec![addr];
-            set_failpoint!(failpoints::DOMAIN_RECOVERY_PLAN);
+            // 2. Recover it and the domains downstream of it. Recovery holds the lock from the
+            // failure through the first attempt, so a migration can't change the graph under a
+            // plan or see the domains unplaced. A failed attempt commits the domains as unplaced
+            // and releases the lock before the next one.
+            let mut domains_to_recover = HashSet::from([addr]);
+            let mut attempt = 1;
+            loop {
+                set_failpoint!(failpoints::DOMAIN_RECOVERY_PLAN);
+                let ds = writer.as_mut();
+                // Skip domains that were placed or removed since they failed.
+                domains_to_recover.retain(|d| {
+                    ds.domains.get(d).is_some_and(|dh| !dh.is_placed())
+                        && ds.domain_nodes.contains_key(d)
+                });
 
-            // 2. Kill and clean up any downstream domains
-            let downstream_domains = ds.downstream_domains(addr)?;
-            if !downstream_domains.is_empty() {
-                info!(
-                    num_downstream_domains = downstream_domains.len(),
-                    "Killing domains downstream of failed domain"
-                );
-                domains_to_recover.extend(downstream_domains.iter().copied());
-                ds.kill_domains(downstream_domains).await?;
-            }
+                // Kill the domains downstream, so they are rebuilt and connected with the ones
+                // they read from. A migration between attempts can place new ones.
+                let mut downstream = HashSet::new();
+                for &domain in &domains_to_recover {
+                    downstream.extend(ds.downstream_domains(domain)?);
+                }
+                downstream.retain(|d| ds.domains.get(d).is_some_and(|dh| dh.is_placed()));
+                if !downstream.is_empty() {
+                    info!(
+                        num_downstream_domains = downstream.len(),
+                        "Killing domains downstream of failed domain"
+                    );
+                    domains_to_recover.extend(&downstream);
+                    ds.kill_domains(downstream).await?;
+                }
 
-            // 3. Try to recover all now-non-running domains. Skip any domain whose
-            //    `domain_nodes` entry has already been purged — that means it was reclaimed
-            //    by `reclaim_orphaned_domains` (the recipe no longer references it, so
-            //    there's nothing to re-place).
-            info!(?domains_to_recover, "Recovering domains");
-            let domain_nodes: HashMap<_, HashSet<_>> = domains_to_recover
-                .into_iter()
-                .filter_map(|d| {
-                    ds.domain_nodes
-                        .get(&d)
-                        .map(|nm| (d, nm.values().copied().collect()))
-                })
-                .collect();
-            info!(num_domains = %domain_nodes.len(), "Recovering domains");
-            let dmp = ds.plan_recovery(&domain_nodes).await?;
+                info!(?domains_to_recover, "Recovering domains");
+                let unplaced = writer.as_ref().clone();
+                let result = if domains_to_recover.is_empty() {
+                    Ok(())
+                } else {
+                    recover_domains(writer.as_mut(), &domains_to_recover).await
+                };
 
-            if dmp.failed_placement().is_empty() {
-                info!("Finished planning recovery with all domains placed");
-            } else {
-                info!(
-                    num_unplaced_domains = dmp.failed_placement().len(),
-                    "Finished planning recovery with some domains unplaced"
-                );
-            }
+                match result {
+                    Ok(()) => return dataflow_state_handle.commit(writer, &authority).await,
+                    Err(error) if attempt == MAX_DOMAIN_RECOVERY_ATTEMPTS => {
+                        error!(%error, attempts = attempt, "Domain recovery exhausted retries");
+                        return Err(ReadySetError::Context {
+                            context: format!("domain recovery failed after {attempt} attempts"),
+                            error: Box::new(error),
+                        });
+                    }
+                    Err(error) => {
+                        antithesis_sdk::assert_reachable!(
+                            "domain recovery retried after a failed attempt"
+                        );
+                        warn!(%error, attempt, "Domain recovery failed, retrying");
+                    }
+                }
 
-            // 4. Apply the plan under the same lock, so a migration can't change the graph under it.
-            if let Err(error) = dmp.apply(writer.as_mut()).await {
-                error!(%error, "Error applying domain migration plan");
-                Err(error)
-            } else {
+                *writer.as_mut() = unplaced;
                 dataflow_state_handle.commit(writer, &authority).await?;
-                Ok(())
+                let delay = DOMAIN_RECOVERY_RETRY_DELAY * 2u32.pow(attempt - 1);
+                sleep(delay.min(DOMAIN_RECOVERY_MAX_RETRY_DELAY)).await;
+                writer = dataflow_state_handle.write().await;
+                attempt += 1;
             }
         })
         .await;
@@ -1445,6 +1469,50 @@ impl Leader {
             write_watermark,
         }
     }
+}
+
+/// Plan and apply the recovery of `domains`. If a request fails, stop the domains the plan placed,
+/// so that the caller can retry from the state before the plan.
+async fn recover_domains(ds: &mut DfState, domains: &HashSet<DomainIndex>) -> ReadySetResult<()> {
+    let domain_nodes: HashMap<_, HashSet<_>> = domains
+        .iter()
+        .filter_map(|d| {
+            ds.domain_nodes
+                .get(d)
+                .map(|nm| (*d, nm.values().copied().collect()))
+        })
+        .collect();
+    let dmp = ds.plan_recovery(&domain_nodes).await?;
+    if dmp.failed_placement().is_empty() {
+        info!("Finished planning recovery with all domains placed");
+    } else {
+        info!(
+            num_unplaced_domains = dmp.failed_placement().len(),
+            "Finished planning recovery with some domains unplaced"
+        );
+    }
+
+    let placed_before = placed_domains(ds);
+    let Err(error) = dmp.apply(ds).await else {
+        return Ok(());
+    };
+
+    warn!(%error, "Recovery plan failed, stopping the domains it placed");
+    let placed = placed_domains(ds);
+    for &domain in placed.difference(&placed_before) {
+        if let Err(kill_error) = ds.kill_domains([domain]).await {
+            warn!(%kill_error, %domain, "Could not stop a domain placed by a failed recovery plan");
+        }
+    }
+    Err(error)
+}
+
+fn placed_domains(ds: &DfState) -> HashSet<DomainIndex> {
+    ds.domains
+        .iter()
+        .filter(|(_, dh)| dh.is_placed())
+        .map(|(di, _)| *di)
+        .collect()
 }
 
 /// Count a failed attempt against `server`. When that moves replication to the next server, log

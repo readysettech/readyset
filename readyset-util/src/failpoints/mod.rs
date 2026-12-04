@@ -124,6 +124,9 @@ pub const POSTGRES_MIN_PERSISTED_RPC: &str = "postgres-min-persisted-rpc";
 /// (REA-6688).
 pub const FULL_REPLAY_POST_SNAPSHOT: &str = "full-replay-post-snapshot";
 
-/// Controller domain recovery, before it plans, while it holds the dataflow state lock. Tests hold
-/// recovery here so that a migration waits for it.
+/// Controller domain recovery, before it plans an attempt, while it holds the dataflow state
+/// lock. Tests hold recovery here so that a migration waits for it.
 pub const DOMAIN_RECOVERY_PLAN: &str = "domain-recovery-plan";
+
+/// Recovery plan application, after placing its domains and before sending their requests.
+pub const RECOVERY_PLAN_APPLY: &str = "recovery-plan-apply";

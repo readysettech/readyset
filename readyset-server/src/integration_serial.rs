@@ -378,6 +378,15 @@ mod domain_recovery {
                 .unwrap();
             rt.block_on(ddl_waits_for_domain_recovery_impl());
         }
+
+        #[test]
+        fn ddl_between_recovery_attempts() {
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(ddl_between_recovery_attempts_impl());
+        }
     }
 
     /// Starts a server with caches `q` and `r` over table `t`, which holds one row.
@@ -471,6 +480,20 @@ mod domain_recovery {
     async fn ddl_waits_for_domain_recovery_impl() {
         let (mut g, shutdown_tx, mut t) =
             start_with_two_caches("ddl_waits_for_domain_recovery").await;
+        run_ddl_during_recovery(&g, &mut t)
+            .await
+            .await
+            .unwrap()
+            .unwrap();
+        assert_caches_serve_new_writes(&mut g).await;
+        shutdown_tx.shutdown().await;
+    }
+
+    async fn ddl_between_recovery_attempts_impl() {
+        let (mut g, shutdown_tx, mut t) =
+            start_with_two_caches("ddl_between_recovery_attempts").await;
+        // Fail the first attempt, so that the DDL runs before the second one.
+        fail::cfg(failpoints::RECOVERY_PLAN_APPLY, "1*return").unwrap();
         run_ddl_during_recovery(&g, &mut t)
             .await
             .await

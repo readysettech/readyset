@@ -38,10 +38,13 @@ use dataflow::node::Column;
 use dataflow::prelude::*;
 use dataflow::{node, DomainRequest, ReaderProcessing};
 use dataflow_state::IndexBuildStatus;
+use failpoint_macros::set_failpoint;
 use metrics::{counter, histogram};
 use readyset_client::{KeyColumnIdx, ViewPlaceholder};
 use readyset_data::{DfType, Dialect};
 use readyset_sql::ast::Relation;
+#[cfg(feature = "failure_injection")]
+use readyset_util::failpoints;
 use tokio::time::sleep;
 use tokio_retry::strategy::ExponentialBackoff;
 use tracing::{debug, debug_span, error, info, info_span, trace};
@@ -405,6 +408,11 @@ impl DomainMigrationPlan {
             }
         }
 
+        if self.mode.is_recover() {
+            set_failpoint!(failpoints::RECOVERY_PLAN_APPLY, |_| Err(internal_err!(
+                "recovery plan apply failpoint"
+            )));
+        }
         // Send all the stored requests to the domain.
         // If a request returned a follow-up request, then we prioritize sending that one,
         // and we wait a bit, since follow-up requests are meant to poll domains for base table
