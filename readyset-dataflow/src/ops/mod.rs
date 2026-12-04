@@ -280,7 +280,7 @@ pub mod test {
     use crate::processing::LookupIndex;
     use crate::utils::make_columns;
 
-    pub(super) struct MockGraph {
+    pub(crate) struct MockGraph {
         graph: Graph,
         source: NodeIndex,
         nut: Option<IndexPair>, // node under test

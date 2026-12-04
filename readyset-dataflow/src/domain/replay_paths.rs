@@ -349,23 +349,21 @@ impl ReplayPaths {
                     .find(|segment| segment.node == node.local_addr())
                     .and_then(|segment| segment.partial_index.as_ref())
                     .and_then(|index| {
-                        // we need to find the *input* column that produces that output.
+                        // we need to find the *input* columns that produce that output.
                         //
-                        // if one of the columns for this replay path's keys does not
-                        // resolve into the ancestor we got the update from, we don't need
-                        // to issue an eviction for that path. this is because we *missed*
-                        // on the join column in the other side, so we *know* it can't have
-                        // forwarded anything related to the write we're now handling.
-                        index
-                            .columns
-                            .iter()
-                            .map(|&k| {
-                                node.parent_columns(k)
-                                    .into_iter()
-                                    .find(|&(ni, _)| ni == from)
-                                    .and_then(|k| k.1)
-                            })
-                            .collect::<Option<Vec<_>>>()
+                        // the key resolves as a whole, as it did when the path was planned, so
+                        // a join column goes with the rest of the key to the parent the path's
+                        // replays go through. if that parent is not the ancestor we got the
+                        // update from, we don't need to issue an eviction for that path: its
+                        // replays never went through that side, so the miss there cannot have
+                        // dropped anything the path's downstream keys hold.
+                        match node.column_source(&index.columns) {
+                            ColumnSource::ExactCopy(ColumnRef {
+                                node: parent,
+                                columns,
+                            }) if parent == from => Some(columns),
+                            _ => None,
+                        }
                     })
                     .map(move |k| (tag, k))
             })
@@ -477,6 +475,65 @@ impl<'a> IntoIterator for &'a ReplayPaths {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ops;
+    use crate::ops::Side;
+    use crate::ops::join::{Join, JoinType};
+
+    /// A replay path that fills `columns` of `node` and ends there.
+    fn path_filling(tag: u32, node: LocalNodeIndex, columns: Vec<usize>) -> ReplayPathSpec {
+        ReplayPathSpec {
+            tag: Tag::new(tag),
+            source: Some(LocalNodeIndex::make(0)),
+            source_index: Some(Index::hash_map(columns.clone())),
+            path: vec1![ReplayPathSegment {
+                node,
+                force_tag_to: None,
+                partial_index: Some(Index::hash_map(columns.clone())),
+                is_target: true
+            }],
+            notify_done: false,
+            trigger: TriggerEndpoint::Local(Index::hash_map(columns)),
+            constants: None,
+        }
+    }
+
+    /// A key resolves into the parent its replays go to, so only writes and evictions from that
+    /// parent reach it. The join emits its join column from the left.
+    #[test]
+    fn paths_through_a_join_resolve_a_key_into_the_parent_its_replays_go_to() {
+        let mut g = ops::test::MockGraph::new();
+        let l = g.add_base("left", &["l0", "l1"]);
+        let r = g.add_base("right", &["r0", "r1", "r2"]);
+        let join = Join::new(
+            l.as_global(),
+            r.as_global(),
+            JoinType::Inner,
+            vec![(1, 2)],
+            vec![(Side::Left, 1), (Side::Right, 1)],
+            false,
+            None,
+        );
+        g.set_op("join", &["j0", "j1"], join, false);
+        let node = g.node();
+        let mut paths = ReplayPaths::default();
+        // The join column beside a column only the right has: replays go to the right.
+        paths
+            .insert(path_filling(1, node.local_addr(), vec![1, 0]))
+            .unwrap();
+        // The join column alone: replays go to the left, which emits it.
+        paths
+            .insert(path_filling(2, node.local_addr(), vec![0]))
+            .unwrap();
+
+        assert_eq!(
+            paths.paths_through(&node, r.as_global()),
+            vec![(Tag::new(1), vec![1, 2])]
+        );
+        assert_eq!(
+            paths.paths_through(&node, l.as_global()),
+            vec![(Tag::new(2), vec![1])]
+        );
+    }
 
     #[test]
     fn insert_then_resolve_single_path() {
