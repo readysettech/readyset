@@ -92,6 +92,8 @@ pub struct DomainHandle {
     /// Can be used to send an abort signal to the domain
     /// aborts automatically when dropped
     abort: oneshot::Sender<()>,
+    /// Distinguishes this instance from earlier instances of the same domain.
+    generation: u64,
 }
 
 /// Long-lived struct for tracking the currently allocated heap memory used by the current process
@@ -119,18 +121,17 @@ impl MemoryTracker {
     }
 }
 
-/// A future for a finished domain. Awaiting this future returns a tuple containing the result of
-/// the domain running and the domain's [`DomainIndex`]
+/// A future for a finished domain instance.
 #[pin_project]
-struct FinishedDomain(#[pin] JoinHandle<ReadySetResult<()>>, DomainIndex);
+struct FinishedDomain(#[pin] JoinHandle<ReadySetResult<()>>, DomainIndex, u64);
 
 impl Future for FinishedDomain {
-    type Output = (Result<ReadySetResult<()>, JoinError>, DomainIndex);
+    type Output = (Result<ReadySetResult<()>, JoinError>, DomainIndex, u64);
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.project();
         let res = ready!(this.0.poll(cx));
-        Poll::Ready((res, *this.1))
+        Poll::Ready((res, *this.1, *this.2))
     }
 }
 
@@ -164,10 +165,9 @@ pub struct Worker {
     domain_bind: IpAddr,
     /// The IP address to expose to other domains for domain<->domain traffic.
     domain_external: IpAddr,
-    /// Reports domain-task exits to the controller (covers both controller-initiated
-    /// teardown and unexpected death). The receiver lives in a dedicated controller-side
-    /// task; `UnboundedSender::send` is synchronous and non-blocking, which is what
-    /// prevents the historical worker↔controller loopback deadlock.
+    /// Reports exits of the current domain instances to a dedicated controller-side task.
+    /// `UnboundedSender::send` never blocks, which keeps the worker from deadlocking with the
+    /// controller.
     domain_exited_tx: UnboundedSender<DomainIndex>,
     /// A store of the current state size of each domain, used for eviction purposes.
     state_sizes: Arc<Mutex<HashMap<DomainIndex, Arc<StateSizes>>>>,
@@ -175,6 +175,8 @@ pub struct Worker {
     readers: Readers,
     /// Handles to domains currently being run by this worker.
     domains: HashMap<DomainIndex, DomainHandle>,
+    /// The generation of the next domain instance this worker runs.
+    next_generation: u64,
     /// Run unqueries after a reader eviction.
     unquery: bool,
     memory: MemoryTracker,
@@ -220,6 +222,7 @@ impl Worker {
             memory: MemoryTracker::new()?,
             state_sizes: Default::default(),
             domains: Default::default(),
+            next_generation: 0,
             is_evicting: Default::default(),
             domain_wait_queue: Default::default(),
             barriers: Default::default(),
@@ -282,10 +285,19 @@ impl Worker {
         self.state_sizes.lock().await.clear();
         self.coord.clear();
         self.domains.clear();
-        while let Some((result, domain)) = self.domain_wait_queue.next().await {
+        while let Some((result, domain, _)) = self.domain_wait_queue.next().await {
             log_domain_result(domain, &result)
         }
         Ok(())
+    }
+
+    /// Shut down an old instance before a new instance of the same domain opens its state.
+    async fn retire_stale_instance(&mut self, domain: DomainIndex) {
+        if self.domains.contains_key(&domain) {
+            if let Err(error) = self.kill_domains_impl(Vec1::new(domain)).await {
+                warn!(%domain, %error, "Could not cleanly shut down the replaced domain instance");
+            }
+        }
     }
 
     async fn run_domain_impl(&mut self, builder: DomainBuilder) -> ReadySetResult<()> {
@@ -293,6 +305,7 @@ impl Worker {
         let span = info_span!("domain", address = %domain);
         span.in_scope(|| debug!("received domain to run"));
 
+        self.retire_stale_instance(domain).await;
         let bind_on = self.domain_bind;
         let listener = tokio::net::TcpListener::bind(&SocketAddr::new(bind_on, 0))
             .map_err(|e| internal_err!("failed to bind domain {} on {}: {}", domain, bind_on, e))
@@ -368,12 +381,31 @@ impl Worker {
                 runtime.shutdown_background();
             })?;
 
-        self.domains.insert(domain, DomainHandle { req_tx, abort });
-
-        self.domain_wait_queue.push(FinishedDomain(jh, domain));
+        self.register_domain(domain, req_tx, abort, jh);
 
         span.in_scope(|| debug!(%bind_actual, %bind_external, "domain booted"));
         Ok(())
+    }
+
+    fn register_domain(
+        &mut self,
+        domain: DomainIndex,
+        req_tx: Sender<WrappedDomainRequest>,
+        abort: oneshot::Sender<()>,
+        task: JoinHandle<ReadySetResult<()>>,
+    ) {
+        let generation = self.next_generation;
+        self.next_generation += 1;
+        self.domains.insert(
+            domain,
+            DomainHandle {
+                req_tx,
+                abort,
+                generation,
+            },
+        );
+        self.domain_wait_queue
+            .push(FinishedDomain(task, domain, generation));
     }
 
     async fn kill_domains_impl(&mut self, domains: Vec1<DomainIndex>) -> ReadySetResult<()> {
@@ -441,23 +473,21 @@ impl Worker {
         }
     }
 
-    /// Notify the controller that the domain-task at `addr` has exited (skipping cancellation,
-    /// which we treat as intentional teardown via `JoinHandle::abort`).
-    ///
-    /// `UnboundedSender::send` is synchronous and non-blocking — it does not yield in a way
-    /// that the `select!` could cancel — which is the property that prevents this path from
-    /// re-deadlocking against the controller's main loop. If the receiver is gone (consumer
-    /// task exited unexpectedly, or controller shutting down) the message is logged and
-    /// dropped; the consumer-task supervisor on the controller side will surface a panic via
-    /// `background_task_failed`.
+    /// Report the exit of the current instance of `addr` and forget it. The worker ignores exits
+    /// of instances that were killed or replaced, so they can't make the controller rebuild the
+    /// current instance.
     fn notify_domain_exited(
-        &self,
+        &mut self,
         addr: DomainIndex,
+        generation: u64,
         result: &Result<ReadySetResult<()>, JoinError>,
     ) {
         log_domain_result(addr, result);
-        if matches!(result, Err(e) if e.is_cancelled()) {
-            return;
+        match self.domains.entry(addr) {
+            Occupied(current) if current.get().generation == generation => {
+                current.remove();
+            }
+            _ => return,
         }
         if let Err(error) = self.domain_exited_tx.send(addr) {
             warn!(%error, %addr, "domain-exited channel closed; not notifying controller");
@@ -497,8 +527,8 @@ impl Worker {
                 _ = self.evict_interval.tick() => {
                     self.evict_tick();
                 }
-                Some((result, domain)) = self.domain_wait_queue.next() => {
-                    self.notify_domain_exited(domain, &result);
+                Some((result, domain, generation)) = self.domain_wait_queue.next() => {
+                    self.notify_domain_exited(domain, generation, &result);
                 }
             }
         }
@@ -789,7 +819,7 @@ impl Drop for Worker {
             .name("Worker Drop".to_string())
             .spawn_wrapper(move || {
                 rt.block_on(async move {
-                    while let Some((handle, domain)) = domain_wait_queue.next().await {
+                    while let Some((handle, domain, _)) = domain_wait_queue.next().await {
                         match handle {
                             Ok(Err(e)) => {
                                 error!(domain = %domain, err = %e, "domain failed during drop")
@@ -990,6 +1020,7 @@ mod test {
     use std::net::Ipv4Addr;
 
     use futures::future::FutureExt;
+    use tokio::sync::mpsc::error::TryRecvError;
     use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver};
 
     use super::*;
@@ -1099,5 +1130,24 @@ mod test {
         let bm = BarrierManager::default();
         let b = bm.create(1).await;
         assert!(b.await.is_err());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn reports_only_the_current_instance_exit() {
+        let (mut worker, mut exited) = worker();
+        let domain = DomainIndex::new(7);
+        let mut run_instance = || {
+            let (req_tx, _) = tokio::sync::mpsc::channel(1);
+            let (abort, _) = oneshot::channel();
+            worker.register_domain(domain, req_tx, abort, tokio::spawn(async { Ok(()) }));
+            worker.domains[&domain].generation
+        };
+        let replaced = run_instance();
+        let current = run_instance();
+
+        worker.notify_domain_exited(domain, replaced, &Ok(Ok(())));
+        assert_eq!(exited.try_recv(), Err(TryRecvError::Empty));
+        worker.notify_domain_exited(domain, current, &Ok(Ok(())));
+        assert_eq!(exited.try_recv(), Ok(domain));
     }
 }

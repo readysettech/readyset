@@ -1310,12 +1310,6 @@ impl Leader {
     }
 
     pub(super) async fn handle_failed_domain(&self, addr: DomainIndex) -> ReadySetResult<()> {
-        // It's important that this happens in the background not just for parallelism /
-        // performance, but because the worker thread blocks on this RPC completing before it can
-        // accept any additional domain requests from us - both the "run this domain" request that
-        // gets sent by the eventual recovery, and other domain requests which might already be
-        // holding on to a lock of the dataflow state handle (eg as part of a migration)
-
         let dataflow_state_handle = Arc::clone(&self.dataflow_state_handle);
         let authority = Arc::clone(&self.authority);
         self.spawn_background_task(async move {

@@ -1645,8 +1645,8 @@ impl Controller {
 }
 
 /// Drains worker-reported domain-exit notifications and forwards each one to
-/// [`Leader::handle_failed_domain`] (which distinguishes intentional teardown from
-/// unexpected death by consulting its own state).
+/// [`Leader::handle_failed_domain`]. Workers report only exits of the domain instances they still
+/// run, so a domain the controller killed or replaced never reaches it.
 ///
 /// Runs in its own task so it is never starved by long-running work in the controller's main
 /// `select!` loop (notably `maybe_recreate_caches`, which performs multiple migrations
