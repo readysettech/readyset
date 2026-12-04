@@ -5,7 +5,6 @@ use std::str;
 
 use derive_more::From;
 use futures::TryStreamExt;
-use mysql::PoolConstraints;
 use mysql::prelude::AsQuery;
 use mysql_async::consts::ColumnFlags;
 use mysql_async::prelude::Queryable;
@@ -450,51 +449,6 @@ impl QueryableConnection for DatabaseConnectionPool {
         P::IntoIter: ExactSizeIterator,
     {
         self.get_conn().await?.query_typed(query, params).await
-    }
-}
-
-/// A builder for a connection pool to either a MySQL or PostgreSQL database.
-///
-/// Construct a [`DatabaseConnectionPoolBuilder`] using [`DatabaseURL::pool_builder`][].
-///
-/// Note that only the configuration methods that we've needed so far have been added to this type -
-/// in the future, we'll almost definitely want to allow configuring more than just
-/// [`max_connections`].
-///
-/// [`DatabaseURL::pool_builder`]: crate::DatabaseURL::pool_builder
-#[allow(clippy::large_enum_variant)]
-pub enum DatabaseConnectionPoolBuilder {
-    MySQL(mysql_async::OptsBuilder, mysql_async::PoolOpts),
-    PostgreSQL(deadpool_postgres::PoolBuilder),
-}
-
-impl DatabaseConnectionPoolBuilder {
-    /// Build a [`DatabaseConnectionPool`] from this builder
-    pub fn build(self) -> Result<DatabaseConnectionPool, DatabaseError> {
-        match self {
-            DatabaseConnectionPoolBuilder::MySQL(opts, pool_opts) => {
-                Ok(DatabaseConnectionPool::MySQL(mysql_async::Pool::new(
-                    opts.pool_opts(Some(pool_opts)),
-                )))
-            }
-            DatabaseConnectionPoolBuilder::PostgreSQL(ps) => {
-                Ok(DatabaseConnectionPool::PostgreSQL(ps.build()?))
-            }
-        }
-    }
-
-    /// Configure the maximum number of connections that will be created for the pool
-    pub fn max_connections(self, max_connections: usize) -> Self {
-        match self {
-            DatabaseConnectionPoolBuilder::MySQL(opts, po) => {
-                let constraints =
-                    PoolConstraints::new(po.constraints().min(), max_connections).unwrap();
-                DatabaseConnectionPoolBuilder::MySQL(opts, po.with_constraints(constraints))
-            }
-            DatabaseConnectionPoolBuilder::PostgreSQL(builder) => {
-                DatabaseConnectionPoolBuilder::PostgreSQL(builder.max_size(max_connections))
-            }
-        }
     }
 }
 

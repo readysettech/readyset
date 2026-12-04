@@ -28,6 +28,7 @@ mysql_async = { workspace = true }
 native-tls = { workspace = true }
 pem = { workspace = true }
 postgres-native-tls = { workspace = true }
+readyset-tls = { path = "../readyset-tls" }
 
 rmcp = { version = "3.9", features = ["server", "transport-io"] }
 schemars = "1"

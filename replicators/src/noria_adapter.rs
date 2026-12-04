@@ -11,13 +11,12 @@ use futures::FutureExt;
 use metrics::{counter, histogram};
 use mysql::prelude::Queryable;
 use mysql::{OptsBuilder, PoolConstraints, PoolOpts};
-use native_tls::Certificate;
-use postgres_native_tls::MakeTlsConnector;
 use postgres_protocol::escape::escape_literal;
 use sha2::{Digest, Sha256};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 use tokio::sync::Semaphore;
 use tokio_postgres::error::SqlState;
+use tokio_postgres_rustls::MakeRustlsConnect;
 use tracing::{debug, error, info, info_span, trace, warn, Instrument};
 use {mysql_async as mysql, tokio_postgres as pgsql};
 
@@ -32,7 +31,7 @@ use readyset_sql::ast::{NonReplicatedRelation, NotReplicatedReason, Relation, Sq
 use readyset_sql::DialectDisplay;
 use readyset_sql_parsing::ParsingPreset;
 use readyset_telemetry_reporter::{TelemetryBuilder, TelemetryEvent, TelemetrySender};
-use readyset_tls::{get_mysql_tls_config, get_tls_connector};
+use readyset_tls::{get_mysql_tls_config, get_tls_client_config};
 #[cfg(feature = "failure_injection")]
 use readyset_util::failpoints;
 use readyset_util::{retry_with_exponential_backoff, select};
@@ -160,7 +159,7 @@ pub async fn cleanup_catalog(
     options.set_replication_database();
 
     let verification = config.server_cert_verification().await?;
-    let tls = MakeTlsConnector::new(get_tls_connector(&verification)?);
+    let tls = MakeRustlsConnect::new(get_tls_client_config(&verification)?);
 
     let (mut client, connection) = match options.connect(tls).await {
         Ok(connected) => connected,
@@ -321,21 +320,9 @@ impl<'a> NoriaAdapter<'a> {
                 }
                 DatabaseURL::PostgreSQL(options) => {
                     let noria = noria.clone();
-                    let connector = {
-                        let mut builder = native_tls::TlsConnector::builder();
-                        postgres_native_tls::set_postgresql_alpn(&mut builder);
-                        if config.disable_upstream_ssl_verification {
-                            builder.danger_accept_invalid_certs(true);
-                        }
-                        if let Some(certs) = config.get_root_certs().await? {
-                            for cert in &certs {
-                                builder
-                                    .add_root_certificate(Certificate::from_der(cert.contents())?);
-                            }
-                        }
-                        builder.build().unwrap() // Never returns an error
-                    };
-                    let tls_connector = postgres_native_tls::MakeTlsConnector::new(connector);
+                    let verification = config.server_cert_verification().await?;
+                    let tls_connector =
+                        MakeRustlsConnect::new(get_tls_client_config(&verification)?);
                     let pool = pg_pool(
                         options.clone(),
                         config.replication_pool_size,
@@ -452,12 +439,11 @@ impl<'a> NoriaAdapter<'a> {
             mysql_options.ip_or_hostname(),
             mysql_options.tcp_port()
         );
-        let mut mysql_opts_builder = OptsBuilder::from_opts(mysql_options).prefer_socket(false);
-
-        let ssl_opts = get_mysql_tls_config(&config.server_cert_verification().await?);
-        if let Some(ssl_opts) = ssl_opts {
-            mysql_opts_builder = mysql_opts_builder.ssl_opts(ssl_opts);
-        }
+        let verification = config.server_cert_verification().await?;
+        let ssl_opts = get_mysql_tls_config(mysql_options.ssl_opts(), &verification)?;
+        let mysql_opts_builder = OptsBuilder::from_opts(mysql_options)
+            .prefer_socket(false)
+            .ssl_opts(ssl_opts);
 
         // Load the replication offset for all tables and the schema from ReadySet
         // Retry a few times to give domains a chance to spin up--if we fail at all attempts, we
@@ -778,7 +764,7 @@ impl<'a> NoriaAdapter<'a> {
         resnapshot: bool,
         mut full_resnapshot: bool,
         telemetry_sender: &TelemetrySender,
-        tls_connector: MakeTlsConnector,
+        tls_connector: MakeRustlsConnect,
         pool: deadpool_postgres::Pool,
         repl_slot_name: String,
         enable_statement_logging: bool,
@@ -1898,7 +1884,7 @@ impl<'a> NoriaAdapter<'a> {
 pub async fn pg_pool(
     config: pgsql::Config,
     pool_size: usize,
-    tls: MakeTlsConnector,
+    tls: MakeRustlsConnect,
 ) -> Result<deadpool_postgres::Pool, deadpool_postgres::BuildError> {
     let mgr_config = ManagerConfig {
         recycling_method: RecyclingMethod::Verified,

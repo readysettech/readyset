@@ -9,9 +9,11 @@ description = "TLS configuration for Readyset's connections to and from MySQL an
 
 [dependencies]
 mysql_async = { workspace = true }
-native-tls = { workspace = true }
 pem = { workspace = true }
-postgres-native-tls = { workspace = true }
+rustls = { workspace = true }
+rustls-native-certs = { workspace = true }
+tracing = { workspace = true }
+x509-cert = { workspace = true }
 
 [lints]
 workspace = true

@@ -29,10 +29,8 @@ itoa = { workspace = true }
 metrics = { workspace = true }
 mysql_async = { workspace = true }
 mysql_common = { workspace = true, features = ["binlog"] }
-native-tls = { workspace = true }
 parking_lot = { workspace = true }
 pem = { workspace = true }
-postgres-native-tls = { workspace = true }
 postgres-protocol = { workspace = true }
 postgres-types = { workspace = true, features = [
     "with-chrono-0_4",
@@ -48,6 +46,7 @@ tokio-postgres = { workspace = true, features = [
     "with-chrono-0_4",
     "with-serde_json-1",
 ] }
+tokio-postgres-rustls = { workspace = true }
 tracing = { workspace = true, features = ["release_max_level_debug"] }
 tracing-futures = { workspace = true }
 database-utils = { path = "../database-utils" }
@@ -72,6 +71,8 @@ uuid = { workspace = true, features = ["v4", "serde"] }
 [dev-dependencies]
 criterion = { workspace = true }
 bincode = { workspace = true }
+native-tls = { workspace = true }
+postgres-native-tls = { workspace = true }
 pretty_assertions = { workspace = true }
 proptest = { workspace = true }
 proptest-stateful = { path = "../proptest-stateful" }

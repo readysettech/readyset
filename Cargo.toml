@@ -90,7 +90,7 @@ resolver = "2"
 
 # versions are overridden by [patch.crates-io] above
 moka = { version = "*", features = ["future"] }
-mysql_async = { version = "*", features = ["native-tls-tls"] }
+mysql_async = { version = "*", features = ["rustls-tls"] }
 mysql_common = "*"
 postgres = "*"
 postgres-protocol = "*"
@@ -238,6 +238,8 @@ rocksdb = { version = "0.24.0", default-features = false, features = [
     "jemalloc",
     "multi-threaded-cf",
 ] }
+rustls = "0.23.46"
+rustls-native-certs = "0.8.3"
 rusty-fork = "0.3.0"
 rustix = { version = "1", features = ["time"] }
 rustyline = "18.0"
@@ -280,6 +282,7 @@ tikv-jemallocator = "0.6"
 timekeeper = { version = "0.3.2", default-features = false }
 tokio = { version = "1.44", features = ["full"] }
 tokio-native-tls = "0.3.1"
+tokio-postgres-rustls = "0.14.0"
 tokio-retry = "0.3"
 tokio-stream = { version = "0.1.15", features = ["sync"] }
 tokio-test = { version = "0.4.4" }
@@ -301,6 +304,7 @@ uuid = "1.23"
 vec1 = "1.12.0"
 vec_map = "0.8.2"
 walkdir = "2.5.0"
+x509-cert = { version = "0.2.5", default-features = false, features = ["std"] }
 xxhash-rust = { version = "0.8.10", features = ["xxh3"] }
 yore = "2.1.1"
 

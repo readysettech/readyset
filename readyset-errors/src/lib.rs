@@ -708,6 +708,10 @@ pub enum ReadySetError {
 
     #[error("Readyset schema error: {0}")]
     ReadysetSchemaError(String),
+
+    /// Error from TLS.
+    #[error("TLS error: {0}")]
+    TlsError(String),
 }
 
 impl ReadySetError {
@@ -1281,6 +1285,7 @@ impl_from_to_string!(reqwest::Error, HttpError);
 impl_from_to_string!(readyset_decimal::ReadysetDecimalError, DecimalError);
 impl_from_to_string!(readyset_sql::AstConversionError, AstConversionError);
 impl_from_to_string!(pem::PemError, PemError);
+impl_from_to_string!(rustls::Error, TlsError);
 
 impl From<Size0Error> for ReadySetError {
     fn from(_: Size0Error) -> Self {

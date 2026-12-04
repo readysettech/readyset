@@ -14,7 +14,7 @@ pub enum DatabaseError {
     MySQL(#[from] mysql::Error),
 
     #[error(transparent)]
-    NativeTls(#[from] native_tls::Error),
+    Tls(#[from] rustls::Error),
 
     #[error(transparent)]
     DeadpoolPool(#[from] deadpool_postgres::PoolError),
@@ -137,7 +137,7 @@ impl DatabaseError {
             Self::DeadpoolPool(deadpool_postgres::PoolError::Backend(e)) => {
                 UpstreamFailure::from_postgres(e)
             }
-            Self::NativeTls(_)
+            Self::Tls(_)
             | Self::DeadpoolPool(_)
             | Self::UpstreamConnectionNone
             | Self::UpstreamQueryTimeout

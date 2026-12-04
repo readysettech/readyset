@@ -26,9 +26,8 @@ futures = { workspace = true }
 itertools = { workspace = true }
 lazy_static = { workspace = true }
 metrics = { workspace = true }
-native-tls = { workspace = true }
-postgres-native-tls = { workspace = true }
 postgres-types = { workspace = true, features = ["derive"] }
+rustls = { workspace = true }
 serde_json = { workspace = true, features = ["arbitrary_precision"] }
 tempfile = { workspace = true }
 thiserror = { workspace = true }
@@ -40,6 +39,7 @@ tokio-postgres = { workspace = true, features = [
     "with-serde_json-1",
     "with-bit-vec-0_9",
 ] }
+tokio-postgres-rustls = { workspace = true }
 tracing = { workspace = true, features = ["release_max_level_debug"] }
 tracing-futures = { workspace = true }
 uuid = { workspace = true }

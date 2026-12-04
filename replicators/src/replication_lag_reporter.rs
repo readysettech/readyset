@@ -20,6 +20,7 @@ use replication_offset::mysql::MySqlPosition;
 use replication_offset::mysql_gtid::GtidSet;
 use replication_offset::postgres::{Lsn, PostgresPosition};
 use replication_offset::ReplicationOffset;
+use tokio_postgres_rustls::MakeRustlsConnect;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 use uuid::Uuid;
@@ -158,7 +159,7 @@ fn heartbeat_setup_timeout() -> Duration {
 pub enum UpstreamLagConfig {
     Postgres {
         config: Box<tokio_postgres::Config>,
-        tls: postgres_native_tls::MakeTlsConnector,
+        tls: MakeRustlsConnect,
         heartbeat: bool,
     },
     MysqlFile {
@@ -573,7 +574,7 @@ async fn poll_lag(
 
 async fn poll_postgres_lag(
     config: &tokio_postgres::Config,
-    tls: &postgres_native_tls::MakeTlsConnector,
+    tls: &MakeRustlsConnect,
     replicator_offset: &ReplicationOffset,
     persisted_offset: &ReplicationOffset,
     heartbeat_active: bool,
@@ -806,15 +807,15 @@ async fn query_binlog_file_sizes(
 mod tests {
     use std::time::Duration;
 
-    use postgres_native_tls::MakeTlsConnector;
+    use readyset_tls::{get_tls_client_config, ServerCertVerification};
 
     use super::*;
 
     fn pg_config() -> UpstreamLagConfig {
-        let connector = native_tls::TlsConnector::builder().build().unwrap();
+        let tls_config = get_tls_client_config(&ServerCertVerification::Default).unwrap();
         UpstreamLagConfig::Postgres {
             config: Box::new(tokio_postgres::Config::new()),
-            tls: MakeTlsConnector::new(connector),
+            tls: MakeRustlsConnect::new(tls_config),
             heartbeat: false,
         }
     }

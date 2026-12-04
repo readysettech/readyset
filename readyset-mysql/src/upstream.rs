@@ -469,18 +469,15 @@ impl MySqlUpstream {
             .preferred_upstream_server()
             .ok_or(ReadySetError::InvalidUpstreamDatabase)?;
 
-        let mut builder = {
-            let opts = Opts::from_url(server.raw_url())
-                .map_err(|e: UrlError| Error::MySql(mysql_async::Error::Url(e)))?;
-            OptsBuilder::from_opts(opts)
-                .stmt_cache_size(0)
-                .prefer_socket(false)
-        };
-
-        let ssl_opts = get_mysql_tls_config(&upstream_config.server_cert_verification().await?);
-        if let Some(ssl_opts) = ssl_opts {
-            builder = builder.ssl_opts(ssl_opts);
-        }
+        let opts = Opts::from_url(server.raw_url())
+            .map_err(|e: UrlError| Error::MySql(mysql_async::Error::Url(e)))?;
+        let verification = upstream_config.server_cert_verification().await?;
+        let ssl_opts =
+            get_mysql_tls_config(opts.ssl_opts(), &verification).map_err(ReadySetError::from)?;
+        let mut builder = OptsBuilder::from_opts(opts)
+            .stmt_cache_size(0)
+            .prefer_socket(false)
+            .ssl_opts(ssl_opts);
 
         if let Some(database) = database {
             builder = builder.db_name(Some(database));

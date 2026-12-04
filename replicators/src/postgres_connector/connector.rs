@@ -9,7 +9,6 @@ use failpoint_macros::set_failpoint;
 use futures::FutureExt;
 use metrics::histogram;
 use pgsql::SimpleQueryMessage;
-use postgres_native_tls::MakeTlsConnector;
 use postgres_protocol::escape::escape_literal;
 use readyset_client::{PersistencePoint, ReadySetHandle, TableOperation};
 use readyset_errors::{
@@ -24,6 +23,7 @@ use replication_offset::postgres::{CommitLsn, Lsn, PostgresPosition};
 use replication_offset::ReplicationOffset;
 use tokio_postgres as pgsql;
 use tokio_postgres::error::{DbError, SqlState};
+use tokio_postgres_rustls::MakeRustlsConnect;
 use tracing::{debug, error, info, trace, warn};
 
 use super::ddl_replication::setup_ddl_replication;
@@ -283,7 +283,7 @@ impl PostgresWalConnector {
         catalog: Option<SqlIdentifier>,
         config: &UpstreamConfig,
         next_position: Option<Lsn>,
-        tls_connector: MakeTlsConnector,
+        tls_connector: MakeRustlsConnect,
         repl_slot_name: &str,
         enable_statement_logging: bool,
         full_resnapshot: bool,

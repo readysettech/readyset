@@ -10,7 +10,6 @@ use async_trait::async_trait;
 use fallible_iterator::FallibleIterator;
 use futures::{StreamExt, TryStreamExt};
 use metrics::gauge;
-use postgres_native_tls::MakeTlsConnector;
 use postgres_types::Kind;
 use tokio::task::JoinHandle;
 use tokio_postgres::error::SqlState;
@@ -20,6 +19,7 @@ use tokio_postgres::{
     SimpleQueryStream, Statement,
 };
 use tokio_postgres::{OwnedField, SimpleColumn};
+use tokio_postgres_rustls::MakeRustlsConnect;
 use tracing::{debug, info_span};
 use tracing_futures::Instrument;
 
@@ -40,7 +40,7 @@ use readyset_sql::ast::{
     SetSessionAuthorization, SetStatement, SqlIdentifier,
 };
 use readyset_sql::{Dialect, DialectDisplay};
-use readyset_tls::get_tls_connector;
+use readyset_tls::get_tls_client_config;
 use readyset_util::SizeOf;
 use readyset_util::hash::hash;
 use replication_offset::postgres::{Lsn, WRITE_MARKER_PREFIX};
@@ -501,8 +501,7 @@ impl UpstreamDatabase for PostgreSqlUpstream {
         let user = pg_config.get_user().map(|s| s.to_owned());
 
         let verification = upstream_config.server_cert_verification().await?;
-        let connector = get_tls_connector(&verification)?;
-        let tls = MakeTlsConnector::new(connector);
+        let tls = MakeRustlsConnect::new(get_tls_client_config(&verification)?);
 
         let span = info_span!(
             "Connecting to PostgreSQL upstream",

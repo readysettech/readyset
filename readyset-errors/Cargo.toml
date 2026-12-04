@@ -16,6 +16,7 @@ reqwest = { workspace = true }
 pem = { workspace = true }
 petgraph = { workspace = true, features = ["serde-1"] }
 rmp-serde = { workspace = true }
+rustls = { workspace = true }
 serde = { workspace = true, features = ["rc", "derive"] }
 serde_json = { workspace = true, features = ["arbitrary_precision"] }
 thiserror = { workspace = true }

@@ -7,17 +7,17 @@ use std::str::{self, FromStr};
 use std::time::Duration;
 
 use clap::{Parser, ValueEnum};
-use connection::DatabaseConnectionPoolBuilder;
 use derive_more::From;
 use error::DatabaseTypeParseError;
 use mysql_async::OptsBuilder;
 use pem::Pem;
 use serde::{Deserialize, Serialize};
+use tokio_postgres_rustls::MakeRustlsConnect;
 use uuid::Uuid;
 
 use readyset_errors::{ReadySetError, ReadySetResult};
 use readyset_sql::{Dialect, ast::SqlIdentifier};
-use readyset_tls::{ServerCertVerification, get_mysql_tls_config, get_tls_connector};
+use readyset_tls::{ServerCertVerification, get_mysql_tls_config, get_tls_client_config};
 use readyset_util::redacted::RedactedString;
 use {mysql_async as mysql, tokio_postgres as pgsql};
 
@@ -750,18 +750,18 @@ impl DatabaseURL {
     ) -> Result<DatabaseConnection, DatabaseError> {
         match self {
             DatabaseURL::MySQL(opts) => {
-                let opts = if let Some(ssl_opts) = get_mysql_tls_config(verification) {
-                    OptsBuilder::from_opts(opts.clone())
-                        .ssl_opts(ssl_opts)
-                        .into()
-                } else {
-                    opts.clone()
-                };
+                let opts =
+                    if let Some(ssl_opts) = get_mysql_tls_config(opts.ssl_opts(), verification)? {
+                        OptsBuilder::from_opts(opts.clone())
+                            .ssl_opts(ssl_opts)
+                            .into()
+                    } else {
+                        opts.clone()
+                    };
                 Ok(DatabaseConnection::MySQL(mysql::Conn::new(opts).await?))
             }
             DatabaseURL::PostgreSQL(config) => {
-                let connector = get_tls_connector(verification)?;
-                let tls = postgres_native_tls::MakeTlsConnector::new(connector);
+                let tls = MakeRustlsConnect::new(get_tls_client_config(verification)?);
                 let (client, connection) =
                     with_default_db_name(config.clone()).connect(tls).await?;
                 let connection_handle =
@@ -781,51 +781,6 @@ impl DatabaseURL {
         match tokio::time::timeout(timeout, self.connect(verification)).await {
             Ok(result) => result,
             Err(_) => Err(DatabaseError::ConnectTimeout(timeout)),
-        }
-    }
-
-    /// Construct a new [`DatabaseConnectionPoolBuilder`] which can be used to build a connection
-    /// pool for this database URL
-    ///
-    /// # Examples
-    ///
-    /// ```no_run
-    /// # use readyset_tls::ServerCertVerification;
-    /// # use database_utils::{DatabaseURL, DatabaseError, QueryableConnection};
-    /// # use std::str::FromStr;
-    /// # #[tokio::main]
-    /// # async fn main() -> Result<(), DatabaseError> {
-    /// let mut url = DatabaseURL::from_str("mysql://root:noria@localhost/test").unwrap();
-    /// let pool = url.pool_builder(&ServerCertVerification::Default)?.max_connections(16).build()?;
-    /// let mut conn = pool.get_conn().await?;
-    /// conn.query_drop("SHOW TABLES").await?;
-    /// # Ok(())
-    /// # }
-    /// ```
-    pub fn pool_builder(
-        self,
-        verification: &ServerCertVerification,
-    ) -> Result<DatabaseConnectionPoolBuilder, DatabaseError> {
-        match self {
-            DatabaseURL::MySQL(opts) => {
-                let mut builder = mysql_async::OptsBuilder::from_opts(opts);
-                if let Some(ssl_opts) = get_mysql_tls_config(verification) {
-                    builder = builder.ssl_opts(ssl_opts);
-                }
-                Ok(DatabaseConnectionPoolBuilder::MySQL(
-                    builder,
-                    mysql_async::PoolOpts::default(),
-                ))
-            }
-            DatabaseURL::PostgreSQL(opts) => Ok(DatabaseConnectionPoolBuilder::PostgreSQL(
-                deadpool_postgres::Pool::builder(deadpool_postgres::Manager::from_config(
-                    with_default_db_name(opts),
-                    postgres_native_tls::MakeTlsConnector::new(get_tls_connector(verification)?),
-                    deadpool_postgres::ManagerConfig {
-                        recycling_method: deadpool_postgres::RecyclingMethod::Fast,
-                    },
-                )),
-            )),
         }
     }
 
