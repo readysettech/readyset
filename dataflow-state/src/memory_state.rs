@@ -252,15 +252,17 @@ impl State for MemoryState {
         let index = self.by_tag[&tag];
         // Every copy of a removed row leaves the weak indices too, unless another strict index
         // still holds it.
+        let (key_was_present, rows) = self.state[index].mark_hole(key);
         let mut freed_bytes = 0;
-        for (row, count) in self.state[index].mark_hole(key) {
+        for (row, count) in rows {
             for _ in 0..count {
                 freed_bytes += self.handle_evicted_row(&row, index);
             }
         }
-        self.mem_size = self
-            .mem_size
-            .saturating_sub(freed_bytes + base_row_bytes_from_comparison(key));
+        if key_was_present {
+            freed_bytes += base_row_bytes_from_comparison(key);
+        }
+        self.release_evicted_bytes(freed_bytes, "mark_hole");
     }
 
     fn lookup<'a>(&'a self, columns: &[usize], key: &PointKey) -> LookupResult<'a> {
@@ -359,7 +361,7 @@ impl State for MemoryState {
             return None;
         }
 
-        self.mem_size = self.mem_size.saturating_sub(bytes_freed);
+        self.release_evicted_bytes(bytes_freed, "evict_bytes");
         Some(EvictBytesResult {
             index: self.state[state_index].index(),
             keys_evicted,
@@ -373,24 +375,22 @@ impl State for MemoryState {
         // this can happen if an upstream domain issues an eviction for a replay path that we have
         // been told about, but that has not yet been finalized.
         self.by_tag.get(&tag).cloned().map(move |state_index| {
-            let (key_was_present, rows_evicted) = self.state[state_index].evict_keys(keys);
             let mut bytes_freed = 0;
-
-            rows_evicted
-                .iter()
-                .for_each(|row| bytes_freed += self.handle_evicted_row(row, state_index));
-
-            let key_bytes = keys
-                .iter()
-                .map(base_row_bytes_from_comparison)
-                .sum::<usize>();
-
-            // If we actually evicted a key, include this to the bytes freed.
-            // This will cause downstream nodes to propagate the eviction.
-            if key_was_present {
-                bytes_freed += key_bytes;
+            for key in keys {
+                let (key_was_present, rows_evicted) =
+                    self.state[state_index].evict_keys(std::slice::from_ref(key));
+                rows_evicted
+                    .iter()
+                    .for_each(|row| bytes_freed += self.handle_evicted_row(row, state_index));
+                // A present point key frees the bytes `mark_filled` charged for it (ranges and
+                // point keys inside a range fill were charged nothing). A nonzero result makes
+                // downstream nodes propagate the eviction.
+                if key_was_present {
+                    bytes_freed += base_row_bytes_from_comparison(key);
+                }
             }
-            self.mem_size = self.mem_size.saturating_sub(bytes_freed);
+
+            self.release_evicted_bytes(bytes_freed, "evict_keys");
 
             EvictKeysResult {
                 index: self.state[state_index].index(),
@@ -412,9 +412,9 @@ impl State for MemoryState {
                     let mut bytes_freed = 0;
                     rows.iter()
                         .for_each(|row| bytes_freed += self.handle_evicted_row(row, state_index));
-                    let key_bytes = key.deep_size_of();
+                    let key_bytes = base_row_bytes(&key);
                     bytes_freed += key_bytes;
-                    self.mem_size = self.mem_size.saturating_sub(bytes_freed);
+                    self.release_evicted_bytes(bytes_freed, "evict_random");
 
                     EvictRandomResult {
                         index: self.state[state_index].index(),
@@ -582,6 +582,32 @@ impl MemoryState {
 
     /// Removes a `Row` that was evicted from `self::state` from `self::weak_indices`, and returns
     /// the number of bytes freed if the last reference to the `Row` was dropped.
+    /// Subtracts the bytes an eviction freed from the recorded size. Range fills charge no key
+    /// bytes, so the recorded size bounds the bytes freed only when every index is a hash map.
+    fn release_evicted_bytes(&mut self, bytes_freed: usize, site: &str) {
+        if self
+            .state
+            .iter()
+            .all(|s| s.index_type() == IndexType::HashMap)
+        {
+            let within = bytes_freed <= self.mem_size;
+            antithesis_sdk::assert_always!(
+                within,
+                "an eviction frees no more bytes than the partial state recorded",
+                &if within {
+                    serde_json::Value::Null
+                } else {
+                    serde_json::json!({
+                        "site": site,
+                        "bytes_freed": bytes_freed,
+                        "recorded_size": self.mem_size,
+                    })
+                }
+            );
+        }
+        self.mem_size = self.mem_size.saturating_sub(bytes_freed);
+    }
+
     fn handle_evicted_row(&mut self, row: &Row, evicted_index: usize) -> usize {
         if !self.weak_indices.is_empty() {
             // Mirror of the insert_row dedup logic: only remove the row from weak
@@ -1805,5 +1831,48 @@ mod tests {
         let result = state.evict_keys(tag, &[KeyComparison::Equal(vec1![1.into()])]);
         assert!(result.is_some());
         assert!(result.unwrap().bytes_freed > 0);
+    }
+
+    #[test]
+    fn mark_hole_of_absent_key_keeps_size() {
+        let mut state = MemoryState::default();
+        let tag = Tag::new(1);
+        state.add_index(Index::hash_map(vec![0]), Some(vec![tag]));
+        state.mark_filled(KeyComparison::Equal(vec1![1.into()]), tag);
+        let size_before = state.deep_size_of();
+
+        state.mark_hole(&KeyComparison::Equal(vec1![2.into()]), tag);
+        assert_eq!(state.deep_size_of(), size_before);
+        state.mark_hole(&KeyComparison::Equal(vec1![1.into()]), tag);
+        assert_eq!(state.deep_size_of(), 0);
+    }
+
+    #[test]
+    fn evict_keys_charges_only_present_keys() {
+        let fill = |state: &mut MemoryState, tag: Tag, k: i64| {
+            state.mark_filled(KeyComparison::Equal(vec1![k.into()]), tag);
+            state.insert(vec![k.into(), (k * 100).into()], Some(tag));
+        };
+        let tag = Tag::new(1);
+        let mut state = MemoryState::default();
+        state.add_index(Index::hash_map(vec![0]), Some(vec![tag]));
+        fill(&mut state, tag, 1);
+        fill(&mut state, tag, 2);
+        let mut expected = MemoryState::default();
+        expected.add_index(Index::hash_map(vec![0]), Some(vec![tag]));
+        fill(&mut expected, tag, 2);
+
+        let size_before = state.deep_size_of();
+
+        let keys: Vec<_> = std::iter::once(1)
+            .chain(3..=100)
+            .map(|k: i64| KeyComparison::Equal(vec1![k.into()]))
+            .collect();
+        let bytes_freed = state
+            .evict_keys(tag, &keys)
+            .expect("tag is indexed")
+            .bytes_freed;
+        assert_eq!(bytes_freed, size_before - expected.deep_size_of());
+        assert_eq!(state.deep_size_of(), expected.deep_size_of());
     }
 }

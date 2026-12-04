@@ -225,71 +225,21 @@ impl SingleState {
         }
     }
 
-    /// Remove all rows for the given `key`, and return them with their counts
+    /// Remove all rows for the given `key`, and return them with their counts, along with whether
+    /// a point `key` was present (even with no rows). A range always reports `true`.
     ///
     /// # Panics
     ///
     /// * Panics if the `key` is a range, but the underlying KeyedState is backed by a HashMap
-    /// * Panics if the underlying index has no columns
-    pub(super) fn mark_hole(&mut self, key: &KeyComparison) -> Vec<(Row, usize)> {
+    /// * Panics if the `key` is a range and the underlying index has no columns
+    pub(super) fn mark_hole(&mut self, key: &KeyComparison) -> (bool, Vec<(Row, usize)>) {
+        let mut key_was_present = true;
         let removed: Box<dyn Iterator<Item = (Row, usize)>> = match key {
-            KeyComparison::Equal(key) => match self.state {
-                KeyedState::AllRows(_) => panic!("Empty-column index cannot be partial"),
-                KeyedState::SingleBTree(ref mut m) => {
-                    Box::new(m.remove(&(key[0])).into_iter().flatten())
-                }
-                KeyedState::DoubleBTree(ref mut m) => {
-                    Box::new(m.remove(&MakeKey::from_key(key)).into_iter().flatten())
-                }
-                KeyedState::TriBTree(ref mut m) => {
-                    Box::new(m.remove(&MakeKey::from_key(key)).into_iter().flatten())
-                }
-                KeyedState::QuadBTree(ref mut m) => {
-                    Box::new(m.remove(&MakeKey::from_key(key)).into_iter().flatten())
-                }
-                KeyedState::QuinBTree(ref mut m) => {
-                    Box::new(m.remove(&MakeKey::from_key(key)).into_iter().flatten())
-                }
-                KeyedState::SexBTree(ref mut m) => {
-                    Box::new(m.remove(&MakeKey::from_key(key)).into_iter().flatten())
-                }
-                KeyedState::MultiBTree(ref mut m, len) => {
-                    debug_assert_eq!(key.len(), len);
-                    Box::new(m.remove(key.as_vec()).into_iter().flatten())
-                }
-                KeyedState::MultiHash(ref mut m, len) => {
-                    debug_assert_eq!(key.len(), len);
-                    Box::new(m.swap_remove(key.as_vec()).into_iter().flatten())
-                }
-                KeyedState::SingleHash(ref mut m) => {
-                    Box::new(m.swap_remove(&(key[0])).into_iter().flatten())
-                }
-                KeyedState::DoubleHash(ref mut m) => Box::new(
-                    m.swap_remove::<(DfValue, _)>(&MakeKey::from_key(key))
-                        .into_iter()
-                        .flatten(),
-                ),
-                KeyedState::TriHash(ref mut m) => Box::new(
-                    m.swap_remove::<(DfValue, _, _)>(&MakeKey::from_key(key))
-                        .into_iter()
-                        .flatten(),
-                ),
-                KeyedState::QuadHash(ref mut m) => Box::new(
-                    m.swap_remove::<(DfValue, _, _, _)>(&MakeKey::from_key(key))
-                        .into_iter()
-                        .flatten(),
-                ),
-                KeyedState::QuinHash(ref mut m) => Box::new(
-                    m.swap_remove::<(DfValue, _, _, _, _)>(&MakeKey::from_key(key))
-                        .into_iter()
-                        .flatten(),
-                ),
-                KeyedState::SexHash(ref mut m) => Box::new(
-                    m.swap_remove::<(DfValue, _, _, _, _, _)>(&MakeKey::from_key(key))
-                        .into_iter()
-                        .flatten(),
-                ),
-            },
+            KeyComparison::Equal(key) => {
+                let rows = self.state.evict(key);
+                key_was_present = rows.is_some();
+                Box::new(rows.into_iter().flatten())
+            }
             KeyComparison::Range(range) => {
                 macro_rules! remove_range {
                     ($m: expr, $range: expr, $hint: ty) => {
@@ -330,7 +280,7 @@ impl SingleState {
             }
         };
 
-        removed.collect()
+        (key_was_present, removed.collect())
     }
 
     pub(super) fn clear(&mut self) {
