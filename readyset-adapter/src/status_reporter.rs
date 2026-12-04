@@ -8,6 +8,7 @@ use readyset_client::consensus::{Authority, AuthorityControl};
 use readyset_client::debug::stats::PersistentStats;
 use readyset_client::status::{ReadySetControllerStatus, channel_suffix};
 use readyset_common::host_info::{HostInfo, collect_host_info};
+use readyset_util::logging::{ADAPTER_CONTROLLER_STATUS, rate_limit};
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 use tracing::warn;
@@ -214,7 +215,17 @@ where
     async fn report_status(&mut self) -> ReadySetStatus {
         let controller_status = match self.rs_handle {
             None => None,
-            Some(ref mut handle) => handle.status().await.ok(),
+            Some(ref mut handle) => match handle.status().await {
+                Ok(status) => Some(status),
+                Err(error) => {
+                    rate_limit(
+                        true,
+                        ADAPTER_CONTROLLER_STATUS,
+                        || warn!(%error, "Could not fetch the controller status"),
+                    );
+                    None
+                }
+            },
         };
         let persistent_stats = self.authority.persistent_stats().await.unwrap_or_default();
 

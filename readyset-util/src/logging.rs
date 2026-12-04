@@ -51,6 +51,9 @@ pub const EVICTION_WORKER_LIMIT_UNREACHABLE: &str = "EVICTION_WORKER_LIMIT_UNREA
 /// Key for an eviction check that returned an error.
 pub const EVICTION_WORKER_CHECK_FAILED: &str = "EVICTION_WORKER_CHECK_FAILED";
 
+/// Key for the adapter's status reporter failing to fetch the controller's status.
+pub const ADAPTER_CONTROLLER_STATUS: &str = "ADAPTER_CONTROLLER_STATUS";
+
 fn interval_for_key(key: &str) -> Duration {
     let var_name = format!("{}_LOG_RATE_LIMIT_SECS", key.to_ascii_uppercase());
     std::env::var(var_name)
