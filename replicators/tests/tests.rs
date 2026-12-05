@@ -30,6 +30,7 @@ use readyset_sql::ast::{
 };
 use readyset_sql_parsing::{parse_select, ParsingPreset};
 use readyset_telemetry_reporter::{TelemetryEvent, TelemetryInitializer, TelemetrySender};
+use readyset_tls::{get_tls_client_config, ServerCertVerification};
 #[cfg(feature = "failure_injection")]
 use readyset_util::failpoints;
 use readyset_util::shutdown::ShutdownSender;
@@ -47,6 +48,7 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 use tokio::sync::Semaphore;
 use tokio::time::sleep;
 use tokio_postgres::error::SqlState;
+use tokio_postgres_rustls::MakeRustlsConnect;
 #[cfg(feature = "failure_injection")]
 use tracing::info;
 use tracing::{debug, error, trace};
@@ -3415,11 +3417,8 @@ async fn postgresql_snapshot_same_view_name_in_two_schemas() {
 #[tags(serial, slow)]
 #[upstream(postgres)]
 async fn postgresql_drop_nonexistent_replication_slot() {
-    let connector = native_tls::TlsConnector::builder()
-        .danger_accept_invalid_certs(true)
-        .build()
-        .unwrap();
-    let tls_connector = postgres_native_tls::MakeTlsConnector::new(connector);
+    let tls_connector =
+        MakeRustlsConnect::new(get_tls_client_config(&ServerCertVerification::None).unwrap());
     let (client, conn) = tokio_postgres::Config::from_str(&pgsql_url())
         .unwrap()
         .set_replication_database()
@@ -3643,11 +3642,8 @@ async fn postgresql_is_toasty(client: &tokio_postgres::client::Client, table: &s
 async fn postgresql_toast_update_unkeyed() {
     readyset_tracing::init_test_logging();
 
-    let connector = native_tls::TlsConnector::builder()
-        .danger_accept_invalid_certs(true)
-        .build()
-        .unwrap();
-    let tls_connector = postgres_native_tls::MakeTlsConnector::new(connector);
+    let tls_connector =
+        MakeRustlsConnect::new(get_tls_client_config(&ServerCertVerification::None).unwrap());
     let url = pgsql_url();
     let (client, conn) = tokio_postgres::Config::from_str(&url)
         .unwrap()
@@ -3719,11 +3715,8 @@ async fn postgresql_toast_update_unkeyed() {
 async fn postgresql_toast_update_key() {
     readyset_tracing::init_test_logging();
 
-    let connector = native_tls::TlsConnector::builder()
-        .danger_accept_invalid_certs(true)
-        .build()
-        .unwrap();
-    let tls_connector = postgres_native_tls::MakeTlsConnector::new(connector);
+    let tls_connector =
+        MakeRustlsConnect::new(get_tls_client_config(&ServerCertVerification::None).unwrap());
     let url = pgsql_url();
     let (client, conn) = tokio_postgres::Config::from_str(&url)
         .unwrap()
@@ -3787,11 +3780,8 @@ async fn postgresql_toast_update_key() {
 async fn postgresql_toast_update_not_key() {
     readyset_tracing::init_test_logging();
 
-    let connector = native_tls::TlsConnector::builder()
-        .danger_accept_invalid_certs(true)
-        .build()
-        .unwrap();
-    let tls_connector = postgres_native_tls::MakeTlsConnector::new(connector);
+    let tls_connector =
+        MakeRustlsConnect::new(get_tls_client_config(&ServerCertVerification::None).unwrap());
     let url = pgsql_url();
     let (client, conn) = tokio_postgres::Config::from_str(&url)
         .unwrap()

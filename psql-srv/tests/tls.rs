@@ -5,15 +5,16 @@ use std::time::Duration;
 use std::vec;
 
 use futures::stream;
-use postgres_native_tls::{set_postgresql_alpn, MakeTlsConnector};
 use postgres_protocol::Oid;
 use postgres_types::Type;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::oneshot;
-use tokio_native_tls::{native_tls, TlsAcceptor};
 use tokio_postgres::config::{SslMode, SslNegotiation};
 use tokio_postgres::Config;
+use tokio_postgres_rustls::MakeRustlsConnect;
+use tokio_rustls::rustls::pki_types::ServerName;
+use tokio_rustls::rustls::ClientConfig;
 
 use database_utils::{DatabaseURL, QueryableConnection, TlsMode};
 use psql_srv::{
@@ -21,7 +22,7 @@ use psql_srv::{
     ALPN_PROTOCOL, DEFAULT_CONNECT_TIMEOUT,
 };
 use readyset_adapter_types::{DeallocateId, PreparedStatementType};
-use readyset_tls::ServerCertVerification;
+use readyset_tls::{get_tls_client_config, ServerCertVerification, TlsAcceptor};
 use readyset_util::redacted::RedactedString;
 
 struct TestBackend;
@@ -105,10 +106,9 @@ async fn connect() {
     // Load the identity file as bytes (using relative path)
     let identity_file = include_bytes!("tls_certs/keyStore.p12");
     // Test identify file does not require password
-    let identity = native_tls::Identity::from_pkcs12(identity_file, "password").unwrap();
-    let tls_acceptor = Some(Arc::new(TlsAcceptor::from(
-        native_tls::TlsAcceptor::new(identity).unwrap(),
-    )));
+    let tls_acceptor = Some(Arc::new(
+        TlsAcceptor::from_pkcs12(identity_file, "password", &[]).unwrap(),
+    ));
 
     let (send_port, recv_port) = oneshot::channel();
 
@@ -192,12 +192,10 @@ async fn startup_times_out() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn tls_handshake_times_out() {
-    let identity =
-        native_tls::Identity::from_pkcs12(include_bytes!("tls_certs/keyStore.p12"), "password")
-            .unwrap();
-    let tls_acceptor = Arc::new(TlsAcceptor::from(
-        native_tls::TlsAcceptor::new(identity).unwrap(),
-    ));
+    let tls_acceptor = Arc::new(
+        TlsAcceptor::from_pkcs12(include_bytes!("tls_certs/keyStore.p12"), "password", &[])
+            .unwrap(),
+    );
     let (port, server) =
         serve_with_connect_timeout(Some(tls_acceptor), SHORT_CONNECT_TIMEOUT).await;
 
@@ -232,23 +230,16 @@ async fn authenticated_session_outlives_connect_timeout() {
 }
 
 fn alpn_tls_acceptor() -> Arc<TlsAcceptor> {
-    let identity =
-        native_tls::Identity::from_pkcs12(include_bytes!("tls_certs/keyStore.p12"), "password")
-            .unwrap();
-    let acceptor = native_tls::TlsAcceptor::builder(identity)
-        .accept_alpn(&[ALPN_PROTOCOL])
-        .build()
-        .unwrap();
-    Arc::new(TlsAcceptor::from(acceptor))
+    let identity = include_bytes!("tls_certs/keyStore.p12");
+    Arc::new(TlsAcceptor::from_pkcs12(identity, "password", &[ALPN_PROTOCOL]).unwrap())
 }
 
-fn tls_connector(alpn: bool) -> native_tls::TlsConnector {
-    let mut builder = native_tls::TlsConnector::builder();
-    builder.danger_accept_invalid_certs(true);
-    if alpn {
-        set_postgresql_alpn(&mut builder);
+fn tls_client_config(alpn: bool) -> ClientConfig {
+    let mut config = get_tls_client_config(&ServerCertVerification::None).unwrap();
+    if !alpn {
+        config.alpn_protocols.clear();
     }
-    builder.build().unwrap()
+    config
 }
 
 fn direct_tls_config(port: u16) -> Config {
@@ -262,31 +253,30 @@ fn direct_tls_config(port: u16) -> Config {
     config
 }
 
-#[cfg(not(target_vendor = "apple"))]
 #[tokio::test(flavor = "multi_thread")]
 async fn direct_tls_connect() {
     let (port, _server) =
         serve_with_connect_timeout(Some(alpn_tls_acceptor()), DEFAULT_CONNECT_TIMEOUT).await;
     let (client, connection) = direct_tls_config(port)
-        .connect(MakeTlsConnector::new(tls_connector(true)))
+        .connect(MakeRustlsConnect::new(tls_client_config(true)))
         .await
         .unwrap();
     tokio::spawn(connection);
     client.simple_query("FAKE QUERY").await.unwrap();
 }
 
-#[cfg(not(target_vendor = "apple"))]
 #[tokio::test(flavor = "multi_thread")]
 async fn direct_tls_selects_alpn() {
     let (port, _server) =
         serve_with_connect_timeout(Some(alpn_tls_acceptor()), DEFAULT_CONNECT_TIMEOUT).await;
     let stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
-    let stream = tokio_native_tls::TlsConnector::from(tls_connector(true))
-        .connect("localhost", stream)
+    let server_name = ServerName::try_from("localhost").unwrap();
+    let stream = tokio_rustls::TlsConnector::from(Arc::new(tls_client_config(true)))
+        .connect(server_name, stream)
         .await
         .unwrap();
-    let alpn = stream.get_ref().negotiated_alpn().unwrap();
-    assert_eq!(alpn.as_deref(), Some(ALPN_PROTOCOL.as_bytes()));
+    let alpn = stream.get_ref().1.alpn_protocol();
+    assert_eq!(alpn, Some(ALPN_PROTOCOL.as_bytes()));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -294,7 +284,7 @@ async fn direct_tls_without_alpn_is_rejected() {
     let (port, server) =
         serve_with_connect_timeout(Some(alpn_tls_acceptor()), DEFAULT_CONNECT_TIMEOUT).await;
     let connected = direct_tls_config(port)
-        .connect(MakeTlsConnector::new(tls_connector(false)))
+        .connect(MakeRustlsConnect::new(tls_client_config(false)))
         .await;
     assert!(connected.is_err());
     tokio::time::timeout(Duration::from_secs(5), server)

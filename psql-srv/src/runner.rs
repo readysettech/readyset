@@ -3,10 +3,10 @@ use std::time::Duration;
 
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::time::{timeout_at, Instant};
-use tokio_native_tls::TlsAcceptor;
 use tracing::{debug, error, info, warn};
 
 use database_utils::TlsMode;
+use readyset_tls::TlsAcceptor;
 
 use crate::channel::Channel;
 use crate::error::Error;
@@ -17,10 +17,6 @@ use crate::{PsqlBackend, ALPN_PROTOCOL};
 /// The first byte of a TLS handshake record. A client using direct TLS negotiation sends one
 /// first, where a startup message or SSLRequest would start with the high byte of its length.
 const TLS_HANDSHAKE_RECORD: u8 = 0x16;
-
-/// Whether the server can select an ALPN protocol, which direct TLS clients require. The macOS
-/// TLS backend cannot.
-const DIRECT_TLS_SUPPORTED: bool = !cfg!(target_vendor = "apple");
 
 /// A helper struct that can be used to run a `Protocol` on a `Backend` and `Channel`.
 pub struct Runner<B: PsqlBackend, C> {
@@ -71,13 +67,8 @@ impl<B: PsqlBackend> Runner<B, tokio::net::TcpStream> {
             timeout_at(deadline, byte_channel.peek(&mut first_byte)).await,
             Ok(Ok(1..))
         ) && first_byte[0] == TLS_HANDSHAKE_RECORD;
-        if direct_tls && (tls_mode == TlsMode::Disabled || !DIRECT_TLS_SUPPORTED) {
-            warn!(
-                ?peer,
-                ?tls_mode,
-                supported = DIRECT_TLS_SUPPORTED,
-                "Rejecting direct TLS connection"
-            );
+        if direct_tls && tls_mode == TlsMode::Disabled {
+            warn!(?peer, ?tls_mode, "Rejecting direct TLS connection");
             return;
         }
 
@@ -110,8 +101,8 @@ impl<B: PsqlBackend> Runner<B, tokio::net::TcpStream> {
                     debug!("Established TLS connection");
                     if direct_tls {
                         // As in PostgreSQL, a direct TLS client must negotiate our ALPN protocol.
-                        match stream.get_ref().negotiated_alpn() {
-                            Ok(Some(alpn)) if alpn == ALPN_PROTOCOL.as_bytes() => {}
+                        match stream.get_ref().1.alpn_protocol() {
+                            Some(alpn) if alpn == ALPN_PROTOCOL.as_bytes() => {}
                             alpn => {
                                 warn!(?peer, ?alpn, "Rejecting direct TLS connection without ALPN");
                                 return;
@@ -119,10 +110,7 @@ impl<B: PsqlBackend> Runner<B, tokio::net::TcpStream> {
                         }
                     }
                     protocol.completed_ssl_handshake(
-                        stream
-                            .get_ref()
-                            .tls_server_end_point()
-                            .expect("Nothing we can do if getting the TLS server endpoint fails"),
+                        acceptor.tls_server_end_point().map(<[u8]>::to_vec),
                     );
                     let mut runner = Runner {
                         backend,

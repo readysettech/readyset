@@ -38,10 +38,10 @@ use postgres_types::Type;
 use protocol::Protocol;
 use readyset_adapter_types::{DeallocateId, PreparedStatementType};
 use readyset_sql::ast::SqlIdentifier;
+use readyset_tls::TlsAcceptor;
 use readyset_util::redacted::RedactedString;
 use readyset_util::SizeOf;
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio_native_tls::TlsAcceptor;
 use tokio_postgres::OwnedField;
 
 pub use crate::bytes::BytesStr;

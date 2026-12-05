@@ -1,26 +1,37 @@
 //! TLS configuration for Readyset's connections to and from MySQL and PostgreSQL.
 
+use std::fmt;
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use mysql_async::SslOpts;
+use p12_keystore::KeyStore;
 use pem::Pem;
 use rustls::{
-    CertificateError, ClientConfig, DigitallySignedStruct, RootCertStore, SignatureScheme,
+    CertificateError, ClientConfig, DigitallySignedStruct, RootCertStore, ServerConfig,
+    SignatureScheme,
     client::{
         WebPkiServerVerifier,
         danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
         verify_server_name,
     },
     crypto::{CryptoProvider, verify_tls12_signature, verify_tls13_signature},
-    pki_types::{CertificateDer, ServerName, UnixTime},
+    pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime},
     server::ParsedCertificate,
 };
 use rustls_native_certs::load_native_certs;
+use sha2::{Digest, Sha224, Sha256, Sha384, Sha512};
+use tokio::io::{AsyncRead, AsyncWrite};
+use tokio_rustls::Accept;
 use tracing::warn;
 use x509_cert::Certificate;
 use x509_cert::der::Decode;
 use x509_cert::der::oid::db::rfc4519::COMMON_NAME;
+use x509_cert::der::oid::db::rfc5912::{
+    ECDSA_WITH_SHA_224, ECDSA_WITH_SHA_256, ECDSA_WITH_SHA_384, ECDSA_WITH_SHA_512,
+    MD_5_WITH_RSA_ENCRYPTION, SHA_1_WITH_RSA_ENCRYPTION, SHA_224_WITH_RSA_ENCRYPTION,
+    SHA_256_WITH_RSA_ENCRYPTION, SHA_384_WITH_RSA_ENCRYPTION, SHA_512_WITH_RSA_ENCRYPTION,
+};
 use x509_cert::ext::pkix::SubjectAltName;
 use x509_cert::ext::pkix::name::GeneralName;
 
@@ -323,10 +334,91 @@ pub fn get_mysql_tls_config(
     ))
 }
 
+/// A TLS acceptor for client connections, built from the server's certificate chain and private
+/// key.
+pub struct TlsAcceptor {
+    acceptor: tokio_rustls::TlsAcceptor,
+    tls_server_end_point: Option<Vec<u8>>,
+}
+
+impl fmt::Debug for TlsAcceptor {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TlsAcceptor").finish_non_exhaustive()
+    }
+}
+
+impl TlsAcceptor {
+    /// Build an acceptor from a PKCS#12 archive that holds the server's private key and
+    /// certificate chain.  The acceptor selects the first of `alpn_protocols` that the client
+    /// offers.
+    pub fn from_pkcs12(
+        archive: &[u8],
+        password: &str,
+        alpn_protocols: &[&str],
+    ) -> Result<Self, rustls::Error> {
+        let key_store = KeyStore::from_pkcs12(archive, password)
+            .map_err(|e| rustls::Error::General(format!("Failed to read PKCS#12 archive: {e}")))?;
+        let Some((_, chain)) = key_store.private_key_chain() else {
+            return Err(rustls::Error::General(
+                "PKCS#12 archive has no private key with a certificate".to_string(),
+            ));
+        };
+
+        let certs: Vec<CertificateDer<'static>> = chain
+            .chain()
+            .iter()
+            .map(|cert| CertificateDer::from(cert.as_der().to_vec()))
+            .collect();
+        let tls_server_end_point = certs.first().and_then(channel_binding_hash);
+        let key = PrivateKeyDer::Pkcs8(chain.key().to_vec().into());
+        let mut config = ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(certs, key)?;
+        config.alpn_protocols = alpn_protocols
+            .iter()
+            .map(|protocol| protocol.as_bytes().to_vec())
+            .collect();
+
+        Ok(Self {
+            acceptor: tokio_rustls::TlsAcceptor::from(Arc::new(config)),
+            tls_server_end_point,
+        })
+    }
+
+    /// Perform the server side of a TLS handshake over `stream`.
+    pub fn accept<IO>(&self, stream: IO) -> Accept<IO>
+    where
+        IO: AsyncRead + AsyncWrite + Unpin,
+    {
+        self.acceptor.accept(stream)
+    }
+
+    /// Return the tls-server-end-point channel binding data (RFC 5929) for the server's
+    /// certificate, or `None` when the certificate's signature algorithm has no single hash.
+    pub fn tls_server_end_point(&self) -> Option<&[u8]> {
+        self.tls_server_end_point.as_deref()
+    }
+}
+
+/// Hash `cert` as RFC 5929 section 4.1 specifies for tls-server-end-point: with the hash of the
+/// certificate's signature algorithm, using SHA-256 in place of MD5 and SHA-1.
+fn channel_binding_hash(cert: &CertificateDer<'_>) -> Option<Vec<u8>> {
+    let signature_algorithm = Certificate::from_der(cert).ok()?.signature_algorithm.oid;
+    match signature_algorithm {
+        MD_5_WITH_RSA_ENCRYPTION
+        | SHA_1_WITH_RSA_ENCRYPTION
+        | SHA_256_WITH_RSA_ENCRYPTION
+        | ECDSA_WITH_SHA_256 => Some(Sha256::digest(cert).to_vec()),
+        SHA_224_WITH_RSA_ENCRYPTION | ECDSA_WITH_SHA_224 => Some(Sha224::digest(cert).to_vec()),
+        SHA_384_WITH_RSA_ENCRYPTION | ECDSA_WITH_SHA_384 => Some(Sha384::digest(cert).to_vec()),
+        SHA_512_WITH_RSA_ENCRYPTION | ECDSA_WITH_SHA_512 => Some(Sha512::digest(cert).to_vec()),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use rustls::pki_types::PrivateKeyDer;
-    use rustls::{ClientConnection, ServerConfig, ServerConnection};
+    use rustls::{ClientConnection, ServerConnection};
 
     use super::*;
 

@@ -21,14 +21,12 @@ futures = { workspace = true }
 futures-util = { workspace = true }
 metrics = { workspace = true }
 mysql_common = { workspace = true }
-native-tls = { workspace = true, features = ["alpn-accept"] }
 regex = { workspace = true }
 reqwest = { workspace = true, features = ["json"] }
 serde_json = { workspace = true }
 sysinfo = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["full"] }
-tokio-native-tls = { workspace = true }
 tokio-postgres = { workspace = true, features = ["with-chrono-0_4"] }
 tokio-stream = { workspace = true, features = ["net"] }
 tokio-util = "0.7"

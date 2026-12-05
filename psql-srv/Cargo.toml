@@ -26,7 +26,6 @@ futures = { workspace = true }
 geo-types = { workspace = true }
 hex = { workspace = true }
 hmac = { workspace = true }
-native-tls = { workspace = true, features = ["alpn"] }
 nom = { workspace = true }
 pg_interval = { workspace = true }
 postgres = { workspace = true }
@@ -43,7 +42,6 @@ smallvec = { workspace = true }
 stringprep = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["full"] }
-tokio-native-tls = { workspace = true }
 tokio-postgres = { workspace = true, features = [
     "with-chrono-0_4",
     "with-eui48-1",
@@ -56,6 +54,7 @@ tracing = { workspace = true }
 uuid = { workspace = true }
 
 database-utils = { path = "../database-utils" }
+readyset-tls = { path = "../readyset-tls" }
 readyset-adapter-types = { path = "../readyset-adapter-types" }
 readyset-data = { path = "../readyset-data" }
 readyset-decimal = { path = "../readyset-decimal" }
@@ -66,10 +65,9 @@ readyset-util = { path = "../readyset-util" }
 tokio = { workspace = true, features = ["full"] }
 tokio-test = { workspace = true }
 database-utils = { path = "../database-utils" }
-readyset-tls = { path = "../readyset-tls" }
 readyset-tracing = { path = "../readyset-tracing" }
-native-tls = { workspace = true, features = ["alpn", "alpn-accept"] }
-postgres-native-tls = { workspace = true }
+tokio-postgres-rustls = { workspace = true }
+tokio-rustls = { workspace = true }
 criterion = { workspace = true, features = ["html_reports"] }
 proptest = { workspace = true }
 test-strategy = { workspace = true }

@@ -32,11 +32,11 @@ use futures_util::future::FutureExt;
 use futures_util::stream::{BoxStream, SelectAll, StreamExt};
 use health_reporter::{HealthReporter as AdapterHealthReporter, State as AdapterState};
 use metrics::{counter, gauge};
+use readyset_tls::TlsAcceptor;
 use tokio::net;
 use tokio::signal::unix::{signal, SignalKind};
 use tokio::sync::{Notify, RwLock};
 use tokio::time::sleep;
-use tokio_native_tls::{native_tls, TlsAcceptor};
 use tokio_stream::wrappers::TcpListenerStream;
 use tracing::{debug, debug_span, error, info, span, warn, Level};
 use tracing_futures::Instrument;
@@ -1058,12 +1058,8 @@ impl Options {
             .as_deref()
             .map_or_default(String::as_str);
 
-        let tls_identity = native_tls::Identity::from_pkcs12(&identity, password)?;
-
-        let acceptor = native_tls::TlsAcceptor::builder(tls_identity)
-            .accept_alpn(alpn_protocols)
-            .build()?;
-        Ok(Some(Arc::new(TlsAcceptor::from(acceptor))))
+        let acceptor = TlsAcceptor::from_pkcs12(&identity, password, alpn_protocols)?;
+        Ok(Some(Arc::new(acceptor)))
     }
 
     fn process_pair(&self, pair: &str) -> Result<(String, String), anyhow::Error> {

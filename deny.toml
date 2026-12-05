@@ -184,6 +184,8 @@ skip = [
     { name = "crypto-common", version = "0.2.2" },
     { name = "digest", version = "0.11.3" },
     { name = "sha2", version = "0.11.0" },
+    # p12-keystore uses hmac 0.12; postgres-protocol uses hmac 0.13
+    { name = "hmac", version = "0.12.1" },
     # sqlformat still uses winnow 0.7; toml_edit uses winnow 1.0
     { name = "winnow", version = "0.7.15" },
 ]

@@ -9,8 +9,8 @@ use mysql_srv::{AuthCache, AuthPlugin, MySqlIntermediary, UserPasswords};
 use readyset_adapter::backend::UsersSync;
 use readyset_client::consensus::AllowedUsersMap;
 use readyset_mysql::{user_passwords, MySqlQueryHandler, MySqlUpstream};
+use readyset_tls::TlsAcceptor;
 use tokio::net::TcpStream;
-use tokio_native_tls::TlsAcceptor;
 use tracing::{debug, error};
 
 use crate::ConnectionHandler;

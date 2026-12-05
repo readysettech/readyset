@@ -226,10 +226,10 @@ use mysql_common::constants::CapabilityFlags;
 use readyset_adapter_types::{DeallocateId, ParsedCommand};
 use readyset_data::DfType;
 use readyset_data::encoding::Encoding;
+use readyset_tls::TlsAcceptor;
 use readyset_util::redacted::RedactedString;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net;
-use tokio_native_tls::TlsAcceptor;
 use tracing::{debug, info};
 use writers::write_err;
 

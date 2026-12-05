@@ -5,8 +5,8 @@ use std::sync::Arc;
 use bytes::{Buf, BytesMut};
 use mysql_common::constants::CapabilityFlags;
 use readyset_data::encoding::Encoding;
+use readyset_tls::TlsAcceptor;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio_native_tls::TlsAcceptor;
 
 use crate::resultset::MAX_POOL_ROW_CAPACITY;
 
@@ -246,17 +246,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PacketConn<S> {
         let slices = queued_packet_slices(&self.queue);
         if !slices.is_empty() {
             if self.stream.is_write_vectored() {
-                // Plain TCP: use writev for zero-copy scatter/gather IO.
+                // Plain TCP and TLS: write all slices in one scatter/gather call.
                 let mut slices = slices;
                 write_all_vectored(&mut self.stream, &mut slices).await?;
             } else {
-                // TLS path: tokio-native-tls does not implement poll_write_vectored,
-                // so the default AsyncWrite fallback sends each IoSlice as a separate
-                // poll_write call. Each call produces an independent TLS record with
-                // its own 5-byte header, MAC, and padding. For a typical prepared
-                // statement response (~4 buffers, ~130 bytes), that means 4 TLS
-                // records instead of 1. Coalescing into a single buffer avoids this
-                // per-buffer TLS record overhead at the cost of one memcpy.
+                // Without vectored writes, each IoSlice would go out in its own write call.
+                // Coalescing into a single buffer costs one memcpy and makes one write call.
                 let total: usize = slices.iter().map(|s| s.len()).sum();
                 let mut buf = Vec::with_capacity(total);
                 for slice in &slices {

@@ -659,10 +659,6 @@ pub enum ReadySetError {
         placeholders: Vec1<u32>,
     },
 
-    /// Error interacting with native_tls
-    #[error("TLS error: {0}")]
-    NativeTlsError(String),
-
     /// Failed to reach the Controller
     #[error("The Readyset Controller could not be reached")]
     ControllerUnavailable,
@@ -1280,7 +1276,6 @@ impl From<tokio_postgres::Error> for ReadySetError {
 
 impl_from_to_string!(io::Error, IOError);
 impl_from_to_string!(tikv_jemalloc_ctl::Error, JemallocCtlError);
-impl_from_to_string!(tokio_native_tls::native_tls::Error, NativeTlsError);
 impl_from_to_string!(reqwest::Error, HttpError);
 impl_from_to_string!(readyset_decimal::ReadysetDecimalError, DecimalError);
 impl_from_to_string!(readyset_sql::AstConversionError, AstConversionError);

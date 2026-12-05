@@ -4,9 +4,9 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 
 use bytes::Bytes;
+use readyset_tls::TlsAcceptor;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
-use tokio_native_tls::TlsAcceptor;
-use tokio_native_tls::TlsStream;
+use tokio_rustls::server::TlsStream;
 
 use tracing::debug;
 
@@ -14,7 +14,7 @@ pub(crate) struct SwitchableStream<S: AsyncRead + AsyncWrite + Unpin>(Option<Str
 
 enum Stream<S: AsyncRead + AsyncWrite + Unpin> {
     Plain(S),
-    Tls(TlsStream<Prefixed<S>>),
+    Tls(Box<TlsStream<Prefixed<S>>>),
 }
 
 /// A stream that yields `prefix` before reading from `inner`.
@@ -97,7 +97,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SwitchableStream<S> {
                 match tls_stream {
                     Ok(tls_stream) => {
                         debug!("Established TLS connection");
-                        self.0 = Some(Stream::Tls(tls_stream));
+                        self.0 = Some(Stream::Tls(Box::new(tls_stream)));
                     }
                     Err(_) => {
                         // The acceptor consumes the stream, so we can't respond with an error

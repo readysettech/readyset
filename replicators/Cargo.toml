@@ -71,8 +71,6 @@ uuid = { workspace = true, features = ["v4", "serde"] }
 [dev-dependencies]
 criterion = { workspace = true }
 bincode = { workspace = true }
-native-tls = { workspace = true }
-postgres-native-tls = { workspace = true }
 pretty_assertions = { workspace = true }
 proptest = { workspace = true }
 proptest-stateful = { path = "../proptest-stateful" }
