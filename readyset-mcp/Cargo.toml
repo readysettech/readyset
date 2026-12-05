@@ -14,20 +14,10 @@ path = "src/lib.rs"
 name = "readyset-mcp"
 path = "src/main.rs"
 
-# To get a statically-linked bin for readyset-mcp, we need to use the musl target to include openssl
-# with "vendored" set.  However, if we set "vendored" directly in the dependencies list, it will
-# apply universally across the entire workspace, which we do not want.  This maneuver hides the
-# "vendored" feature behind another optional feature flag, "vendored-openssl" which should be set
-# when building the readyset-mcp server.
-[features]
-vendored-openssl = ["native-tls/vendored"]
-
 [dependencies]
 anyhow = { workspace = true }
 mysql_async = { workspace = true }
-native-tls = { workspace = true }
 pem = { workspace = true }
-postgres-native-tls = { workspace = true }
 readyset-tls = { path = "../readyset-tls" }
 
 rmcp = { version = "3.9", features = ["server", "transport-io"] }
@@ -37,6 +27,7 @@ serde_json = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["full"] }
 tokio-postgres = { workspace = true }
+tokio-postgres-rustls = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true, features = ["env-filter"] }
 

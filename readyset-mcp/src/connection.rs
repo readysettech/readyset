@@ -1,11 +1,11 @@
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use anyhow::{Context, Result};
 use mysql_async::prelude::Queryable;
 use mysql_async::{Opts, OptsBuilder, Pool, SslOpts};
-use native_tls::{Certificate, TlsConnector};
-use readyset_tls::{ServerCertVerification, get_mysql_tls_config};
+use readyset_tls::{ServerCertVerification, get_mysql_tls_config, get_tls_client_config};
 use tokio_postgres::{Client, NoTls};
+use tokio_postgres_rustls::MakeRustlsConnect;
 
 /// A single row from a SQL result set, represented as column name -> value pairs.
 pub type Row = Vec<(String, String)>;
@@ -86,11 +86,8 @@ impl ReadysetConnection {
                         } else {
                             conn_str.push_str(" sslmode=verify-full");
                         }
-                        let connector = build_tls_connector(
-                            config.tls_root_cert.as_deref(),
-                            config.tls_disable_verification,
-                        )?;
-                        let tls = postgres_native_tls::MakeTlsConnector::new(connector);
+                        let tls_config = get_tls_client_config(&server_cert_verification(config)?)?;
+                        let tls = MakeRustlsConnect::new(tls_config);
                         let (client, connection) = tokio_postgres::connect(&conn_str, tls)
                             .await
                             .context("failed to connect to PostgreSQL")?;
@@ -238,31 +235,6 @@ impl ConnectionConfig {
     }
 }
 
-/// Build a `native_tls::TlsConnector` honoring the configured verification mode.
-///
-/// Precedence: `disable_verification` wins over `root_cert`. When neither is
-/// set, the system root store is used.
-fn build_tls_connector(
-    root_cert: Option<&Path>,
-    disable_verification: bool,
-) -> Result<TlsConnector> {
-    let mut builder = TlsConnector::builder();
-    if disable_verification {
-        builder.danger_accept_invalid_certs(true);
-    } else if let Some(path) = root_cert {
-        let bytes = std::fs::read(path)
-            .with_context(|| format!("failed to read TLS root cert from {}", path.display()))?;
-        let pems = pem::parse_many(&bytes)
-            .with_context(|| format!("failed to parse PEM from {}", path.display()))?;
-        for pem in pems {
-            builder.add_root_certificate(
-                Certificate::from_der(pem.contents()).context("invalid root certificate")?,
-            );
-        }
-    }
-    builder.build().context("failed to build TLS connector")
-}
-
 /// The verification of the server's certificate that `config` specifies.
 fn server_cert_verification(config: &ConnectionConfig) -> Result<ServerCertVerification> {
     if config.tls_disable_verification {
@@ -333,6 +305,8 @@ fn postgres_simple_query_to_rows(messages: Vec<tokio_postgres::SimpleQueryMessag
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
+
     use super::*;
 
     fn connection_config(
