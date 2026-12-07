@@ -52,6 +52,14 @@ pub fn init_parallel_row_pool() {
     });
 }
 
+pub(crate) fn panic_missing_index(columns: &[usize]) -> ! {
+    antithesis_sdk::assert_unreachable!(
+        "a state lookup found no index on its columns",
+        &serde_json::json!({ "columns": columns })
+    );
+    panic!("lookup on non-indexed column set {columns:?}")
+}
+
 /// Information about state evicted via a call to [`State::evict_bytes`]
 pub struct EvictBytesResult<'a> {
     /// The index that was evicted from

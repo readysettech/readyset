@@ -21,3 +21,16 @@ cat2
 2
 cat3
 1
+
+statement ok
+CREATE TABLE item_tags (item_id int, tag varchar(20))
+
+statement ok
+INSERT INTO item_tags VALUES (1,'red'),(2,'red'),(3,'red'),(4,'blue')
+
+query T nosort
+SELECT DISTINCT c.name FROM items i JOIN category c ON (i.cat_id = c.ID) JOIN item_tags t ON (i.ID = t.item_id) WHERE i.active = ? AND t.tag = ?
+? = y
+? = red
+----
+cat1

@@ -511,6 +511,8 @@ impl Materializations {
             ordered.push(node);
         }
         ordered.reverse();
+        let pos_in_ordered: HashMap<NodeIndex, usize> =
+            ordered.iter().enumerate().map(|(i, &ni)| (ni, i)).collect();
         // for each node, we will check if it has any *new* indexes (i.e., in self.added).
         // if it does, see if the indexed columns resolve into its nearest ancestor
         // materializations. if they do, we mark this view as partial. if not, we, well, don't.
@@ -605,7 +607,10 @@ impl Materializations {
             // materialized nodes (otherwise, we'd end up having a path that goes *through* a
             // materialization, which confuses the bit that actually generates the replay paths
             // later!)
-            paths.sort_unstable_by_key(|p| !p.broken());
+            //
+            // A broken path can go through the node where another broken path ends, so we sort
+            // broken paths by where they end, in reverse topological order.
+            paths.sort_unstable_by_key(|p| (!p.broken(), pos_in_ordered.get(&p.source().node)));
 
             'paths: for path in paths {
                 // Some of these replay paths might start at nodes other than the one we're

@@ -117,8 +117,8 @@ pub use format_version::{
 
 use crate::persistent_state::metrics::{MetricsReporter, MetricsReporterStop};
 use crate::{
-    EvictKeysResult, EvictRandomResult, LookupResult, PersistencePoint, PointKey, RangeKey,
-    RangeLookupResult, RecordResult, State,
+    panic_missing_index, EvictKeysResult, EvictRandomResult, LookupResult, PersistencePoint,
+    PointKey, RangeKey, RangeLookupResult, RecordResult, State,
 };
 
 // Incremented on each PersistentState initialization so that IndexSeq
@@ -626,9 +626,7 @@ impl SharedState {
         self.indices
             .iter()
             .find(|index| index.index.index_type == index_type && index.index.columns == columns)
-            .unwrap_or_else(|| {
-                panic!("lookup on non-indexed column set {index_type:?}({columns:?})")
-            })
+            .unwrap_or_else(|| panic_missing_index(columns))
     }
 }
 

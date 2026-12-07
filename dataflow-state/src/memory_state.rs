@@ -18,9 +18,9 @@ const PARALLEL_ROW_CREATION_THRESHOLD: usize = 100;
 use crate::keyed_state::KeyedState;
 use crate::single_state::SingleState;
 use crate::{
-    AllRecords, EvictBytesResult, EvictKeysResult, EvictRandomResult, IndexBuildStatus,
-    LookupResult, PersistencePoint, PointKey, RangeKey, RangeLookupResult, RecordResult, Row, Rows,
-    State,
+    panic_missing_index, AllRecords, EvictBytesResult, EvictKeysResult, EvictRandomResult,
+    IndexBuildStatus, LookupResult, PersistencePoint, PointKey, RangeKey, RangeLookupResult,
+    RecordResult, Row, Rows, State,
 };
 
 #[derive(Default)]
@@ -319,7 +319,7 @@ impl State for MemoryState {
         );
         let index = self
             .state_for(columns, IndexType::BTreeMap)
-            .expect("lookup on non-indexed column set");
+            .unwrap_or_else(|| panic_missing_index(columns));
         self.state[index].lookup_range(key)
     }
 
@@ -489,7 +489,7 @@ impl MemoryState {
         let index = self
             .state_for(columns, IndexType::HashMap)
             .or_else(|| self.state_for(columns, IndexType::BTreeMap))
-            .expect("lookup on non-indexed column set");
+            .unwrap_or_else(|| panic_missing_index(columns));
         self.state[index].lookup(key)
     }
 
