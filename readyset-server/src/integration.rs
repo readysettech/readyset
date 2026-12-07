@@ -10846,6 +10846,77 @@ async fn simple_dry_run_unsupported() {
     shutdown_tx.shutdown().await;
 }
 
+/// A cache keyed on a view's aggregate output needs that aggregate in full, which an aggregate
+/// already partial for another cache cannot be. The migration is refused as unsupported, so the
+/// adapter records the query as unsupported, and the existing cache keeps serving.
+#[tokio::test(flavor = "multi_thread")]
+async fn lookup_on_a_partial_aggregates_output_is_unsupported() {
+    let (mut g, shutdown_tx) =
+        start_simple_unsharded("lookup_on_a_partial_aggregates_output_is_unsupported").await;
+    let sql = vec![
+        "CREATE TABLE a (x int, y int);",
+        "CREATE VIEW v AS SELECT a.x, count(*) AS n FROM a GROUP BY a.x;",
+        "CREATE CACHE q1 FROM SELECT v.n FROM v WHERE v.x = ?;",
+    ];
+    eventually! {
+        g.extend_recipe(ChangeList::from_strings(sql.clone(), Dialect::DEFAULT_MYSQL).unwrap())
+            .await
+            .is_ok()
+    };
+
+    let mut a = g.table("a").await.unwrap();
+    a.insert_many(vec![
+        vec![1.into(), 10.into()],
+        vec![1.into(), 11.into()],
+        vec![2.into(), 12.into()],
+    ])
+    .await
+    .unwrap();
+    sleep().await;
+
+    let mut q1 = g.view("q1").await.unwrap().into_reader_handle().unwrap();
+    let n_for = |rows: Vec<Vec<DfValue>>| rows.into_iter().map(|r| r[0].clone()).collect_vec();
+    let rows = q1
+        .lookup(&[1.into()], Dialect::DEFAULT_MYSQL)
+        .await
+        .unwrap()
+        .into_vec();
+    assert_eq!(n_for(rows), vec![DfValue::from(2)]);
+
+    let err = g
+        .extend_recipe(
+            ChangeList::from_strings(
+                vec!["CREATE CACHE q4 FROM SELECT v.x, v.n FROM v WHERE v.n = ?;"],
+                Dialect::DEFAULT_MYSQL,
+            )
+            .unwrap(),
+        )
+        .await
+        .expect_err("a lookup on the partial aggregate's output should be refused");
+    assert!(err.caused_by_unsupported(), "got: {err}");
+    assert!(
+        !err.any_cause(|e| matches!(e, ReadySetError::Internal(_))),
+        "got: {err}"
+    );
+
+    a.insert(vec![1.into(), 13.into()]).await.unwrap();
+    sleep().await;
+    let rows = q1
+        .lookup(&[1.into()], Dialect::DEFAULT_MYSQL)
+        .await
+        .unwrap()
+        .into_vec();
+    assert_eq!(n_for(rows), vec![DfValue::from(3)]);
+    let rows = q1
+        .lookup(&[2.into()], Dialect::DEFAULT_MYSQL)
+        .await
+        .unwrap()
+        .into_vec();
+    assert_eq!(n_for(rows), vec![DfValue::from(1)]);
+
+    shutdown_tx.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn multiple_simultaneous_migrations() {
     let (mut g, shutdown_tx) = start_simple_unsharded("multiple_simultaneous_migrations").await;

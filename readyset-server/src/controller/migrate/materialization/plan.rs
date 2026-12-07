@@ -14,7 +14,7 @@ use dataflow::payload::{PrepareStateKind, ReplayPathSegment, TriggerEndpoint};
 use dataflow::prelude::*;
 use dataflow::DomainRequest;
 use readyset_errors::ReadySetError;
-use tracing::{debug, trace};
+use tracing::{debug, trace, warn};
 use vec1::Vec1;
 
 use crate::controller::keys::{self, IndexRef, RawReplayPath};
@@ -157,13 +157,21 @@ impl<'a> Plan<'a> {
         paths.sort();
         paths.dedup();
 
-        // all columns better resolve if we're doing partial
+        // all columns better resolve if we're doing partial. A path that does not, such as a
+        // lookup on an output a node already partial generates, needs a full copy the planner does
+        // not make, so the migration is refused as unsupported.
         if self.partial
             && !paths
                 .iter()
                 .all(|p| p.segments().iter().all(|cr| cr.index.is_some()))
         {
-            internal!("tried to be partial over replay paths that require full materialization: paths = {:?}", paths);
+            warn!(
+                ?paths,
+                "tried to be partial over replay paths that require full materialization"
+            );
+            unsupported!(
+                "This query needs a full copy of a view result that another cache keeps partial"
+            );
         }
 
         Ok(paths)
