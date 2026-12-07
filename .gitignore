@@ -1,4 +1,5 @@
 target/
+/readyset/pkg/THIRD-PARTY-NOTICES.txt
 target-ubuntu2004/
 docs/book/
 .idea/

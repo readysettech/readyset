@@ -1,0 +1,21 @@
+THIRD-PARTY SOFTWARE NOTICES
+
+This distribution includes the third-party software listed below. Each section
+reproduces one license and lists the software distributed under it.
+
+Licenses:
+{{#each overview}}
+    {{{name}}} ({{count}})
+{{/each}}
+{{#each licenses}}
+
+================================================================================
+{{{name}}}
+
+Used by:
+{{#each used_by}}
+    {{{crate.name}}} {{{crate.version}}}{{#if crate.repository}} ({{{crate.repository}}}){{/if}}
+{{/each}}
+
+{{{text}}}
+{{/each}}

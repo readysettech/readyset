@@ -105,6 +105,7 @@ assets = [
     { source = "target/release/readyset", dest = "/usr/bin/readyset", mode = "755" },
     { source = "pkg/common/readyset.conf", dest = "/etc/readyset/readyset.conf", mode = "600", config = "noreplace" },
     { source = "pkg/common/readyset.service", dest = "/lib/systemd/system/readyset.service", mode = "644" },
+    { source = "pkg/THIRD-PARTY-NOTICES.txt", dest = "/usr/share/doc/readyset/THIRD-PARTY-NOTICES.txt", mode = "644", doc = true },
 ]
 # These get set using cargo-generate-rpm --metadata-overwrite=<SCRIPTLETS.TOML> at package build time.
 #post_install_script = ...
@@ -149,6 +150,11 @@ assets = [
     [
         "pkg/common/readyset.service",
         "/lib/systemd/system/readyset.service",
+        "644",
+    ],
+    [
+        "pkg/THIRD-PARTY-NOTICES.txt",
+        "usr/share/doc/readyset/",
         "644",
     ],
 ]

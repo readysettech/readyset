@@ -65,6 +65,8 @@ steps:
       hard_fail=0
       soft_fail=0
       cargo deny --locked check bans licenses sources  || hard_fail=1
+      cargo about generate --locked -c about.toml -m readyset/Cargo.toml \
+        -o /dev/null about.hbs || hard_fail=1
       cargo deny --locked check advisories             || soft_fail=1
 
       if [ $$hard_fail -eq 1 ]; then

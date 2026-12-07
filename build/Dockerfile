@@ -50,6 +50,7 @@ RUN curl -L --proto '=https' --tlsv1.2 -sSf \
 
 # Install tools via cargo-binstall
 RUN cargo binstall -y --locked \
+      cargo-about@0.9.3 \
       detect_flake \
       cargo-deny \
       cargo-nextest@0.9.124 \
