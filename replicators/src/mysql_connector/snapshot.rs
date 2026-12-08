@@ -803,6 +803,41 @@ impl MySqlReplicator<'_> {
         }))
     }
 
+    /// Marks `table`, whose snapshot could not start, as not replicated, so queries against it go to
+    /// the upstream while the other tables are snapshotted.
+    async fn drop_failed_table(
+        &mut self,
+        noria: &mut readyset_client::ReadySetHandle,
+        table: Relation,
+        error: ReadySetError,
+    ) -> ReadySetResult<()> {
+        error!(
+            table = %table.display(readyset_sql::Dialect::MySQL),
+            %error,
+            "Could not start table snapshot, table will not be replicated"
+        );
+        noria
+            .extend_recipe_no_leader_ready(ChangeList::from_changes(
+                vec![
+                    Change::Drop {
+                        name: table.clone(),
+                        if_exists: true,
+                    },
+                    Change::AddNonReplicatedRelation(NonReplicatedRelation {
+                        name: table.clone(),
+                        reason: NotReplicatedReason::from_string(&error.to_string()),
+                    }),
+                ],
+                Dialect::DEFAULT_MYSQL,
+            ))
+            .await?;
+        if let Some(schema) = &table.schema {
+            self.table_filter
+                .deny_replication(schema.as_str(), table.name.as_str());
+        }
+        Ok(())
+    }
+
     /// Copy all base tables into noria
     async fn dump_tables(
         &mut self,
@@ -825,10 +860,13 @@ impl MySqlReplicator<'_> {
                     "Replication offset already exists for table, skipping snapshot"
                 );
             } else {
-                replication_tasks.push(
-                    self.dumper_task_for_table(noria, table, snapshot_report_interval_secs)
-                        .await?,
-                );
+                match self
+                    .dumper_task_for_table(noria, table.clone(), snapshot_report_interval_secs)
+                    .await
+                {
+                    Ok(task) => replication_tasks.push(task),
+                    Err(error) => self.drop_failed_table(noria, table, error).await?,
+                }
             }
 
             if replication_tasks.len() == max_parallel_snapshot_tables {
@@ -872,10 +910,13 @@ impl MySqlReplicator<'_> {
                         error = %err,
                         "Replication failed, retrying"
                     );
-                    replication_tasks.push(
-                        self.dumper_task_for_table(noria, table, snapshot_report_interval_secs)
-                            .await?,
-                    );
+                    match self
+                        .dumper_task_for_table(noria, table.clone(), snapshot_report_interval_secs)
+                        .await
+                    {
+                        Ok(task) => replication_tasks.push(task),
+                        Err(error) => self.drop_failed_table(noria, table, error).await?,
+                    }
                 }
             }
 
@@ -888,10 +929,13 @@ impl MySqlReplicator<'_> {
                         "Replication offset already exists for table, skipping snapshot"
                     );
                 } else {
-                    replication_tasks.push(
-                        self.dumper_task_for_table(noria, table, snapshot_report_interval_secs)
-                            .await?,
-                    );
+                    match self
+                        .dumper_task_for_table(noria, table.clone(), snapshot_report_interval_secs)
+                        .await
+                    {
+                        Ok(task) => replication_tasks.push(task),
+                        Err(error) => self.drop_failed_table(noria, table, error).await?,
+                    }
                 }
             }
         }

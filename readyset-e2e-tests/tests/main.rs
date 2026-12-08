@@ -79,6 +79,7 @@ mod shallow_session_vars_mysql;
 mod shallow_session_vars_psql;
 mod shallow_wire_fidelity;
 mod shallow_wire_fidelity_mysql;
+mod snapshot_lock_denied_mysql;
 mod straddled_joins;
 mod substring_implicit_cast;
 mod terminate_psql;
