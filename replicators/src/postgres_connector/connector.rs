@@ -247,7 +247,7 @@ pub(crate) struct ServerIdentity {
     /// base backup used to initialize the standby came from the same cluster.
     pub(crate) id: String,
     /// Current timeline ID. Also useful to check that the standby is consistent with the master.
-    pub(crate) timeline: i8,
+    pub(crate) timeline: u32,
     /// Current WAL flush location. Useful to get a known location in the write-ahead log where
     /// streaming can start.
     pub(crate) xlogpos: Lsn,
@@ -502,7 +502,7 @@ impl PostgresWalConnector {
         let [id, timeline_str, xlogpos_str, dbname] =
             self.one_row_query::<4>("IDENTIFY_SYSTEM").await?;
 
-        let timeline: i8 = timeline_str.parse().map_err(|_| {
+        let timeline: u32 = timeline_str.parse().map_err(|_| {
             ReadySetError::ReplicationFailed("Unable to parse identify system".into())
         })?;
         let xlogpos = xlogpos_str.parse()?;
