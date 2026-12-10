@@ -1447,12 +1447,20 @@ impl BuiltinFunction {
                 let delimiter = non_null!(delimiter.eval(record)?);
                 let field = <i64>::try_from(non_null!(field.eval(record)?))?;
 
-                let mut parts = <&str>::try_from(&string)?.split(<&str>::try_from(&delimiter)?);
+                let string = <&str>::try_from(&string)?;
+                let delimiter = <&str>::try_from(&delimiter)?;
+                // Postgres never matches an empty delimiter, so the whole string is the only
+                // field, where `str::split("")` would also split around every character.
+                let mut parts = if delimiter.is_empty() {
+                    Either::Left(std::iter::once(string))
+                } else {
+                    Either::Right(string.split(delimiter))
+                };
                 match field.cmp(&0) {
                     Ordering::Less => {
                         let parts = parts.collect::<Vec<_>>();
                         let rfield = -field as usize;
-                        if rfield >= parts.len() {
+                        if rfield > parts.len() {
                             return text_with_collation("", ty);
                         }
                         text_with_collation(
@@ -2816,6 +2824,29 @@ mod tests {
             eval_expr("split_part('a.b.c', '.', -4)", PostgreSQL),
             "".into()
         );
+    }
+
+    #[test]
+    fn split_part_first_field_from_the_end_and_empty_delimiter() {
+        // -n with n fields is the first field, as in Postgres
+        assert_eq!(
+            eval_expr("split_part('a.b.c', '.', -3)", PostgreSQL),
+            "a".into()
+        );
+        assert_eq!(
+            eval_expr("split_part('README', '.', -1)", PostgreSQL),
+            "README".into()
+        );
+        // an empty delimiter never matches: the whole string is the one field
+        assert_eq!(
+            eval_expr("split_part('abc', '', 1)", PostgreSQL),
+            "abc".into()
+        );
+        assert_eq!(
+            eval_expr("split_part('abc', '', -1)", PostgreSQL),
+            "abc".into()
+        );
+        assert_eq!(eval_expr("split_part('abc', '', 2)", PostgreSQL), "".into());
     }
 
     #[track_caller]
