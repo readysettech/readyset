@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use crate::shallow_key::SessionInputValue;
 use parking_lot::RwLock;
-use readyset_rls::SessionInputType;
+use readyset_rls::{InputSource, SessionInput, SessionInputType};
 use readyset_sql::ast::{
     Literal, PostgresParameterScope, PostgresParameterValue, PostgresParameterValueInner,
     SetPostgresParameter, SetPostgresParameterValue, SetStatement, SqlIdentifier,
@@ -428,23 +428,21 @@ impl SessionContext {
     /// Resolve this session's values for a cache's keyed input set, or `None` when the session
     /// cannot be keyed safely (untrusted mirror) and the lookup must route off-cache. The registry
     /// generation is not part of the result -- the coordinator stamps it per lookup.
-    pub fn rls_input_values(
-        &self,
-        inputs: &[SessionInputType],
-    ) -> Option<Arc<[SessionInputValue]>> {
+    pub fn rls_input_values(&self, inputs: &[SessionInput]) -> Option<Arc<[SessionInputValue]>> {
         // Read role + bypass + trust under the same lock as the projection so a concurrent SET ROLE
         // or failed set_config batch never produces a mismatched tuple. Either trust gap routes
-        // off-cache (None); a bypass session collapses to the canonical shared bypass marker unless
-        // the cache reads the role, which bypass sessions still see.
+        // off-cache (None). A bypass session skips policies, so it keys only on the inputs read
+        // outside them, and collapses to the canonical shared bypass marker when there are none.
         let inner = self.inner.read();
         if inner.trx_untrusted || inner.session_untrusted {
             None
-        } else if inputs.contains(&SessionInputType::Role) {
-            Some(Arc::from(compute_input_values(&inner, inputs)))
-        } else if inner.bypass_rls {
-            Some(Arc::from(vec![SessionInputValue::Bypass]))
+        } else if !inner.bypass_rls {
+            Some(Arc::from(compute_input_values(&inner, inputs.iter())))
+        } else if inputs.iter().any(|i| i.source == InputSource::View) {
+            let view = inputs.iter().filter(|i| i.source == InputSource::View);
+            Some(Arc::from(compute_input_values(&inner, view)))
         } else {
-            Some(Arc::from(compute_input_values(&inner, inputs)))
+            Some(Arc::from(vec![SessionInputValue::Bypass]))
         }
     }
 
@@ -482,19 +480,20 @@ fn update_jwt_claims_if_needed(inner: &mut SessionInner, name: &str, value: Opti
 }
 
 /// Project the per-session state into the values a scoped cache keys on. The caller already holds
-/// the inner read guard so role, bypass, and GUC values are mutually consistent. Every non-bypass
-/// scoped key folds in the effective role and session user regardless of what the policy reads.
-fn compute_input_values(
+/// the inner read guard so role, bypass, and GUC values are mutually consistent. Every keyed
+/// partition folds in the effective role and session user regardless of what the cache reads.
+fn compute_input_values<'a>(
     inner: &SessionInner,
-    inputs: &[SessionInputType],
+    inputs: impl Iterator<Item = &'a SessionInput>,
 ) -> Vec<SessionInputValue> {
-    let mut out = Vec::with_capacity(inputs.len() + 2);
-    out.push(SessionInputValue::Role(inner.effective_role.clone()));
-    out.push(SessionInputValue::SessionUser(inner.session_user.clone()));
+    let mut out = vec![
+        SessionInputValue::Role(inner.effective_role.clone()),
+        SessionInputValue::SessionUser(inner.session_user.clone()),
+    ];
     // `Role` adds nothing beyond the identity above.
-    for input in inputs.iter().filter(|i| **i != SessionInputType::Role) {
-        let value = resolve_input_value(inner, input).map(String::into_boxed_str);
-        out.push(SessionInputValue::Rls(input.clone(), value));
+    for input in inputs.filter(|i| i.kind != SessionInputType::Role) {
+        let value = resolve_input_value(inner, &input.kind).map(String::into_boxed_str);
+        out.push(SessionInputValue::Rls(input.kind.clone(), value));
     }
     out
 }
@@ -647,17 +646,19 @@ mod tests {
         SessionContext::new(SqlIdentifier::from("authenticator"))
     }
 
-    fn guc(name: &str) -> Arc<[SessionInputType]> {
-        Arc::from(vec![SessionInputType::guc(name)])
+    fn guc(name: &str) -> Arc<[SessionInput]> {
+        Arc::from(vec![SessionInput::policy(SessionInputType::guc(name))])
     }
 
-    fn claim(segments: &[&str]) -> Arc<[SessionInputType]> {
-        Arc::from(vec![SessionInputType::jwt_claim(segments)])
+    fn claim(segments: &[&str]) -> Arc<[SessionInput]> {
+        Arc::from(vec![SessionInput::policy(SessionInputType::jwt_claim(
+            segments,
+        ))])
     }
 
     /// Unwrap a keyed (non-bypass, trusted) partition for a session and
     /// input set.
-    fn part(s: &SessionContext, g: &Arc<[SessionInputType]>) -> Arc<[SessionInputValue]> {
+    fn part(s: &SessionContext, g: &Arc<[SessionInput]>) -> Arc<[SessionInputValue]> {
         s.rls_input_values(g).expect("session should be keyable")
     }
 
@@ -665,7 +666,7 @@ mod tests {
     /// shared bypass marker.
     #[test]
     fn role_input_keeps_bypass_sessions_apart() {
-        let role = Arc::from(vec![SessionInputType::Role]);
+        let role = Arc::from(vec![SessionInput::view(SessionInputType::Role)]);
         let a = ctx();
         let b = ctx();
         a.set_effective_role(SqlIdentifier::from("postgres"), true);
@@ -675,6 +676,25 @@ mod tests {
             &*part(&a, &guc("request.method")),
             &[SessionInputValue::Bypass]
         );
+    }
+
+    /// A bypass session skips policies but still evaluates a view's own reads, so it keys on the
+    /// inputs read outside a policy and ignores the ones only a policy reads.
+    #[test]
+    fn bypass_session_keys_on_inputs_read_outside_a_policy() {
+        let inputs: Arc<[SessionInput]> = Arc::from(vec![
+            SessionInput::view(SessionInputType::jwt_claim(&["sub"])),
+            SessionInput::policy(SessionInputType::jwt_claim(&["tenant"])),
+        ]);
+        let a = ctx();
+        let b = ctx();
+        a.set_effective_role(SqlIdentifier::from("service_role"), true);
+        b.set_effective_role(SqlIdentifier::from("service_role"), true);
+        a.set_trx_local_guc("request.jwt.claims", r#"{"sub":"alice","tenant":"t1"}"#);
+        b.set_trx_local_guc("request.jwt.claims", r#"{"sub":"bob","tenant":"t1"}"#);
+        assert_ne!(part(&a, &inputs), part(&b, &inputs));
+        b.set_trx_local_guc("request.jwt.claims", r#"{"sub":"alice","tenant":"t2"}"#);
+        assert_eq!(part(&a, &inputs), part(&b, &inputs));
     }
 
     #[test]

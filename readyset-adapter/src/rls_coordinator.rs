@@ -27,7 +27,7 @@ use readyset_client::query::QueryId;
 use readyset_errors::{ReadySetError, ReadySetResult, internal_err};
 use readyset_rls::{
     BootstrapError, BootstrapHandle, Cacheability, DeferredSink, InvalidationSink, Oid,
-    PolicyRegistry, RlsConfig, SessionInputType, bootstrap_from_url,
+    PolicyRegistry, RlsConfig, SessionInput, bootstrap_from_url,
 };
 use readyset_shallow::CacheManager;
 use readyset_sql::ast::SqlIdentifier;
@@ -48,7 +48,7 @@ pub struct SkipCache;
 pub struct ScopedDescriptor {
     /// Session inputs whose values are folded into the cache key, in analyzer-emitted order.
     /// Shared via `Arc` so cloning the descriptor on the lookup path stays cheap.
-    pub session_rls_inputs: Arc<[SessionInputType]>,
+    pub session_rls_inputs: Arc<[SessionInput]>,
     /// Relations whose policy / RLS state invalidates this cache.
     pub relations: Vec<Oid>,
     /// Functions whose definition invalidates this cache.
@@ -142,7 +142,7 @@ where
     pub fn register_scoped(
         &self,
         query_id: QueryId,
-        session_rls_inputs: Arc<[SessionInputType]>,
+        session_rls_inputs: Arc<[SessionInput]>,
         relations: Vec<Oid>,
         functions: Vec<Oid>,
     ) {

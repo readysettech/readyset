@@ -3518,6 +3518,61 @@ async fn pg_rls_shallow_cache_allowlisted_function_beneath_view_extended() {
     run_allowlisted_function_beneath_view(Protocol::Extended).await;
 }
 
+/// A bypass role skips policies but still evaluates a view's own filter, so a view filtering on
+/// `auth.uid()` must keep bypass sessions apart by their `sub` claim rather than sharing one
+/// bypass entry.
+async fn run_allowlisted_function_beneath_view_bypass(proto: Protocol) {
+    init_test_logging();
+
+    let test_name = derive_test_name();
+    PostgreSQLAdapter::recreate_database(&test_name).await;
+    setup_todos_upstream(&test_name).await;
+    run_upstream(
+        &test_name,
+        &[
+            "CREATE SCHEMA auth",
+            "GRANT USAGE ON SCHEMA auth TO PUBLIC",
+            "CREATE FUNCTION auth.uid() RETURNS text STABLE LANGUAGE sql AS \
+             $$ SELECT current_setting('request.jwt.claims', true)::json ->> 'sub' $$",
+            "CREATE VIEW api.my_docs AS \
+             SELECT id, owner_id, body FROM api.docs WHERE owner_id = auth.uid()",
+            "GRANT SELECT ON api.my_docs TO PUBLIC",
+        ],
+    )
+    .await;
+
+    let (rs, _handle, shutdown_tx) = connect_rls(&test_name).await;
+    let view = "SELECT * FROM api.my_docs";
+    rs.simple_query("SET ROLE service_role")
+        .await
+        .expect("set role");
+    set_sub_claim(&rs, proto, "bob").await;
+    rs.simple_query(&format!(
+        "CREATE SHALLOW CACHE POLICY TTL 300 SECONDS FROM {view}"
+    ))
+    .await
+    .expect("create cache");
+    assert_owner_ids_cached(&rs, proto, view, &["bob"], "bob reads his row").await;
+    set_sub_claim(&rs, proto, "alice").await;
+    assert_owner_ids_cached(&rs, proto, view, &["alice"], "alice reads her row").await;
+
+    shutdown_tx.shutdown().await;
+}
+
+#[test]
+#[tags(serial)]
+#[upstream(postgres)]
+async fn pg_rls_shallow_cache_allowlisted_function_beneath_view_bypass_simple() {
+    run_allowlisted_function_beneath_view_bypass(Protocol::Simple).await;
+}
+
+#[test]
+#[tags(serial)]
+#[upstream(postgres)]
+async fn pg_rls_shallow_cache_allowlisted_function_beneath_view_bypass_extended() {
+    run_allowlisted_function_beneath_view_bypass(Protocol::Extended).await;
+}
+
 /// A view that reads the session only through the built-in `current_setting()` records no
 /// function dependency, so its definition is the only place the read shows. It must still be
 /// cached per `sub` claim rather than shared across sessions.

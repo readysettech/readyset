@@ -19,7 +19,7 @@ pub mod types;
 pub use analyzer::{CacheSessionDeps, Cacheability, RefuseReason, analyze_cache};
 pub use policy_registry::PolicyRegistry;
 pub use poller::{ChangeEvent, ChangeKind, Fingerprints, PollerHealth, run_poller};
-pub use types::{FunctionMeta, RlsConfig, SessionInputType};
+pub use types::{FunctionMeta, InputSource, RlsConfig, SessionInput, SessionInputType};
 
 /// Postgres object identifier (a `pg_catalog` OID). RLS-specific; the generic shallow cache has no
 /// notion of catalog identity, so the type lives here rather than in `readyset-shallow`.

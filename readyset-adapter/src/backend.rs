@@ -3467,7 +3467,7 @@ enum RecoveryDeps {
     Scoped {
         relations: Vec<readyset_rls::Oid>,
         functions: Vec<readyset_rls::Oid>,
-        session_rls_inputs: Arc<[readyset_rls::SessionInputType]>,
+        session_rls_inputs: Arc<[readyset_rls::SessionInput]>,
     },
     /// Registry doesn't have the referenced relations yet (catalog
     /// poller hasn't observed them) but they may become resolvable

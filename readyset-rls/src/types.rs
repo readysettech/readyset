@@ -38,7 +38,7 @@ impl RlsConfig {
     }
 }
 
-/// A session-scoped input a policy expression reads. The analyzer emits
+/// A session-scoped input a policy or view reads. The analyzer emits
 /// the set of these a scoped cache must fold into its lookup key; the
 /// adapter resolves each against the session's state at lookup time.
 ///
@@ -68,6 +68,40 @@ impl SessionInputType {
 
     pub fn guc(name: &str) -> Self {
         Self::Guc(name.into())
+    }
+}
+
+/// Where the analyzer found a session input. A bypass session skips policies, so its key carries
+/// only the inputs found outside them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum InputSource {
+    /// Read only by a policy.
+    Policy,
+    /// Read by a view's own expressions or a function beneath a view, which a bypass session still
+    /// evaluates.
+    View,
+}
+
+/// A session input a scoped cache keys on, with where the analyzer found it.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct SessionInput {
+    pub kind: SessionInputType,
+    pub source: InputSource,
+}
+
+impl SessionInput {
+    pub fn policy(kind: SessionInputType) -> Self {
+        Self {
+            kind,
+            source: InputSource::Policy,
+        }
+    }
+
+    pub fn view(kind: SessionInputType) -> Self {
+        Self {
+            kind,
+            source: InputSource::View,
+        }
     }
 }
 

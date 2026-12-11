@@ -20,7 +20,7 @@ use smallvec::SmallVec;
 use super::allowlist::{is_allowed_guc, lookup_function};
 use super::{CacheSessionDeps, Cacheability, RefuseReason};
 use crate::policy_registry::{OidKind, PolicyRegistry};
-use crate::types::SessionInputType;
+use crate::types::{InputSource, SessionInput, SessionInputType};
 
 /// Walk the policies attached to `referenced_relations` and produce the merged
 /// [`CacheSessionDeps`]. A single policy outside the grammar refuses the entire cache.
@@ -33,7 +33,7 @@ pub fn analyze(
         snapshot_generation,
         ..Default::default()
     };
-    let mut inputs: SmallVec<[SessionInputType; 4]> = SmallVec::new();
+    let mut inputs: SmallVec<[SessionInput; 4]> = SmallVec::new();
 
     // Worklist so a view contributes its underlying base relations. RLS
     // lives on tables, not on the view, so a query against a view must be
@@ -114,7 +114,7 @@ pub fn analyze(
                         }));
                     }
                     if let Some(walk) = walk {
-                        merge(&mut inputs, walk);
+                        merge(&mut inputs, walk, InputSource::View);
                     }
                 }
 
@@ -152,7 +152,7 @@ pub fn analyze(
                         continue;
                     };
                     match check_policy_expr(expr_text) {
-                        Ok(walk) => merge(&mut inputs, walk),
+                        Ok(walk) => merge(&mut inputs, walk, InputSource::Policy),
                         Err(reason) => {
                             deps.cacheability = Cacheability::Refuse(reason);
                             return deps;
@@ -194,7 +194,7 @@ pub fn analyze(
                     // A view definition already recorded this call with its narrowed claim path;
                     // the whole-function input would widen the key back.
                     if !obj.3 {
-                        merge(&mut inputs, walk);
+                        merge(&mut inputs, walk, InputSource::View);
                     }
                 } else {
                     // A STABLE function may read session state through built-in calls, which
@@ -253,10 +253,14 @@ fn view_called(registry: &PolicyRegistry, walk: Option<&RlsWalk>, kind: OidKind,
     })
 }
 
-fn merge(inputs: &mut SmallVec<[SessionInputType; 4]>, walk: RlsWalk) {
-    for input in walk.session_rls_inputs {
-        if !inputs.contains(&input) {
-            inputs.push(input);
+/// Add a walk's inputs, found at `source`. An input read both by a policy and outside one keeps
+/// `View`, since a bypass session still evaluates the read outside the policy.
+fn merge(inputs: &mut SmallVec<[SessionInput; 4]>, walk: RlsWalk, source: InputSource) {
+    for kind in walk.session_rls_inputs {
+        match inputs.iter_mut().find(|input| input.kind == kind) {
+            Some(input) if source == InputSource::View => input.source = source,
+            Some(_) => {}
+            None => inputs.push(SessionInput { kind, source }),
         }
     }
 }
@@ -677,7 +681,7 @@ mod tests {
         assert_eq!(deps.cacheability, Cacheability::Cacheable);
         assert!(
             deps.session_rls_inputs
-                .contains(&SessionInputType::jwt_claim(&["sub"]))
+                .contains(&SessionInput::policy(SessionInputType::jwt_claim(&["sub"])))
         );
     }
 
@@ -737,7 +741,9 @@ mod tests {
         assert_eq!(deps.cacheability, Cacheability::Cacheable);
         assert!(
             deps.session_rls_inputs
-                .contains(&SessionInputType::guc("request.jwt.claim.sub"))
+                .contains(&SessionInput::policy(SessionInputType::guc(
+                    "request.jwt.claim.sub"
+                )))
         );
     }
 
@@ -800,14 +806,13 @@ mod tests {
         policy_table(&r, 110, "org_id = ((auth.jwt() ->> 'org_id'))");
         let deps = analyze(&r, &[110], r.generation());
         assert_eq!(deps.cacheability, Cacheability::Cacheable);
-        assert!(
-            deps.session_rls_inputs
-                .contains(&SessionInputType::jwt_claim(&["org_id"]))
-        );
+        assert!(deps.session_rls_inputs.contains(&SessionInput::policy(
+            SessionInputType::jwt_claim(&["org_id"])
+        )));
         assert!(
             !deps
                 .session_rls_inputs
-                .contains(&SessionInputType::jwt_claim(&[]))
+                .contains(&SessionInput::policy(SessionInputType::jwt_claim(&[])))
         );
     }
 
@@ -817,10 +822,9 @@ mod tests {
         policy_table(&r, 111, "x = (auth.jwt() -> 'app_metadata' ->> 'tenant')");
         let deps = analyze(&r, &[111], r.generation());
         assert_eq!(deps.cacheability, Cacheability::Cacheable);
-        assert!(
-            deps.session_rls_inputs
-                .contains(&SessionInputType::jwt_claim(&["app_metadata", "tenant"]))
-        );
+        assert!(deps.session_rls_inputs.contains(&SessionInput::policy(
+            SessionInputType::jwt_claim(&["app_metadata", "tenant"])
+        )));
     }
 
     /// Claim keys containing `.`, `/`, or `~` are carried verbatim as
@@ -832,10 +836,9 @@ mod tests {
         policy_table(&r, 112, "x = (auth.jwt() ->> 'https://example.com/role')");
         let deps = analyze(&r, &[112], r.generation());
         assert_eq!(deps.cacheability, Cacheability::Cacheable);
-        assert!(
-            deps.session_rls_inputs
-                .contains(&SessionInputType::jwt_claim(&["https://example.com/role"]))
-        );
+        assert!(deps.session_rls_inputs.contains(&SessionInput::policy(
+            SessionInputType::jwt_claim(&["https://example.com/role"])
+        )));
     }
 
     /// The inlined `auth.uid()` form as `pg_get_expr` renders it: string literals carry `::text`
@@ -853,12 +856,12 @@ mod tests {
         assert_eq!(deps.cacheability, Cacheability::Cacheable);
         assert!(
             deps.session_rls_inputs
-                .contains(&SessionInputType::jwt_claim(&["sub"]))
+                .contains(&SessionInput::policy(SessionInputType::jwt_claim(&["sub"])))
         );
         assert!(
             !deps
                 .session_rls_inputs
-                .contains(&SessionInputType::jwt_claim(&[]))
+                .contains(&SessionInput::policy(SessionInputType::jwt_claim(&[])))
         );
     }
 
@@ -876,7 +879,9 @@ mod tests {
         assert_eq!(deps.cacheability, Cacheability::Cacheable);
         assert!(
             deps.session_rls_inputs
-                .contains(&SessionInputType::guc("request.jwt.claim.sub"))
+                .contains(&SessionInput::policy(SessionInputType::guc(
+                    "request.jwt.claim.sub"
+                )))
         );
     }
 
@@ -935,7 +940,7 @@ mod tests {
         assert!(deps.rls_active_for_tables.contains(&300));
         assert!(
             deps.session_rls_inputs
-                .contains(&SessionInputType::jwt_claim(&["sub"]))
+                .contains(&SessionInput::policy(SessionInputType::jwt_claim(&["sub"])))
         );
     }
 
@@ -1214,7 +1219,7 @@ mod tests {
         assert!(deps.rls_active_for_tables.is_empty());
         assert_eq!(
             &*deps.session_rls_inputs,
-            &[SessionInputType::jwt_claim(&["sub"])]
+            &[SessionInput::view(SessionInputType::jwt_claim(&["sub"]))]
         );
         assert_eq!(deps.visited_functions.as_slice(), &[641]);
     }
@@ -1305,12 +1310,11 @@ mod tests {
         assert_eq!(deps.rls_active_for_tables.as_slice(), &[720]);
         assert!(
             deps.session_rls_inputs
-                .contains(&SessionInputType::jwt_claim(&["sub"]))
+                .contains(&SessionInput::view(SessionInputType::jwt_claim(&["sub"])))
         );
-        assert!(
-            deps.session_rls_inputs
-                .contains(&SessionInputType::jwt_claim(&["tenant"]))
-        );
+        assert!(deps.session_rls_inputs.contains(&SessionInput::policy(
+            SessionInputType::jwt_claim(&["tenant"])
+        )));
     }
 
     /// `auth.jwt` as function `func_oid` with the given volatility.
@@ -1367,7 +1371,7 @@ mod tests {
         assert_eq!(deps.cacheability, Cacheability::Cacheable);
         assert_eq!(
             &*deps.session_rls_inputs,
-            &[SessionInputType::jwt_claim(&["tenant"])]
+            &[SessionInput::view(SessionInputType::jwt_claim(&["tenant"]))]
         );
     }
 
@@ -1388,7 +1392,7 @@ mod tests {
             assert_eq!(deps.cacheability, Cacheability::Cacheable);
             assert_eq!(
                 &*deps.session_rls_inputs,
-                &[SessionInputType::Role],
+                &[SessionInput::view(SessionInputType::Role)],
                 "{role_expr}"
             );
         }
@@ -1421,7 +1425,7 @@ mod tests {
         assert_eq!(deps.cacheability, Cacheability::Cacheable);
         assert_eq!(
             &*deps.session_rls_inputs,
-            &[SessionInputType::jwt_claim(&["sub"])]
+            &[SessionInput::view(SessionInputType::jwt_claim(&["sub"]))]
         );
     }
 
@@ -1491,6 +1495,25 @@ mod tests {
         ));
     }
 
+    /// An input read both by a policy and outside one keeps `View`, whichever is found first, so a
+    /// bypass session still keys on it.
+    #[test]
+    fn input_read_outside_a_policy_keeps_view_source() {
+        let sub = SessionInputType::jwt_claim(&["sub"]);
+        for order in [
+            [InputSource::Policy, InputSource::View],
+            [InputSource::View, InputSource::Policy],
+        ] {
+            let mut inputs = SmallVec::new();
+            for source in order {
+                let mut walk = RlsWalk::default();
+                walk.session_rls_inputs.push(sub.clone());
+                merge(&mut inputs, walk, source);
+            }
+            assert_eq!(&*inputs, &[SessionInput::view(sub.clone())], "{order:?}");
+        }
+    }
+
     /// A function called from `FROM` keeps its whole input: the parser turns a function in `FROM`
     /// into a table reference, so the walk never sees the call.
     #[test]
@@ -1507,7 +1530,7 @@ mod tests {
         assert_eq!(deps.cacheability, Cacheability::Cacheable);
         assert!(
             deps.session_rls_inputs
-                .contains(&SessionInputType::jwt_claim(&[]))
+                .contains(&SessionInput::view(SessionInputType::jwt_claim(&[])))
         );
     }
 
@@ -1538,7 +1561,7 @@ mod tests {
         assert_eq!(deps.cacheability, Cacheability::Cacheable);
         assert_eq!(
             &*deps.session_rls_inputs,
-            &[SessionInputType::jwt_claim(&[])]
+            &[SessionInput::view(SessionInputType::jwt_claim(&[]))]
         );
     }
 

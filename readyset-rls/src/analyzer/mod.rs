@@ -5,7 +5,7 @@
 //! - Whether the query is RLS-aware (touches an RLS-active relation directly or transitively
 //!   through a view).
 //! - Whether the active policies fit the supported grammar.
-//! - Which [`SessionInputType`]s need to be folded into the shallow-cache key so per-session
+//! - Which [`SessionInput`]s need to be folded into the shallow-cache key so per-session
 //!   partitioning is correct.
 //!
 //! Out-of-grammar cases produce [`Cacheability::Refuse`] with a typed [`RefuseReason`] that flows
@@ -20,7 +20,7 @@ pub mod allowlist;
 pub mod grammar;
 
 use crate::policy_registry::PolicyRegistry;
-use crate::types::SessionInputType;
+use crate::types::SessionInput;
 
 /// Verdict for whether a cache may be created for a given user query.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -40,8 +40,8 @@ pub struct CacheSessionDeps {
     /// transitively through views).
     pub rls_active_for_tables: SmallVec<[Oid; 2]>,
     /// Session inputs the cache must hash into the lookup key. For `auth.jwt() ->> 'sub'` this
-    /// contains `JwtClaim(["sub"])`, not the whole-blob `JwtClaim([])`.
-    pub session_rls_inputs: Arc<[SessionInputType]>,
+    /// contains an input of kind `JwtClaim(["sub"])`, not the whole-blob `JwtClaim([])`.
+    pub session_rls_inputs: Arc<[SessionInput]>,
     /// Generation observed when this descriptor was produced; lets callers detect a stale analyzer
     /// result before installing the cache (a generation bump between Analyze and Install
     /// invalidates the dependency set).
