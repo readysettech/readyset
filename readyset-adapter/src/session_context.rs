@@ -434,10 +434,13 @@ impl SessionContext {
     ) -> Option<Arc<[SessionInputValue]>> {
         // Read role + bypass + trust under the same lock as the projection so a concurrent SET ROLE
         // or failed set_config batch never produces a mismatched tuple. Either trust gap routes
-        // off-cache (None); a bypass session collapses to the canonical shared bypass marker.
+        // off-cache (None); a bypass session collapses to the canonical shared bypass marker unless
+        // the cache reads the role, which bypass sessions still see.
         let inner = self.inner.read();
         if inner.trx_untrusted || inner.session_untrusted {
             None
+        } else if inputs.contains(&SessionInputType::Role) {
+            Some(Arc::from(compute_input_values(&inner, inputs)))
         } else if inner.bypass_rls {
             Some(Arc::from(vec![SessionInputValue::Bypass]))
         } else {
@@ -488,7 +491,8 @@ fn compute_input_values(
     let mut out = Vec::with_capacity(inputs.len() + 2);
     out.push(SessionInputValue::Role(inner.effective_role.clone()));
     out.push(SessionInputValue::SessionUser(inner.session_user.clone()));
-    for input in inputs {
+    // `Role` adds nothing beyond the identity above.
+    for input in inputs.iter().filter(|i| **i != SessionInputType::Role) {
         let value = resolve_input_value(inner, input).map(String::into_boxed_str);
         out.push(SessionInputValue::Rls(input.clone(), value));
     }
@@ -534,6 +538,7 @@ fn resolve_input_value(inner: &SessionInner, input: &SessionInputType) -> Option
             }
             lookup_guc(inner, name)
         }
+        _ => None,
     }
 }
 
@@ -654,6 +659,22 @@ mod tests {
     /// input set.
     fn part(s: &SessionContext, g: &Arc<[SessionInputType]>) -> Arc<[SessionInputValue]> {
         s.rls_input_values(g).expect("session should be keyable")
+    }
+
+    /// A cache reading the role keys bypass sessions by role instead of collapsing them onto the
+    /// shared bypass marker.
+    #[test]
+    fn role_input_keeps_bypass_sessions_apart() {
+        let role = Arc::from(vec![SessionInputType::Role]);
+        let a = ctx();
+        let b = ctx();
+        a.set_effective_role(SqlIdentifier::from("postgres"), true);
+        b.set_effective_role(SqlIdentifier::from("service_role"), true);
+        assert_ne!(part(&a, &role), part(&b, &role));
+        assert_eq!(
+            &*part(&a, &guc("request.method")),
+            &[SessionInputValue::Bypass]
+        );
     }
 
     #[test]

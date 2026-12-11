@@ -554,11 +554,15 @@ fn check_unary_op(op: UnaryOperator) -> Result<(), RefuseReason> {
 fn check_function_call(func: &FunctionExpr, walk: &mut RlsWalk) -> Result<(), RefuseReason> {
     let view = walk.walk_type == RlsWalkType::View;
     match func {
-        // Bare `current_user` / `session_user` / `user` are accepted: the
-        // scoped partition unconditionally folds in the effective role and
-        // session user, so a policy reading role identity is already keyed by
-        // it without any extra signal.
-        FunctionExpr::CurrentUser | FunctionExpr::SessionUser | FunctionExpr::SqlUser => Ok(()),
+        // Bare `current_user` / `session_user` / `user` are accepted: the scoped partition
+        // unconditionally folds in the effective role and session user. A policy's cache is always
+        // scoped, so it needs no extra signal; a view body records `Role` to get scoped.
+        FunctionExpr::CurrentUser | FunctionExpr::SessionUser | FunctionExpr::SqlUser => {
+            if view {
+                walk.session_rls_inputs.push(SessionInputType::Role);
+            }
+            Ok(())
+        }
 
         FunctionExpr::Udf {
             schema,
@@ -1365,6 +1369,39 @@ mod tests {
             &*deps.session_rls_inputs,
             &[SessionInputType::jwt_claim(&["tenant"])]
         );
+    }
+
+    /// A view filtering on the caller's role over a plain table records `Role`, so its cache is
+    /// scoped by role rather than shared.
+    #[test]
+    fn view_definition_records_role_read() {
+        for role_expr in ["CURRENT_USER", "SESSION_USER", "USER"] {
+            let r = registry();
+            plain_table(&r, 890);
+            view_defined_as(
+                &r,
+                891,
+                &[(OidKind::Rel, 890)],
+                &format!("SELECT t.id FROM public.t WHERE t.owner = {role_expr}"),
+            );
+            let deps = analyze(&r, &[891], r.generation());
+            assert_eq!(deps.cacheability, Cacheability::Cacheable);
+            assert_eq!(
+                &*deps.session_rls_inputs,
+                &[SessionInputType::Role],
+                "{role_expr}"
+            );
+        }
+    }
+
+    /// A policy reading the role records no input: its RLS-active table already scopes the cache.
+    #[test]
+    fn policy_role_read_records_no_input() {
+        let r = registry();
+        policy_table(&r, 892, "owner = current_user");
+        let deps = analyze(&r, &[892], r.generation());
+        assert_eq!(deps.cacheability, Cacheability::Cacheable);
+        assert!(deps.session_rls_inputs.is_empty());
     }
 
     /// A view that reads the session only through a built-in records no function dependency, so

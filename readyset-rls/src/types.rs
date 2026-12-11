@@ -55,6 +55,10 @@ pub enum SessionInputType {
     /// An allowlisted GUC read via `current_setting`, e.g.
     /// `request.jwt.claim.sub` or `request.method`.
     Guc(Box<str>),
+    /// The caller's role identity, read via `current_user` / `session_user` / `user`. Every scoped
+    /// key already carries the effective role and session user, so this input only marks the cache
+    /// as scoped and keeps bypass sessions keyed by role.
+    Role,
 }
 
 impl SessionInputType {

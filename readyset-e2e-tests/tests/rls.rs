@@ -3635,6 +3635,98 @@ async fn pg_rls_shallow_cache_unkeyable_view_is_refused_extended() {
     run_unkeyable_view_is_refused(Protocol::Extended).await;
 }
 
+/// A view over a plain table that filters on `current_user` must be cached per role rather than
+/// shared: each role reads only its own row from the cache. With `bypass`, both roles carry
+/// BYPASSRLS, which skips policies but not the view's filter, so they must not share an entry
+/// either.
+async fn run_role_read_in_view(proto: Protocol, bypass: bool) {
+    init_test_logging();
+
+    let test_name = derive_test_name();
+    PostgreSQLAdapter::recreate_database(&test_name).await;
+    setup_todos_upstream(&test_name).await;
+    let (first, second) = if bypass {
+        ("view_bypass_a", "view_bypass_b")
+    } else {
+        ("view_role_a", "view_role_b")
+    };
+    let attr = if bypass { "BYPASSRLS" } else { "NOBYPASSRLS" };
+    let mut stmts = Vec::new();
+    for role in [first, second] {
+        // Roles are cluster-wide and may survive a prior run.
+        stmts.push(format!(
+            "DO $$ BEGIN \
+               IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = '{role}') THEN \
+                 CREATE ROLE {role} NOLOGIN; \
+               END IF; \
+             END $$"
+        ));
+        stmts.push(format!("ALTER ROLE {role} WITH {attr} NOLOGIN"));
+    }
+    stmts.extend([
+        format!("INSERT INTO api.docs VALUES (10, '{first}', 'first'), (11, '{second}', 'second')"),
+        "CREATE VIEW api.my_docs AS \
+         SELECT id, owner_id, body FROM api.docs WHERE owner_id = current_user"
+            .to_string(),
+        "GRANT SELECT ON api.my_docs TO PUBLIC".to_string(),
+    ]);
+    run_upstream(
+        &test_name,
+        &stmts.iter().map(String::as_str).collect::<Vec<_>>(),
+    )
+    .await;
+
+    let (rs, _handle, shutdown_tx) = connect_rls(&test_name).await;
+    let view = "SELECT * FROM api.my_docs";
+    rs.simple_query(&format!("SET ROLE {first}"))
+        .await
+        .expect("set role");
+    rs.simple_query(&format!(
+        "CREATE SHALLOW CACHE POLICY TTL 300 SECONDS FROM {view}"
+    ))
+    .await
+    .expect("create cache");
+    assert_owner_ids_cached(&rs, proto, view, &[first], "first role reads its row").await;
+    rs.simple_query(&format!("SET ROLE {second}"))
+        .await
+        .expect("set role");
+    assert_owner_ids_cached(&rs, proto, view, &[second], "second role reads its row").await;
+    rs.simple_query(&format!("SET ROLE {first}"))
+        .await
+        .expect("set role");
+    assert_owner_ids_cached(&rs, proto, view, &[first], "first role still reads its row").await;
+
+    shutdown_tx.shutdown().await;
+}
+
+#[test]
+#[tags(serial)]
+#[upstream(postgres)]
+async fn pg_rls_shallow_cache_role_read_in_view_simple() {
+    run_role_read_in_view(Protocol::Simple, false).await;
+}
+
+#[test]
+#[tags(serial)]
+#[upstream(postgres)]
+async fn pg_rls_shallow_cache_role_read_in_view_extended() {
+    run_role_read_in_view(Protocol::Extended, false).await;
+}
+
+#[test]
+#[tags(serial)]
+#[upstream(postgres)]
+async fn pg_rls_shallow_cache_role_read_in_view_bypass_simple() {
+    run_role_read_in_view(Protocol::Simple, true).await;
+}
+
+#[test]
+#[tags(serial)]
+#[upstream(postgres)]
+async fn pg_rls_shallow_cache_role_read_in_view_bypass_extended() {
+    run_role_read_in_view(Protocol::Extended, true).await;
+}
+
 /// Toggling `security_invoker` on a view over an RLS-active table must be observed. Turning it off
 /// makes the view owner-context, which is not representable per session, so reads must go
 /// upstream; turning it back on must make the view cacheable per tenant again. `security_invoker`
