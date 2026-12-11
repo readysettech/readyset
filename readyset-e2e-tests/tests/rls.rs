@@ -3437,9 +3437,11 @@ async fn run_immutable_function_beneath_view(proto: Protocol) {
         .await
         .expect("set role");
     set_sub_claim(&rs, proto, "bob").await;
-    rs.simple_query(&format!("CREATE SHALLOW CACHE POLICY TTL 300 SECONDS FROM {view}"))
-        .await
-        .expect("create cache");
+    rs.simple_query(&format!(
+        "CREATE SHALLOW CACHE POLICY TTL 300 SECONDS FROM {view}"
+    ))
+    .await
+    .expect("create cache");
     assert_owner_ids_cached(&rs, proto, view, &["alice", "bob"], "bob reads every row").await;
     set_sub_claim(&rs, proto, "alice").await;
     assert_owner_ids_cached(&rs, proto, view, &["alice", "bob"], "alice reads every row").await;
