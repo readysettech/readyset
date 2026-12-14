@@ -1,6 +1,7 @@
 use mysql_async::SslOpts;
 use native_tls::{Certificate, TlsConnector};
 use pem::Pem;
+use postgres_native_tls::set_postgresql_alpn;
 
 use readyset_errors::ReadySetResult;
 
@@ -28,11 +29,13 @@ impl ServerCertVerification {
     }
 }
 
-/// Return a connector suitable for establishing a TLS connection.
+/// Return a connector suitable for establishing a TLS connection to PostgreSQL. It requests the
+/// `postgresql` ALPN protocol, which servers require for direct TLS negotiation.
 pub fn get_tls_connector(
     verification: &ServerCertVerification,
 ) -> native_tls::Result<TlsConnector> {
     let mut builder = TlsConnector::builder();
+    set_postgresql_alpn(&mut builder);
 
     match verification {
         ServerCertVerification::Default => {}
@@ -67,5 +70,44 @@ pub fn get_mysql_tls_config(verification: &ServerCertVerification) -> Option<Ssl
         ServerCertVerification::None => {
             Some(SslOpts::default().with_danger_accept_invalid_certs(true))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use tokio::io::AsyncReadExt;
+    use tokio::net::TcpListener;
+    use tokio_postgres::config::{SslMode, SslNegotiation};
+
+    use super::*;
+    use crate::DatabaseURL;
+
+    #[tokio::test]
+    async fn postgres_connector_requests_postgresql_alpn() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut config = tokio_postgres::Config::new();
+        config
+            .host("127.0.0.1")
+            .port(listener.local_addr().unwrap().port())
+            .ssl_mode(SslMode::Require)
+            .ssl_negotiation(SslNegotiation::Direct);
+        // The connection fails once the listener closes it.
+        let client = tokio::spawn(async move {
+            let _ = DatabaseURL::PostgreSQL(config)
+                .connect(&ServerCertVerification::None)
+                .await;
+        });
+
+        // Read the TLS record holding the ClientHello: a 5-byte header ending in its length.
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut header = [0; 5];
+        socket.read_exact(&mut header).await.unwrap();
+        let mut hello = vec![0; u16::from_be_bytes([header[3], header[4]]).into()];
+        socket.read_exact(&mut hello).await.unwrap();
+        drop(socket);
+        client.await.unwrap();
+
+        // ALPN protocol names are length-prefixed in the ClientHello.
+        assert!(hello.windows(11).any(|w| w == b"\x0apostgresql"));
     }
 }

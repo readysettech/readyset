@@ -311,6 +311,7 @@ impl<'a> NoriaAdapter<'a> {
                     let noria = noria.clone();
                     let connector = {
                         let mut builder = native_tls::TlsConnector::builder();
+                        postgres_native_tls::set_postgresql_alpn(&mut builder);
                         if config.disable_upstream_ssl_verification {
                             builder.danger_accept_invalid_certs(true);
                         }
