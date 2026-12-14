@@ -1624,13 +1624,15 @@ where
             if let Some(reason) = acl_reason {
                 self.state.pending_proxy_reason = Some(reason);
                 true
-            } else if matches!(policy, TrxCachePolicy::Always) {
-                false
             } else {
-                let is_recovering = cached_statement.in_fallback_recovery(
-                    self.settings.query_max_failure_duration,
-                    self.settings.fallback_recovery_duration,
-                );
+                // ALWAYS pins the cache through fallback recovery and unsupported executes.
+                let pinned = matches!(policy, TrxCachePolicy::Always);
+                let is_recovering = !pinned
+                    && cached_statement.in_fallback_recovery(
+                        self.settings.query_max_failure_duration,
+                        self.settings.fallback_recovery_duration,
+                    );
+                let is_unsupported = !pinned && cached_statement.is_unsupported_execute();
                 let has_cache = matches!(
                     &cached_statement.prep.inner,
                     PrepareResultInner::Noria(_)
@@ -1644,8 +1646,7 @@ where
                         "deep"
                     };
                 // A bypassed cache is only worth reporting when the policy is why we fell back.
-                let record_skip =
-                    has_cache && !is_recovering && !cached_statement.is_unsupported_execute();
+                let record_skip = has_cache && !is_recovering && !is_unsupported;
                 let skip_reason = SelectRouter::cache_skip_reason(
                     self.state.proxy_state,
                     &mut self.state.write_tracker,
@@ -1666,7 +1667,7 @@ where
                     self.state.pending_proxy_reason = Some(reason);
                 }
 
-                cached_statement.is_unsupported_execute() || is_recovering || skip_reason.is_some()
+                is_unsupported || is_recovering || skip_reason.is_some()
             }
         };
 

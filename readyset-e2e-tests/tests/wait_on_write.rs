@@ -423,6 +423,35 @@ async fn reads_skip_the_caches_until_a_write_is_confirmed() {
     s.shutdown_tx.shutdown().await;
 }
 
+/// A cache read in every transaction is skipped too after an unconfirmed write.
+#[tokio::test(flavor = "multi_thread")]
+#[tags(serial, slow)]
+#[upstream(postgres, 15)]
+async fn an_always_cache_is_skipped_after_an_unconfirmed_write() {
+    let mut s = setup("wait_on_write_always", Some(300)).await;
+    let read = "SELECT v FROM t WHERE id = $1";
+    s.readyset
+        .simple_query(&format!("CREATE CACHE ALWAYS FROM {read}"))
+        .await
+        .unwrap();
+    eventually! {
+        s.readyset.query(read, &[&1]).await.unwrap();
+        matches!(last_target(&s.readyset).await.0, QueryDestination::Readyset(_))
+    }
+    s.handle.stop_replication(None).await.unwrap();
+
+    run(&s, &["UPDATE t SET v = 11 WHERE id = 1"]).await;
+    for _ in 0..2 {
+        let rows = s.readyset.query(read, &[&1]).await.unwrap();
+        assert_eq!(rows[0].get::<_, i32>(0), 11);
+        assert_eq!(
+            last_target(&s.readyset).await,
+            (QueryDestination::Upstream, "unconfirmed_write".to_owned())
+        );
+    }
+
+    s.shutdown_tx.shutdown().await;
+}
 struct MySqlSetup {
     readyset: mysql_async::Conn,
     handle: Handle,
