@@ -4,7 +4,7 @@ use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::time::{timeout_at, Instant};
 use tokio_native_tls::TlsAcceptor;
-use tracing::{debug, error, info};
+use tracing::{debug, error, info, warn};
 
 use database_utils::TlsMode;
 
@@ -12,7 +12,15 @@ use crate::channel::Channel;
 use crate::error::Error;
 use crate::message::FrontendMessage;
 use crate::protocol::Protocol;
-use crate::PsqlBackend;
+use crate::{PsqlBackend, ALPN_PROTOCOL};
+
+/// The first byte of a TLS handshake record. A client using direct TLS negotiation sends one
+/// first, where a startup message or SSLRequest would start with the high byte of its length.
+const TLS_HANDSHAKE_RECORD: u8 = 0x16;
+
+/// Whether the server can select an ALPN protocol, which direct TLS clients require. The macOS
+/// TLS backend cannot.
+const DIRECT_TLS_SUPPORTED: bool = !cfg!(target_vendor = "apple");
 
 /// A helper struct that can be used to run a `Protocol` on a `Backend` and `Channel`.
 pub struct Runner<B: PsqlBackend, C> {
@@ -48,12 +56,30 @@ impl<B: PsqlBackend> Runner<B, tokio::net::TcpStream> {
         connect_timeout: Duration,
     ) {
         let deadline = Instant::now() + connect_timeout;
+        let peer = byte_channel.peer_addr().ok();
         // If the tls_acceptor is not set, force TlsMode to Disabled
-        let protocol = Protocol::new(if tls_acceptor.is_some() {
+        let tls_mode = if tls_acceptor.is_some() {
             tls_mode
         } else {
             TlsMode::Disabled
-        });
+        };
+        let protocol = Protocol::new(tls_mode);
+
+        // A timeout or a closed socket here is handled by the main loop.
+        let mut first_byte = [0; 1];
+        let direct_tls = matches!(
+            timeout_at(deadline, byte_channel.peek(&mut first_byte)).await,
+            Ok(Ok(1..))
+        ) && first_byte[0] == TLS_HANDSHAKE_RECORD;
+        if direct_tls && (tls_mode == TlsMode::Disabled || !DIRECT_TLS_SUPPORTED) {
+            warn!(
+                ?peer,
+                ?tls_mode,
+                supported = DIRECT_TLS_SUPPORTED,
+                "Rejecting direct TLS connection"
+            );
+            return;
+        }
 
         let mut runner = Runner {
             backend,
@@ -63,7 +89,11 @@ impl<B: PsqlBackend> Runner<B, tokio::net::TcpStream> {
         };
 
         // Connection has closed or is waiting for tls handshake
-        let loop_status = runner.main_loop(deadline).await;
+        let loop_status = if direct_tls {
+            MainLoopStatus::RestartWithTls
+        } else {
+            runner.main_loop(deadline).await
+        };
 
         if let (MainLoopStatus::RestartWithTls, Some(acceptor)) = (loop_status, &tls_acceptor) {
             let backend = runner.backend;
@@ -78,6 +108,16 @@ impl<B: PsqlBackend> Runner<B, tokio::net::TcpStream> {
             match stream {
                 Ok(stream) => {
                     debug!("Established TLS connection");
+                    if direct_tls {
+                        // As in PostgreSQL, a direct TLS client must negotiate our ALPN protocol.
+                        match stream.get_ref().negotiated_alpn() {
+                            Ok(Some(alpn)) if alpn == ALPN_PROTOCOL.as_bytes() => {}
+                            alpn => {
+                                warn!(?peer, ?alpn, "Rejecting direct TLS connection without ALPN");
+                                return;
+                            }
+                        }
+                    }
                     protocol.completed_ssl_handshake(
                         stream
                             .get_ref()

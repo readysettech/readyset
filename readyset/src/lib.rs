@@ -1004,7 +1004,12 @@ impl Options {
         }
     }
 
-    pub fn tls_acceptor(&self) -> anyhow::Result<Option<Arc<TlsAcceptor>>> {
+    /// Builds the TLS acceptor for client connections, selecting the first of `alpn_protocols` that
+    /// the client offers.
+    pub fn tls_acceptor(
+        &self,
+        alpn_protocols: &[&str],
+    ) -> anyhow::Result<Option<Arc<TlsAcceptor>>> {
         let Some(ref path) = self.readyset_identity_file else {
             return Ok(None);
         };
@@ -1020,9 +1025,10 @@ impl Options {
 
         let tls_identity = native_tls::Identity::from_pkcs12(&identity, password)?;
 
-        Ok(Some(Arc::new(TlsAcceptor::from(
-            native_tls::TlsAcceptor::new(tls_identity)?,
-        ))))
+        let acceptor = native_tls::TlsAcceptor::builder(tls_identity)
+            .accept_alpn(alpn_protocols)
+            .build()?;
+        Ok(Some(Arc::new(TlsAcceptor::from(acceptor))))
     }
 
     fn process_pair(&self, pair: &str) -> Result<(String, String), anyhow::Error> {

@@ -1,23 +1,25 @@
+use std::assert_matches;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 use std::vec;
 
 use futures::stream;
+use postgres_native_tls::{set_postgresql_alpn, MakeTlsConnector};
 use postgres_protocol::Oid;
 use postgres_types::Type;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::oneshot;
 use tokio_native_tls::{native_tls, TlsAcceptor};
-use tokio_postgres::config::SslMode;
+use tokio_postgres::config::{SslMode, SslNegotiation};
 use tokio_postgres::Config;
 
 use database_utils::tls::ServerCertVerification;
 use database_utils::{DatabaseURL, QueryableConnection, TlsMode};
 use psql_srv::{
     run_backend, Credentials, CredentialsNeeded, Error, PsqlBackend, PsqlSrvRow, TransferFormat,
-    DEFAULT_CONNECT_TIMEOUT,
+    ALPN_PROTOCOL, DEFAULT_CONNECT_TIMEOUT,
 };
 use readyset_adapter_types::{DeallocateId, PreparedStatementType};
 use readyset_util::redacted::RedactedString;
@@ -145,15 +147,17 @@ async fn connect() {
     conn.query_drop("FAKE QUERY").await.unwrap();
 }
 
-/// Serves one connection with a short connect timeout, returning the port and the server task.
+const SHORT_CONNECT_TIMEOUT: Duration = Duration::from_millis(200);
+
+/// Serves one connection with the given connect timeout, returning the port and the server task.
 async fn serve_with_connect_timeout(
     tls_acceptor: Option<Arc<TlsAcceptor>>,
+    timeout: Duration,
 ) -> (u16, tokio::task::JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let server = tokio::spawn(async move {
         let (socket, _) = listener.accept().await.unwrap();
-        let timeout = Duration::from_millis(200);
         run_backend(
             TestBackend,
             socket,
@@ -181,7 +185,7 @@ async fn assert_closed(server: tokio::task::JoinHandle<()>, mut stream: TcpStrea
 
 #[tokio::test(flavor = "multi_thread")]
 async fn startup_times_out() {
-    let (port, server) = serve_with_connect_timeout(None).await;
+    let (port, server) = serve_with_connect_timeout(None, SHORT_CONNECT_TIMEOUT).await;
     let stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
     assert_closed(server, stream).await;
 }
@@ -194,7 +198,8 @@ async fn tls_handshake_times_out() {
     let tls_acceptor = Arc::new(TlsAcceptor::from(
         native_tls::TlsAcceptor::new(identity).unwrap(),
     ));
-    let (port, server) = serve_with_connect_timeout(Some(tls_acceptor)).await;
+    let (port, server) =
+        serve_with_connect_timeout(Some(tls_acceptor), SHORT_CONNECT_TIMEOUT).await;
 
     // Send an SSLRequest, read the server's agreement, then never start the TLS handshake.
     let mut stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
@@ -210,7 +215,7 @@ async fn tls_handshake_times_out() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn authenticated_session_outlives_connect_timeout() {
-    let (port, _server) = serve_with_connect_timeout(None).await;
+    let (port, _server) = serve_with_connect_timeout(None, SHORT_CONNECT_TIMEOUT).await;
     let mut config = Config::default();
     config
         .host("127.0.0.1")
@@ -224,4 +229,94 @@ async fn authenticated_session_outlives_connect_timeout() {
 
     tokio::time::sleep(Duration::from_secs(1)).await;
     conn.query_drop("FAKE QUERY").await.unwrap();
+}
+
+fn alpn_tls_acceptor() -> Arc<TlsAcceptor> {
+    let identity =
+        native_tls::Identity::from_pkcs12(include_bytes!("tls_certs/keyStore.p12"), "password")
+            .unwrap();
+    let acceptor = native_tls::TlsAcceptor::builder(identity)
+        .accept_alpn(&[ALPN_PROTOCOL])
+        .build()
+        .unwrap();
+    Arc::new(TlsAcceptor::from(acceptor))
+}
+
+fn tls_connector(alpn: bool) -> native_tls::TlsConnector {
+    let mut builder = native_tls::TlsConnector::builder();
+    builder.danger_accept_invalid_certs(true);
+    if alpn {
+        set_postgresql_alpn(&mut builder);
+    }
+    builder.build().unwrap()
+}
+
+fn direct_tls_config(port: u16) -> Config {
+    let mut config = Config::default();
+    config
+        .host("127.0.0.1")
+        .port(port)
+        .dbname("foo")
+        .ssl_mode(SslMode::Require)
+        .ssl_negotiation(SslNegotiation::Direct);
+    config
+}
+
+#[cfg(not(target_vendor = "apple"))]
+#[tokio::test(flavor = "multi_thread")]
+async fn direct_tls_connect() {
+    let (port, _server) =
+        serve_with_connect_timeout(Some(alpn_tls_acceptor()), DEFAULT_CONNECT_TIMEOUT).await;
+    let (client, connection) = direct_tls_config(port)
+        .connect(MakeTlsConnector::new(tls_connector(true)))
+        .await
+        .unwrap();
+    tokio::spawn(connection);
+    client.simple_query("FAKE QUERY").await.unwrap();
+}
+
+#[cfg(not(target_vendor = "apple"))]
+#[tokio::test(flavor = "multi_thread")]
+async fn direct_tls_selects_alpn() {
+    let (port, _server) =
+        serve_with_connect_timeout(Some(alpn_tls_acceptor()), DEFAULT_CONNECT_TIMEOUT).await;
+    let stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    let stream = tokio_native_tls::TlsConnector::from(tls_connector(true))
+        .connect("localhost", stream)
+        .await
+        .unwrap();
+    let alpn = stream.get_ref().negotiated_alpn().unwrap();
+    assert_eq!(alpn.as_deref(), Some(ALPN_PROTOCOL.as_bytes()));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn direct_tls_without_alpn_is_rejected() {
+    let (port, server) =
+        serve_with_connect_timeout(Some(alpn_tls_acceptor()), DEFAULT_CONNECT_TIMEOUT).await;
+    let connected = direct_tls_config(port)
+        .connect(MakeTlsConnector::new(tls_connector(false)))
+        .await;
+    assert!(connected.is_err());
+    tokio::time::timeout(Duration::from_secs(5), server)
+        .await
+        .expect("server did not close the connection")
+        .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn direct_tls_without_tls_is_rejected() {
+    let (port, server) = serve_with_connect_timeout(None, DEFAULT_CONNECT_TIMEOUT).await;
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    // The start of a TLS ClientHello record.
+    stream
+        .write_all(&[0x16, 0x03, 0x01, 0x00, 0x05])
+        .await
+        .unwrap();
+    // The connect timeout is 10 seconds, so a quick close shows the server did not wait for it.
+    let read = tokio::time::timeout(Duration::from_secs(5), stream.read(&mut [0; 1]))
+        .await
+        .expect("server did not close the connection");
+    // Closing with our bytes unread may reset the connection in place of a clean EOF.
+    assert_matches!(read, Ok(0) | Err(_));
+    server.await.unwrap();
 }

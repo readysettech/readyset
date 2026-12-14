@@ -21,6 +21,7 @@ futures = { workspace = true }
 futures-util = { workspace = true }
 metrics = { workspace = true }
 mysql_common = { workspace = true }
+native-tls = { workspace = true, features = ["alpn-accept"] }
 regex = { workspace = true }
 reqwest = { workspace = true, features = ["json"] }
 serde_json = { workspace = true }

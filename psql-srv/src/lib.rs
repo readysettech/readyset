@@ -224,6 +224,10 @@ pub enum QueryResponse<R> {
 /// How long a client gets to complete the TLS handshake and authenticate by default.
 pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// The ALPN protocol a PostgreSQL server selects during the TLS handshake. Clients that use direct
+/// TLS negotiation (`sslnegotiation=direct`) require it.
+pub const ALPN_PROTOCOL: &str = "postgresql";
+
 /// Run a `Backend` on the provided bytestream until the frontend sends Terminate or closes the
 /// bytestream.
 ///
@@ -234,7 +238,8 @@ pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 ///   `run_backend` returns and `channel` is closed.
 /// * `enable_statement_logging` - Whether to log statements received from the client.
 /// * `tls_acceptor` - An object that performs a TLS handshake and creates a `TlsStream` or returns
-///   an error.
+///   an error. Clients may start TLS with an SSLRequest or, using direct TLS negotiation, with the
+///   handshake itself; a direct client must negotiate [`ALPN_PROTOCOL`].
 /// * `connect_timeout` - How long the client has to complete the TLS handshake and authenticate
 ///   before the connection is closed.
 pub async fn run_backend<B: PsqlBackend>(
