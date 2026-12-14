@@ -161,8 +161,11 @@ impl Display for Graphviz<'_> {
             );
         }
 
-        // replay paths
+        // replay paths, of the nodes in the graph
         for (src, paths) in &self.materializations.paths {
+            if !nodes.contains(src) {
+                continue;
+            }
             let constants = self.materializations.replay_constants.get(src);
             for (tag, (index, dsts)) in paths {
                 let s = "&nbsp;&nbsp;";

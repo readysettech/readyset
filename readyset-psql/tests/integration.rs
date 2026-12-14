@@ -1265,6 +1265,47 @@ async fn explain_graphviz() {
     shutdown_tx.shutdown().await;
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn explain_graphviz_for_cache_draws_only_its_nodes() {
+    let (opts, _handle, shutdown_tx) = setup().await;
+    let conn = connect(opts).await;
+    for statement in [
+        "CREATE TABLE users (id int PRIMARY KEY, country text)",
+        "CREATE TABLE orders (id int PRIMARY KEY, user_id int)",
+        "CREATE CACHE c1 FROM SELECT id FROM users WHERE country = 'EG'",
+        "CREATE CACHE c2 FROM SELECT count(*) FROM users \
+         JOIN orders ON orders.user_id = users.id WHERE users.country = 'EG'",
+    ] {
+        conn.simple_query(statement).await.unwrap();
+    }
+    for cache in ["c1", "c2"] {
+        let res = conn
+            .simple_query(&format!("EXPLAIN GRAPHVIZ FOR CACHE {cache}"))
+            .await
+            .unwrap();
+        let Some(SimpleQueryMessage::Row(row)) = res.first() else {
+            panic!("Expected row");
+        };
+        let dot = row.get(0).unwrap();
+        let declared: Vec<&str> = dot
+            .lines()
+            .filter_map(|line| Some(line.trim().split_once(" [label=")?.0))
+            .collect();
+        for (from, rest) in dot
+            .lines()
+            .filter_map(|line| line.trim().split_once(" -> "))
+        {
+            let to = rest.split(' ').next().unwrap_or_default();
+            assert!(
+                declared.contains(&from) && declared.contains(&to),
+                "{cache}: {from} -> {to}"
+            );
+        }
+    }
+
+    shutdown_tx.shutdown().await;
+}
+
 #[ignore]
 #[tokio::test(flavor = "multi_thread")]
 async fn unordered_params_are_unsupported() {
