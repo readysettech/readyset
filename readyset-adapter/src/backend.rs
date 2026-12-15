@@ -2495,8 +2495,8 @@ where
     /// Update session state for a transaction boundary statement, which must be a
     /// StartTransaction, Commit, or Rollback. BEGIN starts a transaction in the `ProxyState`
     /// machine and clears the [`SessionWriteTracker`] timestamp. COMMIT ends the transaction and
-    /// refreshes the timestamp if it is set. A ROLLBACK that ends the transaction clears the
-    /// timestamp. When the transaction ends, the session drops its transaction-local settings and
+    /// refreshes the timestamp if it is set. A ROLLBACK that ends the transaction, or a COMMIT
+    /// whose `result` shows it rolled back, clears the timestamp. When the transaction ends, the session drops its transaction-local settings and
     /// role. A ROLLBACK, a COMMIT whose `result` shows it failed or rolled back, or a ROLLBACK TO
     /// SAVEPOINT that succeeded makes Readyset read back the settings the transaction changed. A
     /// COMMIT AND CHAIN or ROLLBACK AND CHAIN that succeeded then starts a transaction as BEGIN
@@ -2516,13 +2516,19 @@ where
             }
             SqlQuery::Commit(stmt) => {
                 proxy_state.end_transaction();
-                write_tracker.on_commit();
                 match result {
                     Ok(QueryResult::Upstream(result, ..)) if DB::commit_rolled_back(result) => {
+                        write_tracker.on_rollback();
                         transaction_settings.rollback()
                     }
-                    Ok(_) => transaction_settings.commit(),
-                    Err(_) => transaction_settings.rollback(),
+                    Ok(_) => {
+                        write_tracker.on_commit();
+                        transaction_settings.commit()
+                    }
+                    Err(_) => {
+                        write_tracker.on_commit();
+                        transaction_settings.rollback()
+                    }
                 }
                 if let Some(session) = session {
                     session.on_trx_end();
@@ -2577,12 +2583,17 @@ where
             SqlQuery::Commit(stmt) => {
                 // A COMMIT ends the transaction even when it fails.
                 let result = upstream.commit(stmt).await;
+                let rolled_back = matches!(&result, Ok(result) if DB::commit_rolled_back(result));
                 match &result {
-                    Ok(result) if !DB::commit_rolled_back(result) => transaction_settings.commit(),
+                    Ok(_) if !rolled_back => transaction_settings.commit(),
                     _ => transaction_settings.rollback(),
                 }
                 proxy_state.end_transaction();
-                write_tracker.on_commit();
+                if rolled_back {
+                    write_tracker.on_rollback();
+                } else {
+                    write_tracker.on_commit();
+                }
                 let result = result?;
                 if stmt.chain {
                     proxy_state.start_transaction();

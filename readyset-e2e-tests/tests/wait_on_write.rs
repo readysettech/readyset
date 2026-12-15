@@ -591,6 +591,30 @@ async fn a_read_waits_for_a_transaction_that_set_a_local_read_wait() {
     s.shutdown_tx.shutdown().await;
 }
 
+/// Postgres answers the COMMIT of a transaction that an error aborted with ROLLBACK. It committed
+/// no write, so the session's next read does not wait for one.
+#[tokio::test(flavor = "multi_thread")]
+#[tags(serial, slow)]
+#[upstream(postgres, 15)]
+async fn a_commit_that_rolled_back_leaves_reads_on_the_cache() {
+    let mut s = setup_reads("wait_on_read_commit_rolled_back", 300).await;
+    wait_for_cache(&s.readyset).await;
+    s.handle.stop_replication(None).await.unwrap();
+
+    for extended in [false, true] {
+        run(&s, &["BEGIN", "UPDATE t SET v = 20 WHERE id = 1"]).await;
+        s.readyset.simple_query("SELECT 1/0").await.unwrap_err();
+        if extended {
+            s.readyset.execute("COMMIT", &[]).await.unwrap();
+        } else {
+            s.readyset.simple_query("COMMIT").await.unwrap();
+        }
+        assert_reads_cache(&s.readyset).await;
+    }
+
+    s.shutdown_tx.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 #[tags(serial, slow)]
 #[upstream(postgres, 15)]
