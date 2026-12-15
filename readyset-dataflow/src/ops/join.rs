@@ -1336,22 +1336,36 @@ impl Ingredient for Join {
         // reminder: this function *only* gets called for column indices that are sourced from
         // both parents
 
-        // First, which side does each column come from?
+        // First, which sides does each column go to?
         let mut left_cols = vec![];
         let mut right_cols = vec![];
         let mut col_sides = vec![];
         for &col in miss.column_indices.iter() {
+            // A join column's value goes to both parents, so each replay holds only rows at that
+            // value, unless the right input is fully materialized: the join then looks the right
+            // input up on its join columns.
             let (left_idx, right_idx) = self.resolve_col(col);
-            if let Some(li) = left_idx {
-                left_cols.push(li);
-                col_sides.push(Side::Left);
-            } else if let Some(ri) = right_idx {
-                right_cols.push(ri);
-                col_sides.push(Side::Right);
-            } else {
+            let right_idx = right_idx.filter(|_| left_idx.is_none() || !self.rhs_full_mat);
+            if left_idx.is_none() && right_idx.is_none() {
                 internal!("could not resolve col {} in join upquery", col);
             }
+            left_cols.extend(left_idx);
+            right_cols.extend(right_idx);
+            col_sides.push((left_idx.is_some(), right_idx.is_some()));
         }
+        // Puts each value of a key into the key of each side its column goes to.
+        let split = |values: Vec1<DfValue>, left: &mut Vec<DfValue>, right: &mut Vec<DfValue>| {
+            for (value, &(to_left, to_right)) in values.into_iter().zip(&col_sides) {
+                match (to_left, to_right) {
+                    (true, true) => {
+                        left.push(value.clone());
+                        right.push(value);
+                    }
+                    (true, false) => left.push(value),
+                    (false, _) => right.push(value),
+                }
+            }
+        };
 
         // Now, split each of the keys into an upquery to each of the left and the right
         let mut left_keys = Vec::with_capacity(miss.missed_keys.len());
@@ -1361,12 +1375,7 @@ impl Ingredient for Join {
                 KeyComparison::Equal(key) => {
                     let mut left_key = Vec::with_capacity(left_cols.len());
                     let mut right_key = Vec::with_capacity(right_cols.len());
-                    for (value, side) in key.into_iter().zip(&col_sides) {
-                        match side {
-                            Side::Left => left_key.push(value),
-                            Side::Right => right_key.push(value),
-                        }
-                    }
+                    split(key, &mut left_key, &mut right_key);
 
                     // If either of these is empty, that means the columns weren't actually
                     // straddling both parents - which is an invariant of this function!
@@ -1390,23 +1399,19 @@ impl Ingredient for Join {
                         upper.as_ref().map(|_| Vec::with_capacity(right_cols.len()));
 
                     if let Some(lower_endpoint) = into_bound_endpoint(lower.into()) {
-                        for (value, side) in lower_endpoint.into_iter().zip(&col_sides) {
-                            match side {
-                                Side::Left => left_lower.inner_mut(),
-                                Side::Right => right_lower.inner_mut(),
-                            }
-                            .push(value);
-                        }
+                        split(
+                            lower_endpoint,
+                            left_lower.inner_mut(),
+                            right_lower.inner_mut(),
+                        );
                     }
 
                     if let Some(upper_endpoint) = into_bound_endpoint(upper.into()) {
-                        for (value, side) in upper_endpoint.into_iter().zip(&col_sides) {
-                            match side {
-                                Side::Left => left_upper.inner_mut(),
-                                Side::Right => right_upper.inner_mut(),
-                            }
-                            .push(value);
-                        }
+                        split(
+                            upper_endpoint,
+                            left_upper.inner_mut(),
+                            right_upper.inner_mut(),
+                        );
                     }
 
                     #[allow(clippy::unwrap_used)]
@@ -1482,7 +1487,7 @@ impl Ingredient for Join {
                 self.right.as_global(),
                 right_cols.into_iter().flatten().collect::<Vec<_>>(),
             )
-        } else {
+        } else if self.is_rhs_full_mat() {
             let right_cols = right_cols
                 .into_iter()
                 .enumerate()
@@ -1490,31 +1495,30 @@ impl Ingredient for Join {
                 .filter_map(|(idx, col)| col.filter(|_| left_cols[idx].is_none()))
                 .collect::<Vec<_>>();
             let left_cols = left_cols.into_iter().flatten().collect::<Vec<_>>();
-            if self.is_rhs_full_mat() {
-                let mut join_right_cols = self.on.iter().map(|(_l, r)| *r).collect::<Vec<_>>();
-                join_right_cols.extend(right_cols.iter().copied());
-                ColumnSource::GeneratedFromColumns(vec1![
-                    ColumnRef {
-                        node: self.left.as_global(),
-                        columns: left_cols
-                    },
-                    ColumnRef {
-                        node: self.right.as_global(),
-                        columns: join_right_cols
-                    }
-                ])
-            } else {
-                ColumnSource::GeneratedFromColumns(vec1![
-                    ColumnRef {
-                        node: self.left.as_global(),
-                        columns: left_cols
-                    },
-                    ColumnRef {
-                        node: self.right.as_global(),
-                        columns: right_cols
-                    },
-                ])
-            }
+            let mut join_right_cols = self.on.iter().map(|(_l, r)| *r).collect::<Vec<_>>();
+            join_right_cols.extend(right_cols.iter().copied());
+            ColumnSource::GeneratedFromColumns(vec1![
+                ColumnRef {
+                    node: self.left.as_global(),
+                    columns: left_cols
+                },
+                ColumnRef {
+                    node: self.right.as_global(),
+                    columns: join_right_cols
+                }
+            ])
+        } else {
+            // A join column goes to both parents.
+            ColumnSource::GeneratedFromColumns(vec1![
+                ColumnRef {
+                    node: self.left.as_global(),
+                    columns: left_cols.into_iter().flatten().collect()
+                },
+                ColumnRef {
+                    node: self.right.as_global(),
+                    columns: right_cols.into_iter().flatten().collect()
+                },
+            ])
         }
     }
 }
@@ -1525,6 +1529,14 @@ mod tests {
     use crate::ops;
 
     fn setup() -> (ops::test::MockGraph, IndexPair, IndexPair) {
+        setup_join(JoinType::Left, true)
+    }
+
+    /// `left(l0, l1)` joined with `right(r0, r1)` on `l0 = r0`, emitting `(l0, l1, r1)`.
+    fn setup_join(
+        kind: JoinType,
+        rhs_full_mat: bool,
+    ) -> (ops::test::MockGraph, IndexPair, IndexPair) {
         let mut g = ops::test::MockGraph::new();
         let l = g.add_base("left", &["l0", "l1"]);
         let r = g.add_base("right", &["r0", "r1"]);
@@ -1532,15 +1544,67 @@ mod tests {
         let j = Join::new(
             l.as_global(),
             r.as_global(),
-            JoinType::Left,
+            kind,
             vec![(0, 0)],
             vec![(Side::Left, 0), (Side::Left, 1), (Side::Right, 1)],
-            true,
+            rhs_full_mat,
             None,
         );
 
         g.set_op("join", &["j0", "j1", "j2"], j, false);
         (g, l, r)
+    }
+
+    mod straddled {
+        use std::sync::Arc;
+
+        use super::*;
+
+        fn key(values: &[i32]) -> KeyComparison {
+            let values = values.iter().map(|&v| DfValue::from(v)).collect::<Vec<_>>();
+            KeyComparison::Equal(Vec1::try_from(values).unwrap())
+        }
+
+        /// An index on `(l1, r1, l0)` straddles an inner join on `l0 = r0` whose right input is
+        /// partial. A miss on it carries its `l0` to both inputs, so each replay holds only the
+        /// rows at that value.
+        #[test]
+        fn column_source_gives_join_columns_to_both_sides() {
+            let (g, l, r) = setup_join(JoinType::Inner, false);
+            let ColumnSource::GeneratedFromColumns(refs) = g.node().column_source(&[1, 2, 0])
+            else {
+                panic!("a straddled index has generated columns");
+            };
+            let refs = refs
+                .iter()
+                .map(|c| (c.node, c.columns.to_vec()))
+                .collect::<Vec<_>>();
+            assert_eq!(
+                refs,
+                [(l.as_global(), vec![1, 0]), (r.as_global(), vec![1, 0])]
+            );
+
+            let node = g.node().local_addr();
+            let misses = g
+                .node_mut()
+                .handle_upquery(ColumnMiss {
+                    node,
+                    column_indices: Arc::from([1, 2, 0]),
+                    missed_keys: vec1![key(&[1, 10, 5])],
+                })
+                .unwrap();
+            let misses = misses
+                .iter()
+                .map(|m| (m.node, m.column_indices.to_vec(), m.missed_keys.to_vec()))
+                .collect::<Vec<_>>();
+            assert_eq!(
+                misses,
+                [
+                    (*l, vec![1, 0], vec![key(&[1, 5])]),
+                    (*r, vec![1, 0], vec![key(&[10, 5])])
+                ]
+            );
+        }
     }
 
     #[test]

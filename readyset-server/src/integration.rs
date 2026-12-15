@@ -8116,6 +8116,59 @@ async fn straddled_join_over_a_partial_input_reads_its_rows_after_a_flush() {
     }
 }
 
+/// A straddled join keyed on a column of each input and on the join column `k`, over inputs that
+/// are projections with a computed column, so a miss upqueries both. The right replay carries the
+/// key's `k` as well as its `y`, so the right input holds the one row of `b` at that key rather
+/// than its rows at every `k`: no more than the left input, which holds the one row of `a`.
+#[tokio::test(flavor = "multi_thread")]
+async fn straddled_split_narrows_the_right_replay() {
+    let (mut g, shutdown_tx) =
+        start_simple_unsharded("straddled_split_narrows_the_right_replay").await;
+    g.extend_recipe(
+        ChangeList::from_strings(
+            vec![
+                "CREATE TABLE a (k int, x int);",
+                "CREATE TABLE b (k int, y int);",
+                "CREATE CACHE q FROM SELECT l.x, r.y \
+                 FROM (SELECT a.k, a.x, a.k + 0 AS lpad FROM a) AS l \
+                 JOIN (SELECT b.k, b.y, b.k + 0 AS rpad FROM b) AS r ON l.k = r.k \
+                 WHERE l.x = $1 AND r.y = $2 AND l.k = $3;",
+            ],
+            Dialect::DEFAULT_POSTGRESQL,
+        )
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+    let rows = (1..=20)
+        .cartesian_product(1..=2)
+        .map(|(k, v)| int_row(&[k, v]));
+    for table in ["a", "b"] {
+        let mut t = g.table(table).await.unwrap();
+        t.insert_many(rows.clone()).await.unwrap();
+    }
+    sleep().await;
+
+    assert_eq!(
+        read_sorted(&mut g, "q", &[1, 1, 7], &["x", "y"]).await,
+        vec![vec![1, 1]]
+    );
+    let states = g.materialization_info_for_cache("q".into()).await.unwrap();
+    let partial = |pred: &dyn Fn(&str) -> bool| {
+        let state = states
+            .iter()
+            .find(|m| m.partial && pred(&m.node_description));
+        state.expect("a partial input of the join").size.bytes.0
+    };
+    let left = partial(&|d| d == "\u{2192}|");
+    let right = partial(&|d| d.starts_with('\u{3c0}'));
+    assert!(
+        right <= left * 2,
+        "the right input holds more than the row at the key: {right} > 2 * {left}"
+    );
+    shutdown_tx.shutdown().await;
+}
+
 /// Reads `columns` of the rows of `cache` for `params`, sorted. `params[0]` is the value of `$1`.
 /// The key map of the reader gives the order of the key. A cache without parameters has the
 /// generated key 0.
