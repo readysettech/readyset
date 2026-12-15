@@ -2,9 +2,9 @@ use std::collections::{HashMap, HashSet};
 use std::convert::{TryFrom, TryInto};
 use std::mem;
 
-use dataflow_state::PointKey;
+use dataflow_state::{PointKey, RangeKey};
 use indexmap::IndexMap;
-use itertools::Itertools;
+use itertools::{Either, Itertools};
 use readyset_client::KeyComparison;
 use readyset_errors::{ReadySetResult, internal_err};
 use readyset_util::intervals::into_bound_endpoint;
@@ -35,7 +35,8 @@ pub enum JoinType {
 pub enum JoinExecutionMode {
     /// Regular Join, with upquery in one side and lookup using ON keys on other side.
     RegularLookup,
-    /// Straddled with two upqueries. Execute a hash join once both sides arrive.
+    /// Straddled with two upqueries. The half that completes a key is joined with the other half,
+    /// read from its input's state.
     StraddledHashJoin,
     /// Straddled with one upquery and state lookups on other side. This is done when the right side is fully materialized and we are guaranteed to not miss on lookup.
     StraddledRegularLookup,
@@ -62,11 +63,15 @@ pub struct Join {
     // Which columns to emit
     emit: Vec<(Side, usize)>,
 
-    /// Buffered records from one half of a remapped upquery. The key is (column index,
-    /// side).
+    /// The keys of a straddled index that the replay piece being processed fills, set by the
+    /// domain before it processes a straddled half through this join.
     // We skip serde since we don't want the state of the node, just the configuration.
     #[serde(skip)]
-    generated_column_buffer: HashMap<(Vec<usize>, Side), Records>,
+    straddled_fills: Vec<KeyComparison>,
+
+    /// The keys of `straddled_fills` whose other half was not in its input's state.
+    #[serde(skip)]
+    straddled_unpaired: Vec<KeyComparison>,
 
     kind: JoinType,
     // Indicates if the right side of the join is fully materialized.
@@ -128,7 +133,8 @@ impl Join {
             right: right.into(),
             on,
             emit,
-            generated_column_buffer: Default::default(),
+            straddled_fills: Default::default(),
+            straddled_unpaired: Default::default(),
             kind,
             rhs_full_mat,
             missing_upqueries: Default::default(),
@@ -443,7 +449,8 @@ impl Join {
     /// If we cannot trace all the replay columns to a single side of the join, we are executing a straddled join.
     /// If the right side is fully materialized, we trigger just a single upquery and we can lookup the right side
     /// using the ON keys + the predicates we are missing on. Otherwise (rhs not fully materialized), we expect two
-    /// upquery responses. We will buffer the first response and execute a hash join once the second response arrives.
+    /// upquery responses. The half that completes a key is joined with the other half, read from its
+    /// input's state.
     ///
     /// # Parameters
     /// - replay: The replay context.
@@ -857,39 +864,183 @@ impl Join {
         })
     }
 
-    /// Based on replay, check if we are ready to execute a hash join.
-    /// For hash join, we originally trigger upquery for both sides of the join.
-    /// One side will arrive and we will buffer it. Once the other side arrives, we can execute the hash join.
-    fn execute_or_buffer_straddled_hash_join(
+    /// Joins a half of a straddled replay with the other input's half of each key it fills.
+    ///
+    /// Both halves are replayed into their input's state, so the other half is read there, through
+    /// a stateless input if need be. A half that fills no key emits nothing, and a key whose other
+    /// half is missing from its input's state is left to the domain in `straddled_unpaired`.
+    fn execute_straddled_hash_join(
         &mut self,
         replay: &ReplayContext<'_>,
         from: LocalNodeIndex,
         rs: Records,
+        nodes: &DomainNodes,
+        state: &StateMap,
     ) -> ReadySetResult<ProcessingResult> {
-        let cols = replay.cols().unwrap();
-        let is_left = from == *self.left;
-        if let Some(other) = self.generated_column_buffer.remove(&(
-            cols.to_vec(),
-            if is_left { Side::Right } else { Side::Left },
-        )) {
-            // we have both sides now
-            let (left, right) = if is_left { (rs, other) } else { (other, rs) };
-            let ret = self.hash_join(left, right)?;
-            Ok(ProcessingResult {
-                results: ret,
-                ..Default::default()
-            })
-        } else {
-            // store the records for when we get the other upquery response
-            self.generated_column_buffer.insert(
-                (
-                    cols.to_vec(),
-                    if is_left { Side::Left } else { Side::Right },
-                ),
-                rs,
-            );
-            Ok(Default::default())
+        let Some(cols) = replay.cols() else {
+            internal!("straddled hash join outside a partial replay");
+        };
+        let (points, ranges): (Vec<_>, Vec<_>) = mem::take(&mut self.straddled_fills)
+            .into_iter()
+            .partition_map(|key| match key {
+                KeyComparison::Equal(values) => Either::Left(values),
+                range => Either::Right(range),
+            });
+        let mut results = Vec::new();
+
+        // Ranges can overlap, so each joins only the rows of its own halves.
+        for key in ranges {
+            let (this, other) = self.straddled_halves(from, cols, vec1![key.clone()])?;
+            let Some(other_rows) =
+                self.lookup_straddled_half(&other, other.missed_keys.first(), nodes, state)?
+            else {
+                self.straddled_unpaired.push(key);
+                continue;
+            };
+            let this_key = this.missed_keys.first();
+            let this_rows = rs
+                .iter()
+                .filter(|r| this_key.contains(this.column_indices.iter().map(|c| &r.rec()[*c])))
+                .cloned()
+                .collect::<Records>();
+            results.extend(self.join_straddled_halves(from, this_rows, other_rows)?);
         }
+        if let Ok(points) = Vec1::try_from(points) {
+            results.extend(self.join_straddled_points(from, cols, points, rs, nodes, state)?);
+        }
+        Ok(ProcessingResult {
+            results: results.into(),
+            ..Default::default()
+        })
+    }
+
+    /// Joins `rs`, a half from the input `from`, with the other halves of the point keys `points`
+    /// at once, reading each distinct other half once. A half then also joins the other halves of
+    /// keys it is not part of, so only the rows of paired keys stay.
+    fn join_straddled_points(
+        &mut self,
+        from: LocalNodeIndex,
+        cols: &[usize],
+        points: Vec1<Vec1<DfValue>>,
+        rs: Records,
+        nodes: &DomainNodes,
+        state: &StateMap,
+    ) -> ReadySetResult<Records> {
+        let keys = points.mapped_ref(|values| KeyComparison::Equal(values.clone()));
+        let (_, other) = self.straddled_halves(from, cols, keys)?;
+        let mut other_rows = Records::default();
+        let mut missing = HashSet::new();
+        for half in other.missed_keys.iter().unique() {
+            match self.lookup_straddled_half(&other, half, nodes, state)? {
+                Some(rows) => other_rows.extend(rows),
+                None => {
+                    missing.insert(half);
+                }
+            }
+        }
+        let mut paired = HashSet::new();
+        for (values, half) in points.iter().zip(&other.missed_keys) {
+            if missing.contains(half) {
+                self.straddled_unpaired
+                    .push(KeyComparison::Equal(values.clone()));
+            } else {
+                paired.insert(values.iter().collect::<Vec<_>>());
+            }
+        }
+        if paired.is_empty() {
+            return Ok(Records::default());
+        }
+        let mut joined = self.join_straddled_halves(from, rs, other_rows)?;
+        joined.retain(|row| {
+            // Reborrowed, so the lifetime of its values can shrink to the row's
+            let paired: &HashSet<Vec<&DfValue>> = &paired;
+            let key = cols.iter().map(|&c| &row[c]).collect::<SmallVec<[_; 4]>>();
+            paired.contains(key.as_slice())
+        });
+        Ok(joined)
+    }
+
+    /// Splits straddled `keys` of `cols` into the half on the input `from` and the half on the
+    /// other input.
+    fn straddled_halves(
+        &mut self,
+        from: LocalNodeIndex,
+        cols: &[usize],
+        keys: Vec1<KeyComparison>,
+    ) -> ReadySetResult<(ColumnMiss, ColumnMiss)> {
+        let split = self.handle_upquery(ColumnMiss {
+            node: from,
+            column_indices: cols.into(),
+            missed_keys: keys,
+        })?;
+        let Ok([left, right]) = <[ColumnMiss; 2]>::try_from(split) else {
+            internal!("a straddled key did not split onto both inputs");
+        };
+        Ok(if from == *self.left {
+            (left, right)
+        } else {
+            (right, left)
+        })
+    }
+
+    /// Hash joins the rows of the input `from` with rows of the other input.
+    fn join_straddled_halves(
+        &self,
+        from: LocalNodeIndex,
+        this: Records,
+        other: Records,
+    ) -> ReadySetResult<Records> {
+        if from == *self.left {
+            self.hash_join(this, other)
+        } else {
+            self.hash_join(other, this)
+        }
+    }
+
+    /// Reads the rows of `key` in `half`'s input from its state, or `None` if the input has a hole
+    /// there.
+    fn lookup_straddled_half(
+        &self,
+        half: &ColumnMiss,
+        key: &KeyComparison,
+        nodes: &DomainNodes,
+        state: &StateMap,
+    ) -> ReadySetResult<Option<Records>> {
+        let rows = match key {
+            KeyComparison::Equal(key) => self.lookup(
+                half.node,
+                &half.column_indices,
+                &PointKey::from(key.iter().cloned()),
+                nodes,
+                state,
+                LookupMode::Strict,
+            )?,
+            KeyComparison::Range(range) => self.lookup_range(
+                half.node,
+                &half.column_indices,
+                &RangeKey::from(range),
+                nodes,
+                state,
+            )?,
+        };
+        let IngredientLookupResult::Records(rows) = rows else {
+            return Ok(None);
+        };
+        rows.map(|r| r.map(|row| Record::Positive(row.into_owned())))
+            .collect::<ReadySetResult<Records>>()
+            .map(Some)
+    }
+
+    /// Sets the keys of a straddled index that the next replay piece fills.
+    pub fn set_straddled_fills(&mut self, keys: Vec<KeyComparison>) {
+        self.straddled_fills = keys;
+    }
+
+    /// Takes the keys of the last replay piece's fills whose other half was not in its input's
+    /// state. Those keys hold no rows and must be holes again.
+    pub fn take_straddled_unpaired(&mut self) -> Vec<KeyComparison> {
+        self.straddled_fills.clear();
+        mem::take(&mut self.straddled_unpaired)
     }
 
     /// Given a node index where the replay is coming from, return the side of
@@ -1270,7 +1421,7 @@ impl Ingredient for Join {
                 self.execute_regular_lookup(replay, from, rs, nodes, state)
             }
             JoinExecutionMode::StraddledHashJoin => {
-                self.execute_or_buffer_straddled_hash_join(replay, from, rs)
+                self.execute_straddled_hash_join(replay, from, rs, nodes, state)
             }
             JoinExecutionMode::StraddledRegularLookup => {
                 self.execute_straddled_regular_lookup(replay, from, rs, nodes, state)
@@ -1604,6 +1755,123 @@ mod tests {
                     (*r, vec![1, 0], vec![key(&[10, 5])])
                 ]
             );
+        }
+    }
+
+    mod straddled_lookup {
+        use dataflow_state::MaterializedNodeState;
+        use readyset_client::ReplayKeys;
+
+        use super::*;
+        use crate::ops::NodeOperator;
+
+        /// The inner join of [`setup_join`] with both inputs partial on their column 1, so a key on
+        /// `[1, 2]` straddles them.
+        fn setup() -> (ops::test::MockGraph, IndexPair, IndexPair) {
+            let (mut g, l, r) = setup_join(JoinType::Inner, false);
+            for (input, tag) in [(l, Tag::new(1)), (r, Tag::new(2))] {
+                let mut state = MemoryState::default();
+                state.add_index(Index::hash_map(vec![1]), Some(vec![tag]));
+                g.states
+                    .insert(*input, MaterializedNodeState::Memory(state));
+            }
+            (g, l, r)
+        }
+
+        fn fill(g: &mut ops::test::MockGraph, input: IndexPair, tag: Tag, rows: &[[i32; 2]]) {
+            let state = g.states.get_mut(*input).unwrap();
+            for row in rows {
+                state.mark_filled(vec1![row[1].into()].into(), tag);
+            }
+            for row in rows {
+                g.seed(input, row.iter().map(|&v| v.into()).collect());
+            }
+        }
+
+        /// Sends the left half holding `rows`, filling the keys `fills`, and returns the rows and
+        /// the fills left unpaired.
+        fn left_half(
+            g: &mut ops::test::MockGraph,
+            l: IndexPair,
+            rows: &[[i32; 2]],
+            fills: Vec<KeyComparison>,
+        ) -> (Records, Vec<KeyComparison>) {
+            fn join(g: &ops::test::MockGraph, f: impl FnOnce(&mut Join)) {
+                match g.node_mut().as_mut_internal() {
+                    Some(NodeOperator::Join(j)) => f(j),
+                    _ => panic!("the node under test is not a join"),
+                }
+            }
+            join(g, |j| j.set_straddled_fills(fills));
+            let keys: ReplayKeys = rows.iter().map(|r| vec1![r[1].into()].into()).collect();
+            let replay = ReplayContext::Partial {
+                key_cols: &[1, 2],
+                keys: &keys,
+                tag: Tag::new(1),
+            };
+            let rows = rows
+                .iter()
+                .map(|r| r.iter().map(|&v| v.into()).collect())
+                .collect::<Vec<Vec<DfValue>>>();
+            let RawProcessingResult::Regular(res) = g.input_raw(l, rows, replay, false) else {
+                panic!("join returned a non-regular result");
+            };
+            let mut unpaired = vec![];
+            join(g, |j| unpaired = j.take_straddled_unpaired());
+            (res.results, unpaired)
+        }
+
+        /// A half joins the other halves of all the keys it fills at once, so it emits only the
+        /// rows of each key: not those of one key's half with another key's other half.
+        #[test]
+        fn halves_join_only_their_own_keys() {
+            let (mut g, l, r) = setup();
+            fill(&mut g, r, Tag::new(2), &[[10, 7], [10, 8]]);
+            let key = |l1: i32, r1: i32| KeyComparison::from(vec1![l1.into(), r1.into()]);
+            let fills = vec![key(1, 7), key(2, 8)];
+            let (rows, unpaired) = left_half(&mut g, l, &[[10, 1], [10, 2]], fills);
+            let rows = rows.into_iter().sorted().collect::<Records>();
+            assert_eq!(
+                rows,
+                vec![
+                    vec![10.into(), 1.into(), 7.into()],
+                    vec![10.into(), 2.into(), 8.into()],
+                ]
+                .into()
+            );
+            assert!(unpaired.is_empty());
+        }
+
+        /// A write that reaches the right input after its half was replayed there, and before the
+        /// left half arrives, is joined with the left half.
+        #[test]
+        fn write_between_the_halves_is_joined() {
+            let (mut g, l, r) = setup();
+            fill(&mut g, r, Tag::new(2), &[[10, 7]]);
+            g.seed(r, vec![20.into(), 7.into()]);
+            let key = KeyComparison::from(vec1![1.into(), 7.into()]);
+            let (rows, unpaired) = left_half(&mut g, l, &[[10, 1], [20, 1]], vec![key]);
+            let rows = rows.into_iter().sorted().collect::<Records>();
+            assert_eq!(
+                rows,
+                vec![
+                    vec![10.into(), 1.into(), 7.into()],
+                    vec![20.into(), 1.into(), 7.into()],
+                ]
+                .into()
+            );
+            assert!(unpaired.is_empty());
+        }
+
+        /// A key whose other half is a hole in its input emits nothing and is unpaired.
+        #[test]
+        fn half_whose_other_half_was_evicted_is_unpaired() {
+            let (mut g, l, r) = setup();
+            fill(&mut g, r, Tag::new(2), &[[10, 8]]);
+            let key = KeyComparison::from(vec1![1.into(), 7.into()]);
+            let (rows, unpaired) = left_half(&mut g, l, &[[10, 1], [20, 1]], vec![key.clone()]);
+            assert!(rows.is_empty(), "an unpaired key emits {rows:?}");
+            assert_eq!(unpaired, vec![key]);
         }
     }
 

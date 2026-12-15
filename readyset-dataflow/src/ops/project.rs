@@ -2,7 +2,7 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 
 use dataflow_expression::Expr;
-use dataflow_state::PointKey;
+use dataflow_state::{PointKey, RangeKey};
 use itertools::Itertools;
 use readyset_errors::ReadySetResult;
 use serde::{Deserialize, Serialize};
@@ -31,6 +31,32 @@ impl Project {
             us: None,
         }
     }
+
+    /// The parent column each of `columns` copies.
+    fn parent_cols(&self, columns: &[usize]) -> ReadySetResult<Vec<usize>> {
+        columns
+            .iter()
+            .map(|&outi| match self.emit.get(outi) {
+                Some(Expr::Column { index, .. }) => Ok(*index),
+                _ => Err(internal_err!(
+                    "query_through should never be queried for generated columns; \
+                         columns: {columns:?}",
+                )),
+            })
+            .collect()
+    }
+
+    /// Evaluates the projection on each row of a lookup into the parent.
+    fn project_rows<'a>(&self, res: IngredientLookupResult<'a>) -> IngredientLookupResult<'a> {
+        let emit = self.emit.clone();
+        res.map(move |r| {
+            let r = r?;
+            emit.iter()
+                .map(|expr| expr.eval(&r))
+                .collect::<ReadySetResult<Vec<DfValue>>>()
+                .map(Cow::Owned)
+        })
+    }
 }
 
 impl Ingredient for Project {
@@ -55,30 +81,27 @@ impl Ingredient for Project {
         states: &'a StateMap,
         mode: LookupMode,
     ) -> ReadySetResult<IngredientLookupResult<'a>> {
-        let in_cols = match columns
-            .iter()
-            .map(|&outi| match self.emit.get(outi) {
-                Some(Expr::Column { index, .. }) => Ok(*index),
-                _ => Err(internal_err!(
-                    "query_through should never be queried for generated columns; \
-                         columns: {columns:?}",
-                )),
-            })
-            .collect::<Result<Vec<_>, _>>()
-        {
+        let in_cols = match self.parent_cols(columns) {
             Ok(cols) => cols,
             Err(e) => return Ok(IngredientLookupResult::err(e)),
         };
-
         let res = self.lookup(*self.src, &in_cols, key, nodes, states, mode)?;
-        let emit = self.emit.clone();
-        Ok(res.map(move |r| {
-            let r = r?;
-            emit.iter()
-                .map(|expr| expr.eval(&r))
-                .collect::<ReadySetResult<Vec<DfValue>>>()
-                .map(Cow::Owned)
-        }))
+        Ok(self.project_rows(res))
+    }
+
+    fn query_through_range<'a>(
+        &self,
+        columns: &[usize],
+        key: &RangeKey,
+        nodes: &DomainNodes,
+        states: &'a StateMap,
+    ) -> ReadySetResult<IngredientLookupResult<'a>> {
+        let in_cols = match self.parent_cols(columns) {
+            Ok(cols) => cols,
+            Err(e) => return Ok(IngredientLookupResult::err(e)),
+        };
+        let res = self.lookup_range(*self.src, &in_cols, key, nodes, states)?;
+        Ok(self.project_rows(res))
     }
 
     fn on_connected(&mut self, g: &Graph) {

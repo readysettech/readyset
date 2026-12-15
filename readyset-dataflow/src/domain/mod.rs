@@ -3674,6 +3674,10 @@ impl Domain {
                         .tags_for_generated_columns(segment.node, cols)
                 });
 
+                // The redos whose last hole this straddled half fills
+                let mut straddled_fills: Vec<Redo> = Vec::new();
+                let is_join = matches!(n.as_internal(), Some(Join(_)));
+
                 // are we about to fill a hole?
                 if let Some(backfill_keys) = &backfill_keys {
                     if is_target {
@@ -3697,7 +3701,7 @@ impl Domain {
                                 }
                             }
                         }
-                    } else if tags_for_generated.is_some() {
+                    } else if let Some(tags) = &tags_for_generated {
                         // If we're processing a replay that ends at a set of generated
                         // columns, and there's some downstream replay that's waiting on us,
                         // we need to mark that downstream replay's key as filled before
@@ -3738,21 +3742,49 @@ impl Domain {
                                         for redo in redos {
                                             // Are we about to satisfy the last hole
                                             // this redo was waiting for?
-                                            if waiting.holes.get(redo) == Some(&1) {
-                                                trace!(
-                                                    key = ?redo.replay_key,
-                                                    tag = ?redo.tag,
-                                                    local = %segment.node,
-                                                    "Marking remapped hole filled"
-                                                );
-                                                state.mark_filled(redo.replay_key.clone(), redo.tag)
+                                            if waiting.holes.get(redo) != Some(&1) {
+                                                continue;
                                             }
+                                            if is_join {
+                                                // A join fills only keys of the index this
+                                                // path replays to, and a range key filled since
+                                                // this redo missed already holds its rows.
+                                                let trigger = &self.replay_paths[redo.tag].trigger;
+                                                if !tags.contains(&redo.tag)
+                                                    || range_key_filled(
+                                                        state,
+                                                        trigger,
+                                                        &redo.replay_key,
+                                                    )
+                                                {
+                                                    continue;
+                                                }
+                                                straddled_fills.push(redo.clone());
+                                            }
+                                            trace!(
+                                                key = ?redo.replay_key,
+                                                tag = ?redo.tag,
+                                                local = %segment.node,
+                                                "Marking remapped hole filled"
+                                            );
+                                            state.mark_filled(redo.replay_key.clone(), redo.tag)
                                         }
                                     }
                                 }
                             }
                         }
                     }
+                }
+
+                if let Some(Join(join)) = n.as_mut_internal() {
+                    // Several redos can wait on one key; the join emits its rows once.
+                    join.set_straddled_fills(
+                        straddled_fills
+                            .iter()
+                            .map(|r| r.replay_key.clone())
+                            .unique()
+                            .collect(),
+                    );
                 }
 
                 // process the current message in this node
@@ -3770,6 +3802,20 @@ impl Domain {
                         auxiliary_node_states: &mut self.auxiliary_node_states,
                     },
                 )?;
+
+                // A filled key that could not be paired holds no rows, so it becomes a hole again
+                // and its redo, which this replay finishes, misses on it and replays both halves.
+                if let Some(Join(join)) = n.as_mut_internal() {
+                    let unpaired = join.take_straddled_unpaired();
+                    if let Some(state) = self.state.get_mut(segment.node) {
+                        for redo in straddled_fills
+                            .iter()
+                            .filter(|r| unpaired.contains(&r.replay_key))
+                        {
+                            state.mark_hole(&redo.replay_key, redo.tag);
+                        }
+                    }
+                }
 
                 let misses = &process_result.misses;
 
@@ -5424,6 +5470,25 @@ impl Barrier {
     }
 }
 
+/// Whether the range `key` is filled in the BTree index of `state` that `trigger` starts from.
+fn range_key_filled(
+    state: &MaterializedNodeState,
+    trigger: &TriggerEndpoint,
+    key: &KeyComparison,
+) -> bool {
+    let (
+        KeyComparison::Range(range),
+        TriggerEndpoint::Start(index) | TriggerEndpoint::Local(index),
+    ) = (key, trigger)
+    else {
+        return false;
+    };
+    index.index_type == IndexType::BTreeMap
+        && state
+            .lookup_range(&index.columns, &RangeKey::from(range))
+            .is_some()
+}
+
 #[cfg(test)]
 mod test {
     use super::*;
@@ -5610,5 +5675,29 @@ mod test {
         ]
         .map(|table| base_table_file_name("readyset", &table, 0));
         assert!(names.iter().all_unique(), "{names:?}");
+    }
+
+    /// A range key that another redo filled keeps its rows when it is filled again, so a
+    /// straddled join emitting them again would double them. Such a key counts as filled; a
+    /// point key, a partly filled range and a hash index do not.
+    #[test]
+    fn filled_range_key_is_filled() {
+        let index = Index::btree_map(vec![0, 1]);
+        let trigger = TriggerEndpoint::Local(index.clone());
+        let mut state = MaterializedNodeState::Memory(MemoryState::default());
+        state.add_index(index, Some(vec![Tag::new(1)]));
+        let range = |lower: i32, upper: i32| {
+            KeyComparison::from_range(
+                &(vec1![1.into(), lower.into()]..=vec1![1.into(), upper.into()]),
+            )
+        };
+        state.mark_filled(range(1, 5), Tag::new(1));
+        assert!(range_key_filled(&state, &trigger, &range(1, 5)));
+        assert!(range_key_filled(&state, &trigger, &range(2, 3)));
+        assert!(!range_key_filled(&state, &trigger, &range(4, 9)));
+        let point = KeyComparison::from(vec1![1.into(), 2.into()]);
+        assert!(!range_key_filled(&state, &trigger, &point));
+        let hash = TriggerEndpoint::Local(Index::hash_map(vec![0, 1]));
+        assert!(!range_key_filled(&state, &hash, &range(1, 5)));
     }
 }

@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::{iter, mem};
 
 use crate::node::Column;
-use dataflow_state::PointKey;
+use dataflow_state::{PointKey, RangeKey, RangeLookupResult};
 use derive_more::From;
 use readyset_client::{KeyComparison, ReplayKeys};
 use readyset_data::DfType;
@@ -830,6 +830,43 @@ where
         _mode: LookupMode,
     ) -> ReadySetResult<IngredientLookupResult<'a>> {
         internal!("Node does not support query_through")
+    }
+
+    /// [`Self::query_through`] for a range `key`, read from the strict index on `columns`.
+    fn query_through_range<'a>(
+        &self,
+        _columns: &[usize],
+        _key: &RangeKey,
+        _nodes: &DomainNodes,
+        _states: &'a StateMap,
+    ) -> ReadySetResult<IngredientLookupResult<'a>> {
+        internal!("Node does not support query_through_range")
+    }
+
+    /// Look up the range `key` in the strict index on `columns` of the given parent's state,
+    /// querying through a stateless parent as [`Self::lookup`] does for a point key. A range that
+    /// is not entirely filled is a miss.
+    fn lookup_range<'a>(
+        &self,
+        parent_index: LocalNodeIndex,
+        columns: &[usize],
+        key: &RangeKey,
+        nodes: &DomainNodes,
+        states: &'a StateMap,
+    ) -> ReadySetResult<IngredientLookupResult<'a>> {
+        if let Some(state) = states.get(parent_index) {
+            return Ok(match state.lookup_range(columns, key) {
+                RangeLookupResult::Some(rows) => IngredientLookupResult::records(rows),
+                RangeLookupResult::Missing(_) => IngredientLookupResult::Miss,
+            });
+        }
+        match nodes[parent_index].borrow().as_internal() {
+            Some(n) => n.query_through_range(columns, key, nodes, states),
+            None => Err(ReadySetError::IndexNotFound {
+                node: parent_index.id(),
+                columns: columns.to_vec(),
+            }),
+        }
     }
 
     /// Look up the given key in the given parent's state using the given `mode` to specify which

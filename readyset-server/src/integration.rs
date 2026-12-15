@@ -8169,6 +8169,62 @@ async fn straddled_split_narrows_the_right_replay() {
     shutdown_tx.shutdown().await;
 }
 
+/// The recipe of a straddled join `c1` over two reads of `c0`, and a straddled join `c2` over two
+/// reads of `c1`. `c2` keys its left read of `c1` on one column more than its right read, so `c1`'s
+/// join holds two straddled indexes whose left halves upquery the same key of the same input.
+const STRADDLED_CHAIN: [&str; 4] = [
+    "CREATE TABLE t (id int, a int, x int);",
+    "CREATE CACHE c0 FROM SELECT t.id, t.x, t.a AS k1 FROM t WHERE t.a = $1;",
+    "CREATE CACHE c1 FROM SELECT l.id, r.x, l.lx AS k1, l.k1 AS k2, r.k1 AS k3 \
+     FROM (SELECT p.id, p.x AS lx, p.k1, p.id + 0 AS lpad1 FROM c0 AS p) AS l \
+     JOIN (SELECT q.id, q.x, q.k1, q.id + 0 AS rpad1 FROM c0 AS q) AS r ON l.id = r.id \
+     WHERE l.lx = $1 AND l.k1 = $2 AND r.k1 = $3;",
+    "CREATE CACHE c2 FROM SELECT l.id, r.x, l.lx AS k1, l.k1 AS k2, l.k2 AS k3, l.k3 AS k4, \
+     r.k1 AS k5, r.k2 AS k6, r.k3 AS k7 \
+     FROM (SELECT p.id, p.x AS lx, p.k1, p.k2, p.k3, p.id + 0 AS lpad2 FROM c1 AS p) AS l \
+     JOIN (SELECT q.id, q.x, q.k1, q.k2, q.k3, q.id + 0 AS rpad2 FROM c1 AS q) AS r \
+     ON l.id = r.id \
+     WHERE l.lx = $1 AND l.k1 = $2 AND l.k2 = $3 AND l.k3 = $4 \
+     AND r.k1 = $5 AND r.k2 = $6 AND r.k3 = $7;",
+];
+
+/// A read of `c2` makes both straddled indexes of `c1`'s join miss at once, and their left halves
+/// upquery one key of one input. Each index must be filled from its own replay of that key.
+#[tokio::test(flavor = "multi_thread")]
+async fn straddled_indexes_sharing_a_half_fill_both_keys() {
+    let (mut g, shutdown_tx) =
+        start_simple_unsharded("straddled_indexes_sharing_a_half_fill_both_keys").await;
+    g.extend_recipe(
+        ChangeList::from_strings(STRADDLED_CHAIN.to_vec(), Dialect::DEFAULT_POSTGRESQL).unwrap(),
+    )
+    .await
+    .unwrap();
+    let rows = [
+        [1, 1, 1],
+        [1, 2, 2],
+        [2, 1, 2],
+        [2, 2, 1],
+        [3, 1, 1],
+        [3, 2, 1],
+        [4, 1, 2],
+        [4, 2, 2],
+    ];
+    let mut t = g.table("t").await.unwrap();
+    t.insert_many(rows.iter().map(|r| int_row(r)))
+        .await
+        .unwrap();
+    sleep().await;
+
+    let expected = vec![vec![1, 1], vec![3, 1]];
+    for read in ["first", "second"] {
+        let got = read_sorted(&mut g, "c2", &[1; 7], &["id", "x"]).await;
+        assert_eq!(got, expected, "{read} read of c2");
+    }
+    let got = read_sorted(&mut g, "c1", &[1; 3], &["id", "x"]).await;
+    assert_eq!(got, expected, "read of c1");
+    shutdown_tx.shutdown().await;
+}
+
 /// Reads `columns` of the rows of `cache` for `params`, sorted. `params[0]` is the value of `$1`.
 /// The key map of the reader gives the order of the key. A cache without parameters has the
 /// generated key 0.

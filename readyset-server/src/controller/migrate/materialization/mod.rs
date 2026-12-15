@@ -640,8 +640,11 @@ impl Materializations {
                                 //
                                 // If the node after this base table on the path is a filter node
                                 // with constants, the replay reads the table by those constants,
-                                // from an index that starts with them. `i` counts from the end.
+                                // from an index that starts with them. `i` counts from the end. A
+                                // straddled join reads the other half of a key through stateless
+                                // nodes by the key's own columns, so an extended path keeps them.
                                 let next = path.segments().get(path.len() - i);
+                                let next = next.filter(|_| !path.has_extension());
                                 let constants = next.and_then(|next| {
                                     let filter = &graph[next.node];
                                     let constants =
