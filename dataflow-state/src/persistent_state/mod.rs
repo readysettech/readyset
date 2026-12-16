@@ -82,7 +82,7 @@ use clap::ValueEnum;
 use common::{IndexType, Record, Records, Tag};
 #[cfg(feature = "failure_injection")]
 use failpoint_macros::set_failpoint;
-pub use handle::PersistentStateHandle;
+pub use handle::{PersistentStateHandle, SizeReader};
 pub use index_build::{IndexBuildContext, IndexBuildStatus};
 use notify::Watcher;
 use rand::RngExt;
@@ -576,6 +576,7 @@ pub struct PersistentState {
     /// construction time so per-CF options can re-apply the same cache via [`shared_block_cache`].
     block_cache_bytes: usize,
     db: PersistentStateHandle,
+    size_reader: Arc<SizeReader>,
     // The list of all the indices that are defined as unique in the schema for this table
     unique_keys: Vec<Box<[usize]>>,
     seq: IndexSeq,
@@ -1062,6 +1063,7 @@ impl Drop for PersistentState {
     fn drop(&mut self) {
         // We must stop the metrics thread before dropping the db to avoid a crash.
         self.shut_down_metrics_reporting();
+        self.size_reader.close();
     }
 }
 
@@ -1252,10 +1254,13 @@ impl State for PersistentStateHandle {
     /// Returns a row count estimate from RocksDB.
     fn row_count(&self) -> usize {
         let db = self.db();
-        let cf = db.cf_handle(PK_CF).unwrap();
-        db.property_int_value_cf(&cf, "rocksdb.estimate-num-keys")
-            .unwrap()
-            .unwrap() as usize
+        // The primary key column family doesn't exist until the first index is added
+        db.cf_handle(PK_CF)
+            .and_then(|cf| {
+                db.property_int_value_cf(&cf, "rocksdb.estimate-num-keys")
+                    .unwrap()
+            })
+            .unwrap_or(0) as usize
     }
 
     fn all_records(&self) -> crate::AllRecords {
@@ -2104,6 +2109,7 @@ impl PersistentState {
             seq: 0,
             unique_keys,
             epoch: meta.epoch,
+            size_reader: Arc::new(SizeReader::new(read_handle.clone())),
             db: read_handle,
             _tmpdir: None,
             snapshot_mode: SnapshotMode::SnapshotModeDisabled,
@@ -2127,6 +2133,10 @@ impl PersistentState {
         }
 
         Ok(state)
+    }
+
+    pub fn size_reader(&self) -> &Arc<SizeReader> {
+        &self.size_reader
     }
 
     /// Returns a new [`PersistentStateHandle`] that can be used to read directly from this
@@ -3062,25 +3072,7 @@ impl SizeOf for PersistentStateHandle {
 
 impl SizeOf for PersistentState {
     fn deep_size_of(&self) -> usize {
-        let db = self.db.db();
-        let ss = self.db.shared_state();
-        ss.indices
-            .iter()
-            .map(|idx| {
-                let cf = db
-                    .cf_handle(&idx.column_family)
-                    .unwrap_or_else(|| panic!("Column family not found: {}", idx.column_family));
-                let sstable_size = db
-                    .property_int_value_cf(&cf, "rocksdb.estimate-live-data-size")
-                    .unwrap()
-                    .unwrap();
-                let memtable_size = db
-                    .property_int_value_cf(&cf, "rocksdb.size-all-mem-tables")
-                    .unwrap()
-                    .unwrap();
-                (sstable_size + memtable_size) as usize
-            })
-            .sum()
+        self.db.estimated_bytes()
     }
 
     fn size_is_empty(&self) -> bool {
@@ -4039,6 +4031,39 @@ mod tests {
         // rows() is estimated, but we want to make sure we at least don't return
         // self.indices.len() * rows.len() here.
         assert!(count > 0 && count < rows.len() * 2);
+    }
+
+    #[test]
+    fn size_reader_does_not_keep_database_open() {
+        let (_dir, path) = get_tmp_path();
+        let params = PersistenceParameters {
+            mode: DurabilityMode::Permanent,
+            storage_dir: Some(path.into()),
+            ..Default::default()
+        };
+        let mut state = PersistentState::new(
+            "size_reader".into(),
+            None,
+            [&[0usize][..]],
+            &params,
+            PersistenceType::BaseTable,
+            None,
+        )
+        .unwrap();
+        insert(&mut state, vec![1.into()]);
+
+        let reader = Arc::clone(state.size_reader());
+        let size = reader.read().unwrap();
+        assert_eq!(size.key_count, KeyCount::EstimatedRowCount(1));
+        assert!(size.bytes.0 > 0);
+
+        let db_path = state.db.db().path().to_path_buf();
+        let reader_thread = thread::spawn(move || while reader.read().is_some() {});
+        state.shut_down().unwrap();
+        drop(state);
+        // This fails if the database is still open
+        DB::destroy(&rocksdb::Options::default(), db_path).unwrap();
+        reader_thread.join().unwrap();
     }
 
     mod all_records {

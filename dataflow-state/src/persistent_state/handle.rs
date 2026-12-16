@@ -38,21 +38,49 @@
 //! - **MetricsReporter** (background thread): Reads `SharedState` to enumerate CFs, then queries
 //!   DB properties.
 //!
+//! - **SizeReader** (controller): Reads `SharedState` to enumerate CFs, then queries DB
+//!   properties.
+//!
 //! - **Reader handles** (cloned `PersistentStateHandle`): Perform lookups via `do_lookup`,
 //!   `lookup_multi`, `lookup_range`. Acquire `SharedState` read lock to check replication offset
 //!   and resolve index metadata, then perform DB reads.
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use common::IndexType;
 use parking_lot::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 use rayon::iter::{IndexedParallelIterator, IntoParallelRefIterator, ParallelIterator};
+use readyset_client::debug::info::{KeyCount, NodeMaterializedSize, NodeSize};
 use readyset_data::DfValue;
 use replication_offset::ReplicationOffset;
 use rocksdb::DB;
 use tracing::debug;
 
 use super::{deserialize_row, PersistentState, SharedState, PK_CF};
-use crate::{PointKey, RecordResult};
+use crate::{PointKey, RecordResult, State};
+
+/// A reader for the size of a [`PersistentState`] that other threads can use. Dropping the state
+/// closes it, so it can't keep the database open.
+pub struct SizeReader(Mutex<Option<PersistentStateHandle>>);
+
+impl SizeReader {
+    pub(super) fn new(handle: PersistentStateHandle) -> Self {
+        Self(Mutex::new(Some(handle)))
+    }
+
+    /// Return RocksDB's estimate of the size, or `None` if the state was dropped.
+    pub fn read(&self) -> Option<NodeSize> {
+        let handle = self.0.lock().expect("poisoned mutex");
+        handle.as_ref().map(|handle| NodeSize {
+            key_count: KeyCount::EstimatedRowCount(handle.row_count()),
+            bytes: NodeMaterializedSize(handle.estimated_bytes()),
+        })
+    }
+
+    /// Wait for a running read to finish, and release the database.
+    pub(super) fn close(&self) {
+        self.0.lock().expect("poisoned mutex").take();
+    }
+}
 
 /// A handle that can be cloned and shared between threads to safely read from the
 /// [`PersistentState`] concurrently.
@@ -94,6 +122,25 @@ impl PersistentStateHandle {
     /// Acquires a write lock on the shared metadata state.
     pub(super) fn shared_state_mut(&self) -> RwLockWriteGuard<'_, SharedState> {
         self.shared_state.write()
+    }
+
+    /// Return RocksDB's estimate of the size of all indexes on disk and in memtables.
+    pub(super) fn estimated_bytes(&self) -> usize {
+        let db = self.db();
+        // A new index is in `indices` before its column family exists
+        let cfs: Vec<_> = self
+            .shared_state()
+            .indices
+            .iter()
+            .filter_map(|idx| db.cf_handle(&idx.column_family))
+            .collect();
+        let property = |cf, name: &str| db.property_int_value_cf(cf, name).ok().flatten();
+        cfs.iter()
+            .map(|cf| {
+                property(cf, "rocksdb.estimate-live-data-size").unwrap_or(0)
+                    + property(cf, "rocksdb.size-all-mem-tables").unwrap_or(0)
+            })
+            .sum::<u64>() as usize
     }
 
     /// Perform a lookup for multiple equal keys at once. The results are returned in the order
