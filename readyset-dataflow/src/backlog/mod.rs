@@ -301,7 +301,7 @@ impl WriteHandle {
     }
 
     pub(crate) fn len(&self) -> usize {
-        self.handle.read().len()
+        self.handle.len()
     }
 
     /// Add a new set of records to the backlog.

@@ -24,7 +24,7 @@ use antithesis_sdk::assert_reachable;
 use common::LenMetric;
 use dataflow_state::{
     BaseTableState, EvictBytesResult, EvictKeysResult, EvictRandomResult, IndexBuildStatus,
-    MaterializedNodeState, PersistenceType, PointKey, RangeKey, RangeLookupResult,
+    MaterializedNodeState, PersistenceType, PointKey, RangeKey, RangeLookupResult, SizeReader,
 };
 use exponential_backoff::Backoff;
 use failpoint_macros::set_failpoint;
@@ -37,7 +37,7 @@ use merging_interval_tree::IntervalTreeSet;
 use metrics::{Gauge, counter, gauge, histogram};
 use petgraph::graph::NodeIndex;
 use readyset_alloc::StdThreadBuildWrapper;
-use readyset_client::debug::info::KeyCount;
+use readyset_client::debug::info::{KeyCount, NodeMaterializedSize, NodeSize};
 use readyset_client::internal::{self, Index};
 use readyset_client::{
     KeyComparison, KeyComparisonRef, PersistencePoint, ReaderAddress, ReplayKeys, TableStatus,
@@ -691,14 +691,42 @@ struct TimedPurge {
     keys: ReplayKeys,
 }
 
+#[derive(Clone)]
+enum PublishedNodeSize {
+    InMemory(NodeSize),
+    /// The size of a node with state in RocksDB. The estimate is slow, so only compute it when the
+    /// size is read.
+    Persistent {
+        reader: Arc<SizeReader>,
+        auxiliary_bytes: usize,
+    },
+}
+
+impl PublishedNodeSize {
+    fn read(&self) -> Option<NodeSize> {
+        match self {
+            Self::InMemory(size) => Some(*size),
+            Self::Persistent {
+                reader,
+                auxiliary_bytes,
+            } => {
+                let mut size = reader.read()?;
+                size.bytes.0 += auxiliary_bytes;
+                Some(size)
+            }
+        }
+    }
+}
+
 /// State of a domain that other threads can read without waiting for the domain.
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub struct PublishedState {
     /// Bytes of in-memory state that is partially materialized. Eviction can free it.
     pub partial: AtomicUsize,
     /// Bytes of in-memory state that is fully materialized. Eviction can't free it.
     pub full: AtomicUsize,
     replication_offsets: Mutex<NodeMap<BaseTableState<Option<ReplicationOffset>>>>,
+    node_sizes: Mutex<Vec<(NodeIndex, PublishedNodeSize)>>,
 }
 
 impl PublishedState {
@@ -707,6 +735,16 @@ impl PublishedState {
             .lock()
             .expect("poisoned mutex")
             .clone()
+    }
+
+    /// Return the sizes of the nodes that have state. This reads from RocksDB, so it can block.
+    pub fn node_sizes(&self) -> Vec<(NodeIndex, NodeSize)> {
+        // Copy the entries so that the domain can publish during the reads
+        let node_sizes = self.node_sizes.lock().expect("poisoned mutex").clone();
+        node_sizes
+            .iter()
+            .filter_map(|(node, size)| Some((*node, size.read()?)))
+            .collect()
     }
 }
 
@@ -2603,32 +2641,6 @@ impl Domain {
     }
 
     #[inline(always)]
-    fn handle_request_node_sizes(&mut self) -> ReadySetResult<Option<Vec<u8>>> {
-        let mut res = Vec::new();
-        for (local_index, node_ref) in self.nodes.iter() {
-            let node = node_ref.borrow();
-            if node.is_reader() {
-                if let Some(wh) = self.reader_write_handles.get(local_index) {
-                    res.push((
-                        node.global_addr(),
-                        KeyCount::ExactKeyCount(wh.len()),
-                        wh.deep_size_of(),
-                    ));
-                }
-            } else if let Some(state) = self.state.get(local_index) {
-                // non-reader node with state; auxiliary operator state counts toward its total
-                let size = state.deep_size_of()
-                    + self
-                        .auxiliary_node_states
-                        .get(local_index)
-                        .map_or(0, SizeOf::deep_size_of);
-                res.push((node.global_addr(), state.key_count(), size))
-            }
-        }
-        Ok(Some(bincode::serialize(&res)?))
-    }
-
-    #[inline(always)]
     fn handle_query_replay_done(
         &mut self,
         node: LocalNodeIndex,
@@ -2787,7 +2799,6 @@ impl Domain {
             DomainRequest::RequestSnapshottingTables => {
                 Ok(Some(bincode::serialize(&self.snapshotting_base_nodes())?))
             }
-            DomainRequest::RequestNodeSizes => self.handle_request_node_sizes(),
             DomainRequest::RequestReplayPaths => {
                 let paths: BTreeMap<Tag, ReplayPath> = (&self.replay_paths)
                     .into_iter()
@@ -5084,14 +5095,22 @@ impl Domain {
             .replication_offsets
             .lock()
             .expect("poisoned mutex") = self.replication_offsets();
+
+        let mut node_sizes = self.published.node_sizes.lock().expect("poisoned mutex");
+        node_sizes.clear();
         let (mut partial, mut full) = (0, 0);
-        for wh in self.reader_write_handles.values() {
+        for (node, wh) in self.reader_write_handles.iter() {
             let size = wh.update_size_metric();
             if wh.is_partial() {
                 partial += size;
             } else {
                 full += size;
             }
+            let node_size = PublishedNodeSize::InMemory(NodeSize {
+                key_count: KeyCount::ExactKeyCount(wh.len()),
+                bytes: NodeMaterializedSize(size),
+            });
+            node_sizes.push((self.nodes[node].borrow().global_addr(), node_size));
         }
         for (node, state) in self.state.iter() {
             // Persistent state lives on disk, so it doesn't count toward memory.
@@ -5101,16 +5120,27 @@ impl Domain {
             };
             // Auxiliary operator state is memory the materialized state does not cover, so it
             // counts with its node's state.
-            let size = memory
-                + self
-                    .auxiliary_node_states
-                    .get(node)
-                    .map_or(0, SizeOf::deep_size_of);
+            let auxiliary_bytes = self
+                .auxiliary_node_states
+                .get(node)
+                .map_or(0, SizeOf::deep_size_of);
+            let size = memory + auxiliary_bytes;
             if state.is_partial() {
                 partial += size;
             } else {
                 full += size;
             }
+            let node_size = match state {
+                MaterializedNodeState::Persistent(ps) => PublishedNodeSize::Persistent {
+                    reader: Arc::clone(ps.size_reader()),
+                    auxiliary_bytes,
+                },
+                _ => PublishedNodeSize::InMemory(NodeSize {
+                    key_count: state.key_count(),
+                    bytes: NodeMaterializedSize(size),
+                }),
+            };
+            node_sizes.push((self.nodes[node].borrow().global_addr(), node_size));
         }
         self.published.partial.store(partial, Ordering::Release);
         self.published.full.store(full, Ordering::Release);

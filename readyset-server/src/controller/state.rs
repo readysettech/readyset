@@ -835,7 +835,7 @@ impl DfState {
         let reader_ni = self.reader_node_index(cache)?;
         let reachable = reachable_from(&self.ingredients, reader_ni, Direction::Incoming);
 
-        // Perf: only RPC domains that contain reachable nodes
+        // Perf: only read the sizes of domains that contain reachable nodes
         let sizes = self
             .node_sizes_for(
                 self.domain_node_index_pairs
@@ -1162,48 +1162,22 @@ impl DfState {
         self.node_sizes_for(self.domains.keys().copied()).await
     }
 
-    /// Like [`Self::node_sizes`], but only queries the given domains.
+    /// Like [`Self::node_sizes`], but only for `domains`. Omit domains that are down.
     async fn node_sizes_for(
         &self,
         domains: impl Iterator<Item = DomainIndex>,
     ) -> ReadySetResult<HashMap<NodeIndex, NodeSize>> {
-        // Copying the keys into a vec here is a workaround for a higher order
-        // lifetime compile error in `external_request` that occurs if we simply
-        // use keys().map() to pass into query_domains directly.
-        let counts_per_domain: Vec<(DomainIndex, Option<Vec<(NodeIndex, NodeSize)>>)> = {
-            let requests = domains
-                .map(|di| (di, DomainRequest::RequestNodeSizes))
-                .collect::<Vec<_>>();
-
-            stream::iter(requests)
-                .map(move |(domain, request)| {
-                    let handle = self.domains.get(&domain).ok_or_else(|| {
-                        internal_err!(
-                            "Domain {domain:?} is not yet available \
-                                 — the server may still be recovering"
-                        )
-                    });
-                    async move {
-                        let r = handle?
-                            .try_send::<Vec<(NodeIndex, NodeSize)>>(request, &self.workers)
-                            .await?;
-                        Ok::<_, ReadySetError>((domain, r))
-                    }
-                })
-                .buffer_unordered(CONCURRENT_REQUESTS)
-        }
-        .try_collect()
-        .await?;
-
-        let mut res = HashMap::new();
-        for (_domain, counts) in counts_per_domain {
-            for (node_index, count) in counts.into_iter().flatten() {
-                res.entry(node_index)
-                    .and_modify(|s| *s += count)
-                    .or_insert(count);
-            }
-        }
-        Ok(res)
+        let published_states: Vec<_> = domains
+            .filter_map(|domain| self.channel_coordinator.published_state(&domain))
+            .collect();
+        tokio::task::spawn_blocking(move || {
+            published_states
+                .iter()
+                .flat_map(|state| state.node_sizes())
+                .collect()
+        })
+        .await
+        .map_err(|e| internal_err!("Failed to read node sizes: {e}"))
     }
 
     // ** Modify operations **

@@ -509,6 +509,7 @@ mod busy_domain {
     use std::assert_matches;
     use std::sync::mpsc;
 
+    use readyset_client::debug::info::KeyCount;
     use readyset_client::{ReadySetHandle, Table};
     use readyset_errors::ReadySetError;
     use readyset_util::failpoints;
@@ -551,7 +552,8 @@ mod busy_domain {
     }
 
     /// Start a server with table `t` in domain 0 and table `u` in domain 1. Both tables have offset
-    /// 1. Then block domain 1 on a write with offset 2 until the returned sender is dropped.
+    /// 1, and `u` has one row. Then block domain 1 on a write with offset 2 until the returned
+    /// sender is dropped.
     async fn start_with_busy_domain(
         prefix: &str,
     ) -> (Handle, ShutdownSender, Table, mpsc::Sender<()>) {
@@ -567,6 +569,7 @@ mod busy_domain {
             .unwrap();
         t.set_replication_offset(offset(1)).await.unwrap();
         u.set_replication_offset(offset(1)).await.unwrap();
+        u.insert(vec![1.into()]).await.unwrap();
 
         let (blocked_tx, blocked_rx) = tokio::sync::oneshot::channel();
         let (release_tx, release_rx) = mpsc::channel::<()>();
@@ -603,6 +606,15 @@ mod busy_domain {
             .unwrap();
         assert_eq!(status.min_replication_offset, Some(offset(1)));
         assert_eq!(status.max_replication_offset, Some(offset(1)));
+
+        let tables = g.tables().await.unwrap();
+        let node_sizes = timeout(TIMEOUT, g.node_sizes())
+            .await
+            .expect("node sizes waited for the busy domain")
+            .unwrap();
+        let row_count = |table: &str| node_sizes[&tables[&table.into()]].key_count;
+        assert_eq!(row_count("t"), KeyCount::EstimatedRowCount(0));
+        assert_eq!(row_count("u"), KeyCount::EstimatedRowCount(1));
 
         drop(release_tx);
         shutdown_tx.shutdown().await;

@@ -384,10 +384,6 @@ pub enum DomainRequest {
     /// Request a list of base table nodes that are currently involved in snapshotting.
     RequestSnapshottingTables,
 
-    /// Request a map of node indexes to approximate key counts and materialized state size in
-    /// bytes
-    RequestNodeSizes,
-
     /// Request all replay paths known to this domain
     RequestReplayPaths,
 

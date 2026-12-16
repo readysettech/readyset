@@ -33,6 +33,13 @@ impl Handle {
         }
     }
 
+    pub fn len(&self) -> usize {
+        match self {
+            Handle::Single(h) => h.len(),
+            Handle::Many(h) => h.len(),
+        }
+    }
+
     pub fn is_empty(&self) -> bool {
         match self {
             Handle::Single(h) => h.is_empty(),
