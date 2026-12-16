@@ -12,6 +12,7 @@ use chrono_tz::Tz;
 use itertools::Either;
 use mysql_time::MySqlTime;
 use num_traits::cast::FromPrimitive;
+use postgres_types::Timestamp;
 use readyset_data::dialect::SqlEngine;
 use readyset_data::{Array, Collation, DfType, DfValue, TimestampTz};
 use readyset_decimal::{Decimal, RoundingMode};
@@ -295,7 +296,7 @@ fn timediff_arg(
     let is_date = NaiveDate::from_str(text).is_ok();
     if is_date && beside_a_date {
         Some((TimediffKind::Date, get_time_or_default(value, ty)))
-    } else if !is_date && TimestampTz::from_str(text).is_ok() {
+    } else if !is_date && TimestampTz::from_str(text).is_ok_and(|ts| !ts.is_infinite()) {
         Some((TimediffKind::DateTime, get_time_or_default(value, ty)))
     } else if beside_a_date {
         None
@@ -556,6 +557,34 @@ fn invalid_extract_call_error(calendar_type: &str, field: TimestampField) -> Rea
     )
 }
 
+/// Extracts `field` from an infinite date or timestamp, as Postgres does: fields that grow with
+/// time are infinite, the others are NULL, and a date still rejects the fields it doesn't have.
+fn extract_from_infinity(
+    field: TimestampField,
+    date_only: bool,
+    negative: bool,
+) -> ReadySetResult<DfValue> {
+    use TimestampField::*;
+
+    match field {
+        Millennium | Century | Decade | Year | Isoyear | Julian | Epoch => Ok(if negative {
+            Decimal::NegativeInfinity
+        } else {
+            Decimal::Infinity
+        }
+        .into()),
+        Quarter | Month | Week | Day | Dow | Isodow | Doy => Ok(DfValue::None),
+        Hour | Minute | Second | Milliseconds | Microseconds | Timezone | TimezoneHour
+        | TimezoneMinute => {
+            if date_only {
+                Err(invalid_extract_call_error("date", field))
+            } else {
+                Ok(DfValue::None)
+            }
+        }
+    }
+}
+
 fn extract_from_time(field: TimestampField, tm: &MySqlTime) -> ReadySetResult<DfValue> {
     macro_rules! seconds_term {
         ($tm:expr, $units_in_second:expr) => {
@@ -613,7 +642,13 @@ fn extract_from_timestamptz(field: TimestampField, tz: &TimestampTz) -> ReadySet
     if tz.is_zero() {
         return Ok((0_i32).into());
     }
-    let dt_utc = tz.to_chrono()?.naive_utc();
+
+    let dt_utc = match tz.to_chrono_or_infinity() {
+        Timestamp::Value(dt) => dt.naive_utc(),
+        Timestamp::PosInfinity => return extract_from_infinity(field, tz.has_date_only(), false),
+        Timestamp::NegInfinity => return extract_from_infinity(field, tz.has_date_only(), true),
+    };
+
     let result: DfValue = match field {
         TimestampField::Millennium => years_term(dt_utc.year(), 1000).into(),
         TimestampField::Century => years_term(dt_utc.year(), 100).into(),
@@ -1638,6 +1673,11 @@ impl BuiltinFunction {
                     }
                 };
 
+                if timestamptz.is_infinite() {
+                    // Postgres returns the same infinite value for date_trunc() on an infinite
+                    // timestamp.
+                    return Ok(DfValue::TimestampTz(timestamptz));
+                }
                 let datetime = timestamptz.to_chrono()?;
                 Ok(DfValue::from(
                     date_trunc(precision, datetime.naive_utc()).unwrap(),
@@ -1654,6 +1694,8 @@ impl BuiltinFunction {
                 };
                 if let (DfType::Double, Some(units)) = (ty, units_in_second) {
                     let (seconds, micros) = match &ts {
+                        // The second fields of an infinite timestamp are NULL.
+                        DfValue::TimestampTz(tz) if tz.is_infinite() => return Ok(DfValue::None),
                         DfValue::TimestampTz(tz) => {
                             let dt = tz.to_chrono()?.naive_utc();
                             (dt.second(), dt.nanosecond() / NANOS_IN_MICRO)
@@ -1792,6 +1834,9 @@ impl BuiltinFunction {
                 let datetime_val = non_null!(expr.eval(record)?);
 
                 let (datetime, tz) = match datetime_val {
+                    DfValue::TimestampTz(ts) if ts.is_infinite() => {
+                        return Ok(DfValue::TimestampTz(ts))
+                    }
                     DfValue::TimestampTz(ts) if ts.has_timezone() => {
                         (ts.to_chrono()?, Some(ts.to_chrono()?.timezone()))
                     }
@@ -2290,6 +2335,8 @@ mod tests {
             ("timediff('2020-02-01 12:30:45', '2020-01-01')", &tm),
             ("timediff('1999-01-01', '12:30:45')", &tm),
             ("timediff('abc', 'abc')", &tm),
+            ("timediff('infinity', 'infinity')", &tm),
+            ("timediff(cast(c0 as datetime), 'infinity')", &dt),
         ] {
             assert_eq!(eval(expr, arg), DfValue::None, "{expr}");
         }
@@ -2304,6 +2351,117 @@ mod tests {
             ("timediff('2020-01-01', '-12:30:45')", &tm, "12:51:05"),
         ] {
             assert_eq!(eval(expr, arg).to_string(), expected, "{expr}");
+        }
+    }
+
+    /// Date and time builtins on `infinity` and `-infinity`, as Postgres evaluates them.
+    #[test]
+    fn eval_infinity_date_builtins() {
+        for (text, negative) in [("infinity", false), ("-infinity", true)] {
+            let ts = format!("cast('{text}' as timestamp)");
+            let tstz = format!("cast('{text}' as timestamptz)");
+            let date = format!("cast('{text}' as date)");
+            let infinite = DfValue::TimestampTz(if negative {
+                TimestampTz::neg_infinity()
+            } else {
+                TimestampTz::pos_infinity()
+            });
+            let unbounded = DfValue::from(if negative {
+                Decimal::NegativeInfinity
+            } else {
+                Decimal::Infinity
+            });
+
+            // Fields that grow with time are infinite, the others are NULL.
+            for field in [
+                "year",
+                "century",
+                "decade",
+                "millennium",
+                "isoyear",
+                "julian",
+                "epoch",
+            ] {
+                for value in [&ts, &date] {
+                    let expr = format!("extract({field} from {value})");
+                    assert_eq!(eval_expr(&expr, PostgreSQL), unbounded, "{expr}");
+                }
+            }
+            for field in ["quarter", "month", "week", "day", "dow", "isodow", "doy"] {
+                for value in [&ts, &date] {
+                    let expr = format!("extract({field} from {value})");
+                    assert_eq!(eval_expr(&expr, PostgreSQL), DfValue::None, "{expr}");
+                }
+            }
+
+            // A time field is NULL for a timestamp, and still an error for a date.
+            for field in ["hour", "minute", "second"] {
+                let expr = format!("extract({field} from {ts})");
+                assert_eq!(eval_expr(&expr, PostgreSQL), DfValue::None, "{expr}");
+                let expr = format!("extract({field} from {date})");
+                assert!(try_eval_expr(&expr, PostgreSQL).is_err(), "{expr}");
+            }
+
+            // date_trunc and AT TIME ZONE keep the infinite value.
+            for expr in [
+                format!("date_trunc('day', {ts})"),
+                format!("date_trunc('day', {tstz})"),
+                format!("{ts} at time zone 'UTC'"),
+                format!("{tstz} at time zone 'UTC'"),
+            ] {
+                assert_eq!(eval_expr(&expr, PostgreSQL), infinite, "{expr}");
+            }
+
+            // bucket keeps the infinite value.
+            let bucket = Expr::Call {
+                func: Box::new(BuiltinFunction::Bucket {
+                    expr: Expr::Column {
+                        index: 0,
+                        ty: DfType::TimestampTz {
+                            subsecond_digits: 6,
+                        },
+                    },
+                    interval: TimeInterval::Hour(1.try_into().unwrap()),
+                }),
+                ty: DfType::TimestampTz {
+                    subsecond_digits: 6,
+                },
+            };
+            assert_eq!(
+                bucket.eval(std::slice::from_ref(&infinite)).unwrap(),
+                infinite,
+                "{text}"
+            );
+        }
+    }
+
+    /// PostgreSQL 13 returns EXTRACT as a double precision, and reads a date as midnight for a
+    /// time field.
+    #[test]
+    fn eval_infinity_extract_postgres_13() {
+        let eval = |expr: &str| {
+            let ast = parse_expr(PostgreSQL, expr).unwrap();
+            let dialect = crate::Dialect::DEFAULT_POSTGRESQL.with_version("13.0");
+            Expr::lower(ast, dialect, &numbered_columns())
+                .unwrap()
+                .eval::<DfValue>(&[])
+                .unwrap()
+        };
+        for (text, unbounded) in [
+            ("infinity", f64::INFINITY),
+            ("-infinity", f64::NEG_INFINITY),
+        ] {
+            for ty in ["timestamp", "timestamptz", "date"] {
+                let value = format!("cast('{text}' as {ty})");
+                for field in ["year", "epoch"] {
+                    let expr = format!("extract({field} from {value})");
+                    assert_eq!(eval(&expr), DfValue::Double(unbounded), "{expr}");
+                }
+                for field in ["day", "hour", "second", "milliseconds"] {
+                    let expr = format!("extract({field} from {value})");
+                    assert_eq!(eval(&expr), DfValue::None, "{expr}");
+                }
+            }
         }
     }
 

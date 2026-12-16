@@ -2,6 +2,7 @@ use std::borrow::{Borrow, Cow};
 use std::sync::Arc;
 
 use cached::cached;
+use postgres_types::Timestamp;
 use readyset_data::{Array, ArrayD, Collation, DfType, DfValue, IxDyn, TimestampTz};
 use readyset_decimal::RoundingMode;
 use readyset_errors::{
@@ -569,27 +570,47 @@ impl Expr {
                     DfValue::TimestampTz(tmz) => {
                         if tmz.has_timezone() {
                             // Shift the existing timezone to `at_time_zone`, and drop it.
-                            let dt = tmz.to_chrono()?.with_timezone(at_time_zone).naive_local();
-                            // Return TimestampTz w/o timezone
-                            Ok(DfValue::TimestampTz(TimestampTz::from(dt)))
+                            match tmz.to_chrono_or_infinity() {
+                                Timestamp::Value(dt) => {
+                                    let dt = dt.with_timezone(at_time_zone).naive_local();
+                                    // Return TimestampTz w/o timezone
+                                    Ok(DfValue::TimestampTz(TimestampTz::from(dt)))
+                                }
+                                Timestamp::PosInfinity => {
+                                    Ok(DfValue::TimestampTz(TimestampTz::pos_infinity()))
+                                }
+                                Timestamp::NegInfinity => {
+                                    Ok(DfValue::TimestampTz(TimestampTz::neg_infinity()))
+                                }
+                            }
                         } else {
                             // Take the DateTime content and combine it with `at_time_zone`.
-                            let dt_at_timezone = tmz
-                                .to_chrono()?
-                                .naive_local()
-                                .and_local_timezone(*at_time_zone)
-                                .single()
-                                .ok_or(invalid_query_err!(
-                                    "Timestamp value '{}' is not valid for time zone '{}'",
-                                    tmz.to_chrono()?,
-                                    at_time_zone.name()
-                                ))?;
-                            // Shift the timestamp with `at_time_zone` to `default_time_zone`.
-                            let dt_local = dt_at_timezone
-                                .with_timezone(default_time_zone)
-                                .fixed_offset();
-                            // Return TimestampTz with timezone
-                            Ok(DfValue::TimestampTz(TimestampTz::from(dt_local)))
+                            match tmz.to_chrono_or_infinity() {
+                                Timestamp::PosInfinity => {
+                                    Ok(DfValue::TimestampTz(TimestampTz::pos_infinity()))
+                                }
+                                Timestamp::NegInfinity => {
+                                    Ok(DfValue::TimestampTz(TimestampTz::neg_infinity()))
+                                }
+                                Timestamp::Value(dt) => {
+                                    let dt_at_timezone = dt
+                                        .naive_local()
+                                        .and_local_timezone(*at_time_zone)
+                                        .single()
+                                        .ok_or(invalid_query_err!(
+                                            "Timestamp value '{}' is not valid for time zone '{}'",
+                                            dt,
+                                            at_time_zone.name()
+                                        ))?;
+                                    // Shift the timestamp with `at_time_zone` to
+                                    // `default_time_zone`.
+                                    let dt_local = dt_at_timezone
+                                        .with_timezone(default_time_zone)
+                                        .fixed_offset();
+                                    // Return TimestampTz with timezone
+                                    Ok(DfValue::TimestampTz(TimestampTz::from(dt_local)))
+                                }
+                            }
                         }
                     }
                     _ => Err(internal_err!(
