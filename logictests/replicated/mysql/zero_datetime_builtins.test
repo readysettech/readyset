@@ -1,0 +1,56 @@
+# Builtins over a zero DATETIME column (0000-00-00 00:00:00) match MySQL. TIMEDIFF treats the zero
+# date as the earliest instant, so against a real date it clamps to the TIME range. DATE_FORMAT
+# prints zeros for numeric fields and NULL for a name or weekday field.
+#
+# INSERT IGNORE stores the zero date under NO_ZERO_DATE with a warning.
+
+statement ok
+CREATE TABLE t (id INT PRIMARY KEY, dt DATETIME, z DATETIME);
+
+statement ok
+INSERT IGNORE INTO t VALUES (1, '2020-02-01 12:30:45', '0000-00-00 00:00:00');
+
+query  nosort
+SELECT TIMEDIFF(z, z) FROM t
+----
+00:00:00
+
+query  nosort
+SELECT TIMEDIFF(z, dt) FROM t
+----
+-838:59:59
+
+query  nosort
+SELECT TIMEDIFF(dt, z) FROM t
+----
+838:59:59
+
+query  nosort
+SELECT MONTH(z) FROM t
+----
+0
+
+query  nosort
+SELECT DATE_FORMAT(z, 'on %Y-%m-%d at %H:%i:%s') FROM t
+----
+on 0000-00-00 at 00:00:00
+
+query  nosort
+SELECT DATE_FORMAT(z, '%W') FROM t
+----
+NULL
+
+query  nosort
+SELECT id FROM t WHERE TIMEDIFF(z, z) = '00:00:00'
+----
+1
+
+query  nosort
+SELECT id FROM t WHERE MONTH(z) = 0
+----
+1
+
+query  nosort
+SELECT id FROM t WHERE DATE_FORMAT(z, '%Y') = '0000'
+----
+1

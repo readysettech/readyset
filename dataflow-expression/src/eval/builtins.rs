@@ -906,6 +906,41 @@ where
     Ok(res)
 }
 
+/// Formats the zero date (`0000-00-00 00:00:00`) as MySQL's DATE_FORMAT does: every numeric field
+/// is zero, and a name or weekday field makes the whole result NULL. Verified against MySQL 8.0.
+///
+/// The zero date has no week either, so a week field also makes the result NULL. MySQL instead
+/// prints the output of an unsigned overflow in its week calculation (`%U` gives 613566757).
+fn mysql_zero_date_format(format_string: &str) -> Option<String> {
+    let mut res = String::with_capacity(format_string.len().next_power_of_two());
+    let mut chars = format_string.chars();
+    while let Some(c) = chars.next() {
+        if c != '%' {
+            res.push(c);
+            continue;
+        }
+        let Some(format_spec) = chars.next() else {
+            res.push(c);
+            break;
+        };
+        match format_spec {
+            'a' | 'b' | 'M' | 'W' | 'w' | 'U' | 'u' | 'V' | 'v' | 'X' | 'x' => return None,
+            'c' | 'e' | 'k' => res.push('0'),
+            'd' | 'H' | 'i' | 'm' | 'S' | 's' | 'y' => res.push_str("00"),
+            'D' => res.push_str("0th"),
+            'f' => res.push_str("000000"),
+            'h' | 'I' | 'l' => res.push_str("12"),
+            'j' => res.push_str("000"),
+            'p' => res.push_str("AM"),
+            'r' => res.push_str("12:00:00 AM"),
+            'T' => res.push_str("00:00:00"),
+            'Y' => res.push_str("0000"),
+            c => res.push(c),
+        }
+    }
+    Some(res)
+}
+
 fn greatest_or_least<F, D>(
     args: &Vec1<Expr>,
     record: &[D],
@@ -1134,7 +1169,9 @@ impl BuiltinFunction {
                 let format_string_v =
                     try_cast_or_none!(arg2.eval(record)?, &DfType::DEFAULT_TEXT, arg2.ty());
                 let format_str: &str = (&format_string_v).try_into()?;
-                if let Ok(t) = NaiveDateTime::try_from(&date) {
+                if is_zero_date(&date) {
+                    Ok(mysql_zero_date_format(format_str).map_or(DfValue::None, DfValue::from))
+                } else if let Ok(t) = NaiveDateTime::try_from(&date) {
                     Ok(mysql_date_format(t, format_str)?.into())
                 } else {
                     Ok(DfValue::None)
@@ -2306,6 +2343,25 @@ mod tests {
                 DfValue::Int(0),
                 "{field}"
             );
+        }
+
+        // DATE_FORMAT prints zeros for numeric fields, and NULL for a name, weekday or week field.
+        // Verified against MySQL, except the week fields, where MySQL prints an overflowed value.
+        let zero = "cast('0000-00-00 00:00:00' as datetime)";
+        for (fmt, expected) in [
+            ("%Y-%m-%d %H:%i:%s", "0000-00-00 00:00:00"),
+            ("%y %c %e %j %D %f %k", "00 0 0 000 0th 000000 0"),
+            ("%r %T %p %h %I %l", "12:00:00 AM 00:00:00 AM 12 12 12"),
+            ("abc %q %%", "abc q %"),
+        ] {
+            let expr = format!("date_format({zero}, '{fmt}')");
+            assert_eq!(eval(&expr), DfValue::from(expected), "{fmt}");
+        }
+        for fmt in [
+            "%a", "%b", "%M", "%W", "%w", "%Y %W", "%U", "%u", "%V", "%v", "%X", "%x",
+        ] {
+            let expr = format!("date_format({zero}, '{fmt}')");
+            assert_eq!(eval(&expr), DfValue::None, "{fmt}");
         }
 
         // Unlike a non-zero DATE, EXTRACT of a time field from a DATE-only zero value doesn't
