@@ -597,7 +597,6 @@ impl DomainBuilder {
         self,
         readers: Readers,
         channel_coordinator: Arc<ChannelCoordinator>,
-        state_sizes: Arc<StateSizes>,
         init_state_tx: Sender<MaterializedState>,
         unquery: bool,
         table_status_tx: UnboundedSender<(Relation, TableStatus)>,
@@ -652,7 +651,7 @@ impl DomainBuilder {
             timed_purges: LenMetric::new_meta("timed_purges", &meta),
             pending_publishes: HashSet::new(),
             delayed_for_self: LenMetric::new_meta("delayed_for_self", &meta),
-            state_sizes,
+            published: Default::default(),
             total_time: Timer::new(),
             total_ptime: Timer::new(),
             wait_time: Timer::new(),
@@ -674,6 +673,9 @@ impl DomainBuilder {
                 "shard" => self.shard.unwrap_or_default().to_string(),
             ),
         };
+        domain
+            .channel_coordinator
+            .insert_published_state(domain.index, &domain.published);
 
         (domain, replay_receiver)
     }
@@ -686,12 +688,12 @@ struct TimedPurge {
     keys: ReplayKeys,
 }
 
-/// A domain's in-memory state sizes in bytes, split by whether eviction can free the state.
+/// State of a domain that other threads can read without waiting for the domain.
 #[derive(Debug, Default)]
-pub struct StateSizes {
-    /// Partially materialized state, which eviction can free.
+pub struct PublishedState {
+    /// Bytes of in-memory state that is partially materialized. Eviction can free it.
     pub partial: AtomicUsize,
-    /// Fully materialized state, which eviction can't free.
+    /// Bytes of in-memory state that is fully materialized. Eviction can't free it.
     pub full: AtomicUsize,
 }
 
@@ -701,6 +703,9 @@ pub struct StateSizes {
 /// Domains are [scheduled](../src/readyset_server/controller/migrate/scheduling.rs.html)
 /// onto workers.
 pub struct Domain {
+    /// This must be the first field so that it is dropped as soon as the domain exits. Fields are
+    /// dropped in order, and `state` is slow to drop because it closes RocksDB.
+    published: Arc<PublishedState>,
     index: DomainIndex,
     shard: Option<usize>,
     _nshards: usize,
@@ -752,8 +757,6 @@ pub struct Domain {
     readers: Readers,
     channel_coordinator: Arc<ChannelCoordinator>,
     delayed_for_self: LenMetric<VecDeque<Packet>>,
-    /// Bytes of state in this domain, read by the eviction worker.
-    state_sizes: Arc<StateSizes>,
     total_time: Timer<SimpleTracker, RealTime>,
     total_ptime: Timer<SimpleTracker, ThreadTime>,
     wait_time: Timer<SimpleTracker, RealTime>,
@@ -5060,9 +5063,9 @@ impl Domain {
         self.index()
     }
 
-    /// Stores this domain's state sizes for the eviction worker, and sets each reader's size
-    /// metric. States keep running sizes, so this reads one number per state.
-    pub fn update_state_sizes(&self) {
+    /// Update this domain's [`PublishedState`] and the size metrics of its readers. This runs after
+    /// each event, so it must not iterate over rows.
+    pub fn publish_state(&self) {
         let (mut partial, mut full) = (0, 0);
         for wh in self.reader_write_handles.values() {
             let size = wh.update_size_metric();
@@ -5091,8 +5094,8 @@ impl Domain {
                 full += size;
             }
         }
-        self.state_sizes.partial.store(partial, Ordering::Release);
-        self.state_sizes.full.store(full, Ordering::Release);
+        self.published.partial.store(partial, Ordering::Release);
+        self.published.full.store(full, Ordering::Release);
     }
 
     pub fn estimated_base_tables_size(&self) -> usize {

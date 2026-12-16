@@ -31,7 +31,6 @@ use dataflow::payload::packets::{Evict, WriteBarrier};
 use dataflow::payload::Eviction;
 use dataflow::{
     BarrierCredit, ChannelCoordinator, Domain, DomainBuilder, DomainRequest, Packet, Readers,
-    StateSizes,
 };
 use readyset_alloc::StdThreadBuildWrapper;
 use readyset_client::internal::{DomainIndex, LocalNodeIndex};
@@ -169,8 +168,6 @@ pub struct Worker {
     /// `UnboundedSender::send` never blocks, which keeps the worker from deadlocking with the
     /// controller.
     domain_exited_tx: UnboundedSender<DomainIndex>,
-    /// A store of the current state size of each domain, used for eviction purposes.
-    state_sizes: Arc<Mutex<HashMap<DomainIndex, Arc<StateSizes>>>>,
     /// Read handles.
     readers: Readers,
     /// Handles to domains currently being run by this worker.
@@ -220,7 +217,6 @@ impl Worker {
             shutdown_rx,
             unquery,
             memory: MemoryTracker::new()?,
-            state_sizes: Default::default(),
             domains: Default::default(),
             next_generation: 0,
             is_evicting: Default::default(),
@@ -235,7 +231,6 @@ impl Worker {
             self.memory_limit,
             self.coord.clone(),
             self.memory,
-            self.state_sizes.clone(),
             self.is_evicting.clone(),
             self.barriers.clone(),
         ));
@@ -283,7 +278,6 @@ impl Worker {
 
     async fn clear_domains_impl(&mut self) -> ReadySetResult<()> {
         info!("controller requested that this worker clear its existing domains");
-        self.state_sizes.lock().await.clear();
         self.coord.clear();
         self.domains.clear();
         while let Some((result, domain, _)) = self.domain_wait_queue.next().await {
@@ -316,11 +310,9 @@ impl Worker {
         // buffer with a size bigger than one.
         let (init_state_tx, init_state_rx) = tokio::sync::mpsc::channel(1);
 
-        let state_sizes = Arc::new(StateSizes::default());
         let (dataflow_domain, replay_rx) = builder.build(
             self.readers.clone(),
             self.coord.clone(),
-            state_sizes.clone(),
             init_state_tx,
             self.unquery,
             self.table_status_tx.clone(),
@@ -338,8 +330,6 @@ impl Worker {
         // local thing if there's a race
         self.coord.insert_local(domain, local_tx);
         self.coord.insert_remote(domain, bind_external);
-
-        self.state_sizes.lock().await.insert(domain, state_sizes);
 
         let replica = Replica::new(
             dataflow_domain,
@@ -406,7 +396,6 @@ impl Worker {
     /// Shut down `domains`. A domain that already exited counts as shut down.
     async fn kill_domains_impl(&mut self, domains: Vec1<DomainIndex>) {
         for addr in domains {
-            self.state_sizes.lock().await.remove(&addr);
             match self.domains.remove(&addr) {
                 Some(domain) => {
                     info!(domain = %addr, "Shutting down domain");
@@ -527,7 +516,6 @@ async fn evict_check(
     limit: usize,
     coord: Arc<ChannelCoordinator>,
     tracker: MemoryTracker,
-    state_sizes: Arc<Mutex<HashMap<DomainIndex, Arc<StateSizes>>>>,
     bmgr: Arc<BarrierManager>,
 ) -> ReadySetResult<()> {
     let start = Instant::now();
@@ -537,9 +525,8 @@ async fn evict_check(
 
     // Eviction only frees partial state, so domains are weighed by their partial size.
     let (mut sizes, total_reported, total_full) = {
-        let state_sizes = state_sizes.lock().await;
         let (mut sizes, mut total_reported, mut total_full) = (Vec::new(), 0, 0);
-        for (domain, domain_sizes) in state_sizes.iter() {
+        for (domain, domain_sizes) in coord.published_states() {
             let partial = domain_sizes.partial.load(Ordering::Acquire);
             let full = domain_sizes.full.load(Ordering::Acquire);
             // No allocation exceeds isize::MAX bytes, so a larger size has wrapped.
@@ -554,7 +541,7 @@ async fn evict_check(
             }
             trace!("domain {} state size is {} bytes", domain, partial);
             total_reported += partial;
-            sizes.push((*domain, partial));
+            sizes.push((domain, partial));
         }
         (sizes, total_reported, total_full)
     };
@@ -751,7 +738,6 @@ async fn evict_start(
     limit: usize,
     coord: Arc<ChannelCoordinator>,
     tracker: MemoryTracker,
-    state_sizes: Arc<Mutex<HashMap<DomainIndex, Arc<StateSizes>>>>,
     is_evicting: Arc<AtomicBool>,
     barriers: Arc<BarrierManager>,
 ) -> ReadySetResult<()> {
@@ -762,7 +748,7 @@ async fn evict_start(
 
     let _guard = EvictingGuard(is_evicting);
     counter!(metric::EVICTION_WORKER_EVICTION_CHECKS).increment(1);
-    let res = evict_check(limit, coord, tracker, state_sizes, barriers)
+    let res = evict_check(limit, coord, tracker, barriers)
         .instrument(info_span!("evicting"))
         .await;
     if let Err(error) = &res {
@@ -1064,27 +1050,25 @@ mod test {
         assert_eq!(eviction_shortfall(1000, 700, 0, 0), None);
     }
 
-    /// A domain's state size is forgotten once the domain is killed or cleared, so eviction weighs
-    /// only the domains this worker runs.
+    /// Eviction counts all published state, so a domain that has exited must not have any.
     #[tokio::test(flavor = "multi_thread")]
-    async fn stopped_domains_state_sizes_are_forgotten() {
+    async fn exited_domains_have_no_published_state() {
         let (mut worker, _exited) = worker();
-        let [killed, cleared] = [7, 8].map(DomainIndex::new);
-        for index in [killed, cleared] {
-            worker
-                .state_sizes
-                .lock()
-                .await
-                .insert(index, Default::default());
-        }
+        let builder = DomainBuilder {
+            index: DomainIndex::new(7),
+            shard: None,
+            nshards: 1,
+            nodes: Default::default(),
+            persistence_parameters: Default::default(),
+            config: crate::Config::default().domain_config,
+        };
+        worker.run_domain_impl(builder).await.unwrap();
+        assert_eq!(worker.coord.published_states().len(), 1);
 
-        worker.kill_domains_impl(Vec1::new(killed)).await;
-        let known: Vec<_> = worker.state_sizes.lock().await.keys().copied().collect();
-        assert_eq!(known, [cleared], "a killed domain's size was kept");
-
-        worker.clear_domains_impl().await.unwrap();
-        let known: Vec<_> = worker.state_sizes.lock().await.keys().copied().collect();
-        assert_eq!(known, [cleared; 0], "a cleared domain's size was kept");
+        // Make the domain exit without `kill_domains_impl`, which would remove its published state
+        worker.domains.clear();
+        assert!(worker.domain_wait_queue.next().await.is_some());
+        assert!(worker.coord.published_states().is_empty());
     }
 
     #[tokio::test(flavor = "multi_thread")]

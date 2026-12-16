@@ -617,8 +617,8 @@ impl Replica {
                 _ = Self::sleep(domain) => domain.handle_timeout()?,
             }
 
-            // Most branches above change state, so store the domain's state sizes after each one.
-            domain.update_state_sizes();
+            // Most branches above change state, so publish it after each one.
+            domain.publish_state();
 
             // If the previous batch of send packets is done, issue a new batch if needed
             if send_packets.is_empty() && out.have_messages() {
