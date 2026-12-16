@@ -503,3 +503,145 @@ mod domain_recovery {
         shutdown_tx.shutdown().await;
     }
 }
+
+#[cfg(feature = "failure_injection")]
+mod busy_domain {
+    use std::assert_matches;
+    use std::sync::mpsc;
+
+    use readyset_client::{ReadySetHandle, Table};
+    use readyset_errors::ReadySetError;
+    use readyset_util::failpoints;
+    use readyset_util::shutdown::ShutdownSender;
+    use replication_offset::ReplicationOffset;
+    use tokio::time::timeout;
+
+    use super::*;
+    use crate::Handle;
+
+    const TIMEOUT: Duration = Duration::from_secs(10);
+
+    rusty_fork_test! {
+        #[test]
+        fn published_state_is_readable_from_a_busy_domain() {
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(published_state_is_readable_from_a_busy_domain_impl());
+        }
+
+        #[test]
+        fn replication_offsets_includes_a_running_write() {
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(replication_offsets_includes_a_running_write_impl());
+        }
+
+        #[test]
+        fn status_fails_if_a_domain_exited() {
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(status_fails_if_a_domain_exited_impl());
+        }
+    }
+
+    /// Start a server with table `t` in domain 0 and table `u` in domain 1. Both tables have offset
+    /// 1. Then block domain 1 on a write with offset 2 until the returned sender is dropped.
+    async fn start_with_busy_domain(
+        prefix: &str,
+    ) -> (Handle, ShutdownSender, Table, mpsc::Sender<()>) {
+        let (mut g, shutdown_tx) = start_simple_unsharded(prefix).await;
+        let sql = vec!["CREATE TABLE t (a int);", "CREATE TABLE u (a int);"];
+        g.extend_recipe(ChangeList::from_strings(sql, Dialect::DEFAULT_MYSQL).unwrap())
+            .await
+            .unwrap();
+        let mut t = g.table("t").await.unwrap();
+        let mut u = g.table("u").await.unwrap();
+        g.set_schema_replication_offset(None, Some(&offset(1)))
+            .await
+            .unwrap();
+        t.set_replication_offset(offset(1)).await.unwrap();
+        u.set_replication_offset(offset(1)).await.unwrap();
+
+        let (blocked_tx, blocked_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let channels = std::sync::Mutex::new(Some((blocked_tx, release_rx)));
+        fail::cfg_callback(failpoints::HANDLE_PACKET, move || {
+            if std::thread::current().name() != Some("Domain 1") {
+                return;
+            }
+            let Some((blocked_tx, release_rx)) = channels.lock().unwrap().take() else {
+                return;
+            };
+            blocked_tx.send(()).unwrap();
+            let _ = release_rx.recv();
+        })
+        .unwrap();
+        tokio::spawn(async move { u.set_replication_offset(offset(2)).await });
+        timeout(TIMEOUT, blocked_rx)
+            .await
+            .expect("the write did not reach the domain")
+            .unwrap();
+        (g, shutdown_tx, t, release_tx)
+    }
+
+    fn offset(position: u64) -> ReplicationOffset {
+        format!("binlog.00001:{position}").parse().unwrap()
+    }
+
+    async fn published_state_is_readable_from_a_busy_domain_impl() {
+        let (mut g, shutdown_tx, _t, release_tx) = start_with_busy_domain("busy_domain").await;
+
+        let status = timeout(TIMEOUT, g.status())
+            .await
+            .expect("status waited for the busy domain")
+            .unwrap();
+        assert_eq!(status.min_replication_offset, Some(offset(1)));
+        assert_eq!(status.max_replication_offset, Some(offset(1)));
+
+        drop(release_tx);
+        shutdown_tx.shutdown().await;
+    }
+
+    /// If the offset of the write were missing, the replicator would send the write again.
+    async fn replication_offsets_includes_a_running_write_impl() {
+        let (g, shutdown_tx, _t, release_tx) = start_with_busy_domain("running_write").await;
+
+        let mut controller = ReadySetHandle::clone(&g);
+        let offsets = tokio::spawn(async move { controller.replication_offsets(None).await });
+        sleep().await;
+        drop(release_tx);
+        let offsets = offsets.await.unwrap().unwrap();
+        assert_eq!(offsets.tables[&"u".into()], Some(offset(2)));
+
+        shutdown_tx.shutdown().await;
+    }
+
+    /// The worker is waiting for domain 1, so it can't rebuild domain 0.
+    async fn status_fails_if_a_domain_exited_impl() {
+        let (mut g, shutdown_tx, mut t, release_tx) = start_with_busy_domain("exited_domain").await;
+        let mut controller = ReadySetHandle::clone(&g);
+        tokio::spawn(async move { controller.min_persisted_replication_offset(None).await });
+        sleep().await;
+
+        fail::cfg(failpoints::HANDLE_PACKET, "return(0)").unwrap();
+        t.insert(vec![1.into()]).await.unwrap_err();
+        let error = timeout(TIMEOUT, g.status())
+            .await
+            .expect("status waited for the busy domain")
+            .unwrap_err();
+        assert_matches!(
+            error,
+            ReadySetError::RpcFailed { source, .. }
+                if *source == ReadySetError::DomainNotFound { domain_index: 0 }
+        );
+
+        drop(release_tx);
+        shutdown_tx.shutdown().await;
+    }
+}

@@ -103,7 +103,7 @@ pub enum MaterializedNodeState {
 /// Enum representing whether a base table node was already initialized (and has a replication
 /// offset assigned), or if it is still pending initialization. This type is used as a container
 /// for responses from base tables that will only return data if the base table is initialized.
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum BaseTableState<T> {
     Initialized(T),
     Pending,

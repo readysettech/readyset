@@ -398,6 +398,8 @@ impl Replica {
             Some(req) => {
                 let fatal_on_error = domain_request_is_fatal_on_error(&req.req);
                 let res = domain.domain_request(req.req, out);
+                // Publish before the reply so that the caller can see the effects of its request.
+                domain.publish_state();
                 // Report the error to the controller as usual, then, for a fatal request, propagate
                 // it to end the replica loop and bring the domain down.
                 let fatal = res.as_ref().err().filter(|_| fatal_on_error).cloned();
@@ -475,6 +477,8 @@ impl Replica {
         }
 
         if let Some((tag, conn)) = ack {
+            // Publish before the ack so that the writer can read the offset that it wrote.
+            domain.publish_state();
             if let Err(e) = conn.send(Tagged { tag, v: () }).await {
                 return Some(Err(e.into()));
             }

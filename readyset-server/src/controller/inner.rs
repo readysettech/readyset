@@ -295,7 +295,7 @@ impl Leader {
         catalog: Option<SqlIdentifier>,
     ) -> ReadySetResult<ReplicationChannelStatus> {
         let replication_offsets = if ds.all_domains_placed() {
-            Some(ds.replication_offsets(catalog.as_ref()).await?)
+            Some(ds.published_replication_offsets(catalog.as_ref()).await?)
         } else {
             None
         };

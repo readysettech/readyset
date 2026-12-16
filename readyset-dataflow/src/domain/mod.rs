@@ -14,8 +14,8 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::convert::{TryFrom, TryInto};
 use std::fmt::Debug;
 use std::ops::Bound;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use std::{cell, cmp, mem, process, time};
 
@@ -673,6 +673,9 @@ impl DomainBuilder {
                 "shard" => self.shard.unwrap_or_default().to_string(),
             ),
         };
+        // Publish first. Otherwise, the controller could read an empty map of replication offsets
+        // before the base tables open.
+        domain.publish_state();
         domain
             .channel_coordinator
             .insert_published_state(domain.index, &domain.published);
@@ -695,6 +698,16 @@ pub struct PublishedState {
     pub partial: AtomicUsize,
     /// Bytes of in-memory state that is fully materialized. Eviction can't free it.
     pub full: AtomicUsize,
+    replication_offsets: Mutex<NodeMap<BaseTableState<Option<ReplicationOffset>>>>,
+}
+
+impl PublishedState {
+    pub fn replication_offsets(&self) -> NodeMap<BaseTableState<Option<ReplicationOffset>>> {
+        self.replication_offsets
+            .lock()
+            .expect("poisoned mutex")
+            .clone()
+    }
 }
 
 /// A [`Domain`] is a well-connected sub-graph of the overall dataflow graph, used as the unit
@@ -5066,6 +5079,11 @@ impl Domain {
     /// Update this domain's [`PublishedState`] and the size metrics of its readers. This runs after
     /// each event, so it must not iterate over rows.
     pub fn publish_state(&self) {
+        *self
+            .published
+            .replication_offsets
+            .lock()
+            .expect("poisoned mutex") = self.replication_offsets();
         let (mut partial, mut full) = (0, 0);
         for wh in self.reader_write_handles.values() {
             let size = wh.update_size_metric();

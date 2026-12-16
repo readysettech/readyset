@@ -982,6 +982,8 @@ impl DfState {
     /// Returns a struct containing the replication offset for the schema stored in the controller
     /// and the replication offsets of the base tables in `catalog`
     ///
+    /// This waits for the domains, so the offsets include the writes that the domains are applying.
+    ///
     /// See [the documentation for PersistentState](::readyset_dataflow::state::persistent_state)
     /// for more information about replication offsets.
     pub(super) async fn replication_offsets(
@@ -999,37 +1001,70 @@ impl DfState {
                 self.schema_replication_offset(catalog).cloned(),
             ),
             |mut acc, (domain, domain_offs)| async move {
-                for (lni, offset) in domain_offs {
-                    let ni = self.domain_nodes[&domain].get(lni).ok_or_else(|| {
-                        internal_err!("Domain {} returned nonexistent local node {}", domain, lni)
-                    })?;
-
-                    if !self.ingredients[*ni].is_base() {
-                        continue;
-                    }
-
-                    let table_name = self.ingredients[*ni].name();
-                    if table_name.catalog.as_ref() != catalog {
-                        continue;
-                    }
-                    match offset {
-                        BaseTableState::Initialized(offset) => {
-                            acc.tables.insert(table_name.clone(), offset);
-                        }
-                        BaseTableState::Pending => {
-                            internal!(
-                                "Table {} does not have a replication offset because it is \
-                                 not ready yet. The caller should wait for all tables to \
-                                 be ready before requesting replication offsets",
-                                table_name.display_unquoted()
-                            );
-                        }
-                    }
-                }
+                self.add_replication_offsets(&mut acc, catalog, domain, domain_offs)?;
                 Ok(acc)
             },
         )
         .await
+    }
+
+    /// Like [`Self::replication_offsets`], but return the offsets that the domains last published.
+    /// This doesn't wait for the domains, so a write that a domain is applying is not included.
+    pub(super) async fn published_replication_offsets(
+        &self,
+        catalog: Option<&SqlIdentifier>,
+    ) -> ReadySetResult<ReplicationOffsets> {
+        let mut offsets = ReplicationOffsets::with_schema_offset(
+            self.schema_replication_offset(catalog).cloned(),
+        );
+        for domain in self.domains_with_base_tables().await? {
+            let published = self.channel_coordinator.published_state(&domain).ok_or(
+                ReadySetError::DomainNotFound {
+                    domain_index: domain.index(),
+                },
+            )?;
+            let domain_offs = published.replication_offsets();
+            self.add_replication_offsets(&mut offsets, catalog, domain, domain_offs)?;
+        }
+        Ok(offsets)
+    }
+
+    /// Add the offsets of the base tables of `domain` that are in `catalog` to `offsets`.
+    fn add_replication_offsets(
+        &self,
+        offsets: &mut ReplicationOffsets,
+        catalog: Option<&SqlIdentifier>,
+        domain: DomainIndex,
+        domain_offs: NodeMap<BaseTableState<Option<ReplicationOffset>>>,
+    ) -> ReadySetResult<()> {
+        for (lni, offset) in domain_offs {
+            let ni = self.domain_nodes[&domain].get(lni).ok_or_else(|| {
+                internal_err!("Domain {} returned nonexistent local node {}", domain, lni)
+            })?;
+
+            if !self.ingredients[*ni].is_base() {
+                continue;
+            }
+
+            let table_name = self.ingredients[*ni].name();
+            if table_name.catalog.as_ref() != catalog {
+                continue;
+            }
+            match offset {
+                BaseTableState::Initialized(offset) => {
+                    offsets.tables.insert(table_name.clone(), offset);
+                }
+                BaseTableState::Pending => {
+                    internal!(
+                        "Table {} does not have a replication offset because it is \
+                         not ready yet. The caller should wait for all tables to \
+                         be ready before requesting replication offsets",
+                        table_name.display_unquoted()
+                    );
+                }
+            }
+        }
+        Ok(())
     }
 
     pub(super) fn known_domains(&self) -> HashSet<DomainIndex> {

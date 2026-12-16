@@ -298,6 +298,12 @@ impl ChannelCoordinator {
         guard.published.insert(key, Arc::downgrade(published));
     }
 
+    /// Return the published state of domain `key`, or `None` if the domain is not running.
+    pub fn published_state(&self, key: &DomainIndex) -> Option<Arc<PublishedState>> {
+        let guard = self.inner.read().expect("poisoned mutex");
+        guard.published.get(key)?.upgrade()
+    }
+
     /// Return the published state of all running domains.
     pub fn published_states(&self) -> Vec<(DomainIndex, Arc<PublishedState>)> {
         let guard = self.inner.read().expect("poisoned mutex");
