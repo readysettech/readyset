@@ -4598,7 +4598,7 @@ dependencies = [
 [[package]]
 name = "mysql_async"
 version = "0.37.0"
-source = "git+https://github.com/readysettech/mysql_async?branch=rs-v0.37.0#4237721a092782bac6bd3442b2a1aeef6b17109c"
+source = "git+https://github.com/readysettech/mysql_async?branch=rs-v0.37.0-1#9e9643c0610b2de7bdafc152ae387f7fa5118f18"
 dependencies = [
  "bytes",
  "crossbeam-queue",
