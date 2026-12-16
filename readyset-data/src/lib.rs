@@ -20,7 +20,7 @@ use geo_types::{Point, Rect};
 use itertools::Itertools;
 use mysql_time::MySqlTime;
 use pg_interval::Interval;
-use postgres_types::Format;
+use postgres_types::{Date, Format, Timestamp};
 use readyset_decimal::Decimal;
 use readyset_errors::{internal, invalid_query_err, unsupported, ReadySetError, ReadySetResult};
 use readyset_sql::ast::{Literal, SqlType};
@@ -69,7 +69,8 @@ pub use crate::r#type::{DfType, PgEnumMetadata, PgTypeCategory};
 pub use crate::ranges::{Bound, BoundedRange, IntoBoundedRange, RangeBounds};
 pub use crate::text::{parse_uuid, Text, TinyText};
 pub use crate::timestamp::{
-    TimestampTz, DATE_FORMAT, ISO_TIMESTAMP_PARSE_FORMAT, TIMESTAMP_FORMAT, TIMESTAMP_PARSE_FORMAT,
+    map_timestamp, map_timestamp_to_date, parse_infinity, TimestampTz, TimestampTzInner,
+    DATE_FORMAT, ISO_TIMESTAMP_PARSE_FORMAT, TIMESTAMP_FORMAT, TIMESTAMP_PARSE_FORMAT,
 };
 
 type JsonObject = serde_json::Map<String, JsonValue>;
@@ -1772,9 +1773,41 @@ impl From<Vec<u8>> for DfValue {
     }
 }
 
+impl From<Date<NaiveDate>> for DfValue {
+    fn from(dt: Date<NaiveDate>) -> Self {
+        let mut ts = match dt {
+            Date::Value(v) => return DfValue::TimestampTz(v.into()),
+            Date::PosInfinity => TimestampTz::pos_infinity(),
+            Date::NegInfinity => TimestampTz::neg_infinity(),
+        };
+        ts.set_date_only();
+        DfValue::TimestampTz(ts)
+    }
+}
+
 impl From<NaiveDate> for DfValue {
     fn from(dt: NaiveDate) -> Self {
         DfValue::TimestampTz(dt.into())
+    }
+}
+
+impl From<Timestamp<NaiveDateTime>> for DfValue {
+    fn from(dt: Timestamp<NaiveDateTime>) -> Self {
+        match dt {
+            Timestamp::Value(v) => DfValue::TimestampTz(v.into()),
+            Timestamp::PosInfinity => DfValue::TimestampTz(TimestampTz::pos_infinity()),
+            Timestamp::NegInfinity => DfValue::TimestampTz(TimestampTz::neg_infinity()),
+        }
+    }
+}
+
+impl From<Timestamp<DateTime<FixedOffset>>> for DfValue {
+    fn from(dt: Timestamp<DateTime<FixedOffset>>) -> Self {
+        match dt {
+            Timestamp::Value(v) => DfValue::TimestampTz(v.into()),
+            Timestamp::PosInfinity => DfValue::TimestampTz(TimestampTz::pos_infinity()),
+            Timestamp::NegInfinity => DfValue::TimestampTz(TimestampTz::neg_infinity()),
+        }
     }
 }
 
@@ -2269,13 +2302,15 @@ impl ToSql for DfValue {
             (Self::Text(_) | Self::TinyText(_), _) => {
                 <&str>::try_from(self).unwrap().to_sql(ty, out)
             }
+            (Self::TimestampTz(x), _) if x.is_zero() => Err(TimestampTz::zero_date_error().into()),
             (Self::TimestampTz(x), &Type::DATE) => {
-                x.to_chrono()?.naive_local().date().to_sql(ty, out)
+                map_timestamp_to_date(x.to_chrono_or_infinity(), |dt| dt.naive_local().date())
+                    .to_sql(ty, out)
             }
             (Self::TimestampTz(x), &Type::TIMESTAMP) => {
-                x.to_chrono()?.naive_local().to_sql(ty, out)
+                map_timestamp(x.to_chrono_or_infinity(), |dt| dt.naive_local()).to_sql(ty, out)
             }
-            (Self::TimestampTz(ref ts), _) => ts.to_chrono()?.to_sql(ty, out),
+            (Self::TimestampTz(ref ts), _) => ts.to_chrono_or_infinity().to_sql(ty, out),
             (Self::Time(x), _) => NaiveTime::from(*x).to_sql(ty, out),
             (Self::ByteArray(ref array), _) => array.as_ref().to_sql(ty, out),
             (Self::BitVector(ref bits), _) => bits.as_ref().to_sql(ty, out),
@@ -2335,12 +2370,12 @@ impl<'a> FromSql<'a> for DfValue {
                 Type::BPCHAR | Type::TEXT | Type::VARCHAR | Type::NAME => mk_from_sql!(&str),
                 Type::FLOAT4 => mk_from_sql!(f32),
                 Type::FLOAT8 => mk_from_sql!(f64),
-                Type::DATE => mk_from_sql!(NaiveDate),
+                Type::DATE => mk_from_sql!(Date<NaiveDate>),
                 Type::TIME => mk_from_sql!(NaiveTime),
                 Type::BYTEA => mk_from_sql!(Vec<u8>),
                 Type::NUMERIC => mk_from_sql!(Decimal),
-                Type::TIMESTAMP => mk_from_sql!(NaiveDateTime),
-                Type::TIMESTAMPTZ => mk_from_sql!(chrono::DateTime<chrono::FixedOffset>),
+                Type::TIMESTAMP => mk_from_sql!(Timestamp<NaiveDateTime>),
+                Type::TIMESTAMPTZ => mk_from_sql!(Timestamp<DateTime<FixedOffset>>),
                 Type::MACADDR => Ok(DfValue::from(
                     MacAddress::from_sql(ty, raw)?.to_string(MacAddressFormat::HexString),
                 )),
@@ -2846,7 +2881,7 @@ mod tests {
             DfValue::TimestampTz(ts) => {
                 // Make sure datetime is properly aligned to 4 bytes within embedded timestamptz
                 assert!(std::mem::align_of::<chrono::NaiveDateTime>() <= 4);
-                let ts_ptr = std::ptr::addr_of!(ts.datetime) as usize;
+                let ts_ptr = std::ptr::addr_of!(ts.inner) as usize;
                 assert_eq!(ts_ptr & 0x3, 0);
             }
             _ => panic!(),
@@ -3217,6 +3252,7 @@ mod tests {
         prop_assume!(match dt {
             DfValue::TimestampTz(t)
                 if t.is_zero()
+                    || t.is_infinite()
                     || t.to_chrono().unwrap().naive_local().date().year() < 1000
                     || t.to_chrono().unwrap().naive_local().date().year() > 9999 =>
                 false,
@@ -4015,6 +4051,38 @@ mod tests {
             original_data, received_data,
             "Failed to round-trip when supplying different type to to_sql"
         );
+        Ok(())
+    }
+
+    /// Postgres encodes `infinity` and `-infinity` as the extreme values of the wire integer.
+    #[test]
+    fn infinite_date_and_timestamp_wire_round_trip() -> Result<(), Box<dyn Error + Sync + Send>> {
+        for ty in [Type::DATE, Type::TIMESTAMP, Type::TIMESTAMPTZ] {
+            let (pos, neg) = if ty == Type::DATE {
+                (
+                    i32::MAX.to_be_bytes().to_vec(),
+                    i32::MIN.to_be_bytes().to_vec(),
+                )
+            } else {
+                (
+                    i64::MAX.to_be_bytes().to_vec(),
+                    i64::MIN.to_be_bytes().to_vec(),
+                )
+            };
+            for (raw, expected) in [(pos, "infinity"), (neg, "-infinity")] {
+                let value = DfValue::from_sql(&ty, &raw)?;
+                let DfValue::TimestampTz(ts) = value else {
+                    panic!("{ty}: unexpected {value:?}");
+                };
+                assert!(ts.is_infinite(), "{ty}");
+                assert_eq!(ts.has_date_only(), ty == Type::DATE, "{ty}");
+                assert_eq!(value.to_string(), expected, "{ty}");
+
+                let mut encoded = BytesMut::new();
+                value.to_sql(&ty, &mut encoded)?;
+                assert_eq!(encoded.as_ref(), raw.as_slice(), "{ty}");
+            }
+        }
         Ok(())
     }
 

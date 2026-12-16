@@ -556,6 +556,26 @@ pub(crate) trait TextCoerce: Sized + Clone + Into<DfValue> {
         }
     }
 
+    /// Parses text as a date or timestamp. Only Postgres has `infinity` and `-infinity`, so MySQL
+    /// rejects them as it does any other text that isn't a date.
+    fn parse_timestamp(
+        str: &str,
+        ty: &DfType,
+        dialect: Option<Dialect>,
+    ) -> ReadySetResult<crate::TimestampTz> {
+        let ts = str
+            .trim()
+            .parse::<crate::TimestampTz>()
+            .map_err(|e| Self::coerce_err(ty, e))?;
+        if ts.is_infinite() && dialect.map(|d| d.engine()) == Some(SqlEngine::MySQL) {
+            return Err(Self::coerce_err(
+                ty,
+                "MySQL has no infinite dates or timestamps",
+            ));
+        }
+        Ok(ts)
+    }
+
     fn check_mediumint_bounds(v: DfValue, ty: &DfType) -> ReadySetResult<DfValue> {
         match v {
             DfValue::Int(i) => {
@@ -680,29 +700,21 @@ pub(crate) trait TextCoerce: Sized + Clone + Into<DfValue> {
             }
 
             // The date keeps the calendar day as written and drops any offset, matching Postgres.
-            DfType::Date => str
-                .trim()
-                .parse::<crate::TimestampTz>()
-                .map_err(|e| Self::coerce_err(to_ty, e))
-                .and_then(|ts| {
-                    if ts.is_zero() {
-                        ts.coerce_to(to_ty)
-                    } else {
-                        Ok(DfValue::TimestampTz(ts.to_chrono()?.date_naive().into()))
-                    }
-                }),
+            DfType::Date => Self::parse_timestamp(str, to_ty, dialect).and_then(|ts| {
+                if ts.is_zero() || ts.is_infinite() {
+                    ts.coerce_to(to_ty)
+                } else {
+                    Ok(DfValue::TimestampTz(ts.to_chrono()?.date_naive().into()))
+                }
+            }),
 
-            DfType::Timestamp { .. } | DfType::DateTime { .. } => str
-                .trim()
-                .parse::<crate::TimestampTz>()
-                .map_err(|e| Self::coerce_err(to_ty, e))
-                .and_then(|ts| ts.coerce_to(to_ty)),
+            DfType::Timestamp { .. } | DfType::DateTime { .. } => {
+                Self::parse_timestamp(str, to_ty, dialect).and_then(|ts| ts.coerce_to(to_ty))
+            }
 
-            DfType::TimestampTz { .. } => str
-                .trim()
-                .parse::<crate::TimestampTz>()
-                .map_err(|e| Self::coerce_err(to_ty, e))
-                .map(DfValue::TimestampTz),
+            DfType::TimestampTz { .. } => {
+                Self::parse_timestamp(str, to_ty, dialect).map(DfValue::TimestampTz)
+            }
 
             DfType::TinyInt => Self::parse_int::<i8>(str, to_ty),
             DfType::UnsignedTinyInt => Self::parse_int::<u8>(str, to_ty),
@@ -868,6 +880,38 @@ mod tests {
 
     fn coerce_bool(text: &str, dialect: Dialect) -> ReadySetResult<DfValue> {
         DfValue::from(text).coerce_to_with_dialect(&DfType::Bool, &DfType::Unknown, dialect)
+    }
+
+    /// Postgres parses `infinity` as a date or timestamp; MySQL has no such value.
+    #[test]
+    fn text_infinity_to_date_and_timestamp() {
+        let date_types = [
+            DfType::Date,
+            DfType::Timestamp {
+                subsecond_digits: 6,
+            },
+            DfType::DateTime {
+                subsecond_digits: 6,
+            },
+            DfType::TimestampTz {
+                subsecond_digits: 6,
+            },
+        ];
+        for ty in &date_types {
+            for text in ["infinity", "-infinity"] {
+                let pg = DfValue::from(text)
+                    .coerce_to_with_dialect(ty, &DfType::Unknown, Dialect::DEFAULT_POSTGRESQL)
+                    .unwrap();
+                let DfValue::TimestampTz(ts) = pg else {
+                    panic!("{ty:?}: unexpected {pg:?}");
+                };
+                assert!(ts.is_infinite(), "{ty:?}");
+
+                DfValue::from(text)
+                    .coerce_to_with_dialect(ty, &DfType::Unknown, Dialect::DEFAULT_MYSQL)
+                    .unwrap_err();
+            }
+        }
     }
 
     /// Verified against PostgreSQL 15.

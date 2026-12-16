@@ -6,6 +6,7 @@ use std::str::FromStr;
 use chrono::{
     DateTime, Datelike, FixedOffset, NaiveDate, NaiveDateTime, NaiveTime, TimeZone, Timelike,
 };
+use postgres_types::{Date, Timestamp};
 use proptest::arbitrary::Arbitrary;
 use readyset_errors::{internal, internal_err, ReadySetError, ReadySetResult};
 use serde::{Deserialize, Serialize};
@@ -50,12 +51,98 @@ pub const TIME_PARSE_FORMAT: &str = "%H:%M:%S%.f";
 /// 1 bit to signify timezone offset is present (since 0 is a valid offset)
 /// 1 bit to signify the invalid MySQL zero date (0000-00-00)
 #[derive(Clone, Copy, Serialize, Deserialize)]
-#[repr(C, packed)] // So we can actually fit into the 15 bytes
+#[repr(C, packed)]
 pub struct TimestampTz {
     // extra is 3 bytes as described above
     pub(crate) extra: [u8; 3],
-    // datetime is 12 bytes for a total of 15 bytes
-    pub(crate) datetime: NaiveDateTime,
+    pub(crate) inner: TimestampTzInner<NaiveDateTime>,
+}
+
+/// The point in time held by a [`TimestampTz`].
+///
+/// Infinity applies to the whole value: an infinite timestamp has no date, time or timezone
+/// offset, and timezone conversions leave it unchanged, matching PostgreSQL.
+///
+/// Generic over the finite value so the same enum carries `NaiveDate`, `NaiveDateTime` and
+/// `DateTime<FixedOffset>` values outside of storage.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TimestampTzInner<T> {
+    Value(T),
+    PosInfinity,
+    NegInfinity,
+}
+
+impl<T> From<Date<T>> for TimestampTzInner<T> {
+    fn from(date: Date<T>) -> Self {
+        match date {
+            Date::Value(v) => TimestampTzInner::Value(v),
+            Date::PosInfinity => TimestampTzInner::PosInfinity,
+            Date::NegInfinity => TimestampTzInner::NegInfinity,
+        }
+    }
+}
+
+impl<T> From<Timestamp<T>> for TimestampTzInner<T> {
+    fn from(ts: Timestamp<T>) -> Self {
+        match ts {
+            Timestamp::Value(v) => TimestampTzInner::Value(v),
+            Timestamp::PosInfinity => TimestampTzInner::PosInfinity,
+            Timestamp::NegInfinity => TimestampTzInner::NegInfinity,
+        }
+    }
+}
+
+/// Postgres encodes an infinite `date` with the 4-byte date sentinels.
+impl<T> From<TimestampTzInner<T>> for Date<T> {
+    fn from(dt: TimestampTzInner<T>) -> Self {
+        match dt {
+            TimestampTzInner::Value(v) => Date::Value(v),
+            TimestampTzInner::PosInfinity => Date::PosInfinity,
+            TimestampTzInner::NegInfinity => Date::NegInfinity,
+        }
+    }
+}
+
+/// Postgres encodes an infinite `timestamp`/`timestamptz` with the 8-byte timestamp sentinels.
+impl<T> From<TimestampTzInner<T>> for Timestamp<T> {
+    fn from(dt: TimestampTzInner<T>) -> Self {
+        match dt {
+            TimestampTzInner::Value(v) => Timestamp::Value(v),
+            TimestampTzInner::PosInfinity => Timestamp::PosInfinity,
+            TimestampTzInner::NegInfinity => Timestamp::NegInfinity,
+        }
+    }
+}
+
+/// Parses PostgreSQL's `infinity`, `+infinity` and `-infinity` date and timestamp inputs, in any
+/// case and with surrounding whitespace.
+pub fn parse_infinity<T>(text: &str) -> Option<Timestamp<T>> {
+    let text = text.trim();
+    if text.eq_ignore_ascii_case("infinity") || text.eq_ignore_ascii_case("+infinity") {
+        Some(Timestamp::PosInfinity)
+    } else if text.eq_ignore_ascii_case("-infinity") {
+        Some(Timestamp::NegInfinity)
+    } else {
+        None
+    }
+}
+
+/// Applies `f` to a finite timestamp, keeping `infinity` and `-infinity` as they are.
+pub fn map_timestamp<T, U>(ts: Timestamp<T>, f: impl FnOnce(T) -> U) -> Timestamp<U> {
+    match ts {
+        Timestamp::Value(v) => Timestamp::Value(f(v)),
+        Timestamp::PosInfinity => Timestamp::PosInfinity,
+        Timestamp::NegInfinity => Timestamp::NegInfinity,
+    }
+}
+
+/// Like [`map_timestamp`], but produces a date, keeping `infinity` and `-infinity` as they are.
+pub fn map_timestamp_to_date<T, U>(ts: Timestamp<T>, f: impl FnOnce(T) -> U) -> Date<U> {
+    match ts {
+        Timestamp::Value(v) => Date::Value(f(v)),
+        Timestamp::PosInfinity => Date::PosInfinity,
+        Timestamp::NegInfinity => Date::NegInfinity,
+    }
 }
 
 impl TimestampTz {
@@ -74,11 +161,16 @@ impl TimestampTz {
     /// timezone-aware value.
     #[inline]
     pub fn to_local(&self) -> Self {
-        let Ok(dt) = self.to_chrono() else {
+        if self.is_zero() {
+            return *self;
+        }
+
+        let Timestamp::Value(dt) = self.to_chrono_or_infinity() else {
             return *self;
         };
+
         let mut ts = *self;
-        ts.datetime = dt.with_timezone(&chrono::Local).naive_local();
+        ts.inner = TimestampTzInner::Value(dt.with_timezone(&chrono::Local).naive_local());
         ts.extra[0] = 0;
         ts.extra[1] = 0;
         ts.extra[2] &= Self::ZERO_FLAG | Self::DATE_ONLY_FLAG | Self::SUBSECOND_DIGITS_BITS;
@@ -93,11 +185,16 @@ impl TimestampTz {
     /// timezone-aware value.
     #[inline]
     pub fn to_tz(&self, tz: &chrono_tz::Tz) -> Self {
-        let Ok(dt) = self.to_chrono() else {
+        if self.is_zero() {
+            return *self;
+        }
+
+        let Timestamp::Value(dt) = self.to_chrono_or_infinity() else {
             return *self;
         };
+
         let mut ts = *self;
-        ts.datetime = dt.with_timezone(tz).naive_local();
+        ts.inner = TimestampTzInner::Value(dt.with_timezone(tz).naive_local());
         ts.extra[0] = 0;
         ts.extra[1] = 0;
         ts.extra[2] &= Self::ZERO_FLAG | Self::DATE_ONLY_FLAG | Self::SUBSECOND_DIGITS_BITS;
@@ -112,11 +209,16 @@ impl TimestampTz {
     /// expecting a meaningful timezone-aware value.
     #[inline]
     pub fn to_fixed_offset(&self, tz: &FixedOffset) -> Self {
-        let Ok(dt) = self.to_chrono() else {
+        if self.is_zero() {
+            return *self;
+        }
+
+        let Timestamp::Value(dt) = self.to_chrono_or_infinity() else {
             return *self;
         };
+
         let mut ts = *self;
-        ts.datetime = dt.with_timezone(tz).naive_local();
+        ts.inner = TimestampTzInner::Value(dt.with_timezone(tz).naive_local());
         ts.extra[0] = 0;
         ts.extra[1] = 0;
         ts.extra[2] &= Self::ZERO_FLAG | Self::DATE_ONLY_FLAG | Self::SUBSECOND_DIGITS_BITS;
@@ -226,7 +328,7 @@ impl TimestampTz {
             return Self::zero();
         }
         let mut normalized = TimestampTz {
-            datetime: self.datetime,
+            inner: self.inner,
             extra: [0u8; 3],
         };
         if self.has_date_only() {
@@ -243,7 +345,7 @@ impl TimestampTz {
         extra[2] |= TimestampTz::ZERO_FLAG;
         Self {
             extra,
-            datetime: NaiveDateTime::MIN,
+            inner: TimestampTzInner::Value(NaiveDateTime::MIN),
         }
     }
 
@@ -251,6 +353,47 @@ impl TimestampTz {
     #[inline(always)]
     pub fn is_zero(&self) -> bool {
         self.extra[2] & TimestampTz::ZERO_FLAG != 0
+    }
+
+    /// Construct the PostgreSQL `infinity` timestamp.
+    pub fn pos_infinity() -> Self {
+        Self {
+            extra: [0; 3],
+            inner: TimestampTzInner::PosInfinity,
+        }
+    }
+
+    /// Construct the PostgreSQL `-infinity` timestamp.
+    pub fn neg_infinity() -> Self {
+        Self {
+            extra: [0; 3],
+            inner: TimestampTzInner::NegInfinity,
+        }
+    }
+
+    /// Returns true for `infinity` and `-infinity`.
+    #[inline(always)]
+    pub fn is_infinite(&self) -> bool {
+        !matches!(self.inner, TimestampTzInner::Value(_))
+    }
+
+    /// The stored UTC instant for a finite value, or `None` for `infinity`/`-infinity`.
+    #[inline(always)]
+    fn utc_value(&self) -> Option<NaiveDateTime> {
+        match self.inner {
+            TimestampTzInner::Value(dt) => Some(dt),
+            TimestampTzInner::PosInfinity | TimestampTzInner::NegInfinity => None,
+        }
+    }
+
+    /// Orders `-infinity` before every finite value and `infinity` after them.
+    #[inline(always)]
+    fn infinity_rank(&self) -> i8 {
+        match self.inner {
+            TimestampTzInner::NegInfinity => -1,
+            TimestampTzInner::Value(_) => 0,
+            TimestampTzInner::PosInfinity => 1,
+        }
     }
 
     /// From individual components (as found in [`mysql_common::value::Value::Date`]). Basically a
@@ -291,13 +434,20 @@ impl fmt::Debug for TimestampTz {
 
 impl fmt::Display for TimestampTz {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        // The zero date takes the `is_zero` branches below, which do not read `ts`.
-        let ts = self.to_chrono().map_err(|_| fmt::Error);
+        let ts = match self.inner {
+            TimestampTzInner::PosInfinity => return f.write_str("infinity"),
+            TimestampTzInner::NegInfinity => return f.write_str("-infinity"),
+            // The zero date takes the `is_zero` branches below, which do not read `ts`.
+            TimestampTzInner::Value(dt) => FixedOffset::east_opt(self.get_offset())
+                .unwrap()
+                .from_utc_datetime(&dt),
+        };
+
         if self.has_date_only() {
             if self.is_zero() {
                 return write!(f, "0000-00-00");
             } else {
-                return write!(f, "{}", ts?.format(DATE_FORMAT));
+                return write!(f, "{}", ts.format(DATE_FORMAT));
             }
         }
 
@@ -305,7 +455,7 @@ impl fmt::Display for TimestampTz {
         if self.is_zero() {
             write!(f, "0000-00-00 00:00:00")?;
         } else {
-            write!(f, "{}", ts?.format(TIMESTAMP_FORMAT))?;
+            write!(f, "{}", ts.format(TIMESTAMP_FORMAT))?;
         }
 
         // Subsecond digits after time, before timezone
@@ -313,7 +463,7 @@ impl fmt::Display for TimestampTz {
             let micros = if self.is_zero() {
                 0
             } else {
-                ts?.time().nanosecond() / 1000
+                ts.time().nanosecond() / 1000
             };
             let micros_str = format!(
                 "{1:.0$}",
@@ -326,7 +476,7 @@ impl fmt::Display for TimestampTz {
         // Timezone offset last
         if self.has_timezone() {
             assert!(!self.is_zero(), "Zero date should not have timezone");
-            let offset = ts?.offset().local_minus_utc();
+            let offset = ts.offset().local_minus_utc();
             let sign = if offset >= 0 { '+' } else { '-' };
             let abs = offset.unsigned_abs();
             let hours = abs / 3600;
@@ -341,7 +491,7 @@ impl fmt::Display for TimestampTz {
 impl From<DateTime<FixedOffset>> for TimestampTz {
     fn from(dt: DateTime<FixedOffset>) -> Self {
         let mut ts = TimestampTz {
-            datetime: dt.naive_utc(),
+            inner: TimestampTzInner::Value(dt.naive_utc()),
             extra: Default::default(),
         };
 
@@ -354,7 +504,7 @@ impl From<DateTime<FixedOffset>> for TimestampTz {
 impl From<NaiveDate> for TimestampTz {
     fn from(dt: NaiveDate) -> Self {
         let mut ts = TimestampTz {
-            datetime: dt.and_hms_opt(0, 0, 0).unwrap(),
+            inner: TimestampTzInner::Value(dt.and_hms_opt(0, 0, 0).unwrap()),
             extra: Default::default(),
         };
 
@@ -367,7 +517,7 @@ impl From<NaiveDate> for TimestampTz {
 impl From<NaiveDateTime> for TimestampTz {
     fn from(dt: NaiveDateTime) -> Self {
         TimestampTz {
-            datetime: dt,
+            inner: TimestampTzInner::Value(dt),
             extra: [0u8; 3],
         }
     }
@@ -378,6 +528,13 @@ impl FromStr for TimestampTz {
 
     /// Attempts to parse a TIMESTAMP a TIMESTAMP WITH TIMEZONE or a DATE
     fn from_str(ts: &str) -> anyhow::Result<TimestampTz> {
+        if let Some(infinity) = parse_infinity::<()>(ts) {
+            return Ok(match infinity {
+                Timestamp::NegInfinity => Self::neg_infinity(),
+                _ => Self::pos_infinity(),
+            });
+        }
+
         match ts.strip_suffix(" BC") {
             Some(str_without_epoch) => {
                 // This is a negative year coming from Postgres. Postgres uses the BC suffix, but
@@ -405,22 +562,49 @@ impl FromStr for TimestampTz {
 }
 
 impl TimestampTz {
-    /// Converts to a chrono datetime, failing for the zero date.
+    /// The error for converting the zero date (0000-00-00), which has no instant, to a datetime.
+    pub(crate) fn zero_date_error() -> ReadySetError {
+        ReadySetError::DfValueConversionError {
+            src_type: "TimestampTz".to_string(),
+            target_type: "DateTime<FixedOffset>".to_string(),
+            details: "The zero date (0000-00-00) is not a valid datetime".to_string(),
+        }
+    }
+
+    /// Converts to a chrono datetime, failing for the zero date and for infinity.
+    ///
+    /// Callers that can see an infinite value and need to keep it should use
+    /// [`Self::to_chrono_or_infinity`].
     pub fn to_chrono(&self) -> ReadySetResult<DateTime<FixedOffset>> {
         if self.is_zero() {
-            return Err(ReadySetError::DfValueConversionError {
-                src_type: "TimestampTz".to_string(),
-                target_type: "DateTime<FixedOffset>".to_string(),
-                details: "The zero date (0000-00-00) is not a valid datetime".to_string(),
-            });
+            return Err(Self::zero_date_error());
         }
-        // need to make a local copy of the datetime as it's at an unaligned
-        // position in TimestampTz struct, and we need to pass a reference to
-        // the FixedOffset functions.
-        let dt = self.datetime;
-        Ok(FixedOffset::east_opt(self.get_offset())
-            .unwrap()
-            .from_utc_datetime(&dt))
+        match self.to_chrono_or_infinity() {
+            Timestamp::Value(dt) => Ok(dt),
+            Timestamp::PosInfinity | Timestamp::NegInfinity => {
+                Err(ReadySetError::DfValueConversionError {
+                    src_type: "TimestampTz".to_string(),
+                    target_type: "DateTime<FixedOffset>".to_string(),
+                    details: "infinity and -infinity have no finite representation".to_string(),
+                })
+            }
+        }
+    }
+
+    /// Like [`Self::to_chrono`], but keeps `infinity` and `-infinity` as they are instead of
+    /// erroring. Still ignores the zero-date flag, so callers must check [`Self::is_zero`]
+    /// themselves when that matters.
+    pub fn to_chrono_or_infinity(&self) -> Timestamp<DateTime<FixedOffset>> {
+        let dt = match self.inner {
+            TimestampTzInner::Value(dt) => dt,
+            TimestampTzInner::PosInfinity => return Timestamp::PosInfinity,
+            TimestampTzInner::NegInfinity => return Timestamp::NegInfinity,
+        };
+        Timestamp::Value(
+            FixedOffset::east_opt(self.get_offset())
+                .unwrap()
+                .from_utc_datetime(&dt),
+        )
     }
 
     // MySQL can cast a timestamp into a signed/unsigned integer
@@ -542,6 +726,9 @@ impl TimestampTz {
 
     /// Attempt to coerce this timestamp to a specific [`DfType`].
     pub(crate) fn coerce_to(&self, to_ty: &DfType) -> ReadySetResult<DfValue> {
+        if let Some(res) = self.coerce_infinite_to(to_ty) {
+            return res;
+        }
         match *to_ty {
             DfType::Timestamp { subsecond_digits } => {
                 // Conversion into timestamp without tz.
@@ -686,11 +873,60 @@ impl TimestampTz {
             }),
         }
     }
+
+    /// Handles [`Self::coerce_to`] for an infinite value, returning `None` for a finite one so
+    /// the caller falls through to its normal coercion.
+    fn coerce_infinite_to(&self, to_ty: &DfType) -> Option<ReadySetResult<DfValue>> {
+        if !self.is_infinite() {
+            return None;
+        }
+        let mut ts = TimestampTz {
+            extra: [0; 3],
+            inner: self.inner,
+        };
+        Some(match *to_ty {
+            DfType::Timestamp { subsecond_digits } | DfType::DateTime { subsecond_digits } => {
+                ts.set_subsecond_digits(subsecond_digits as u8);
+                Ok(DfValue::TimestampTz(ts))
+            }
+            DfType::TimestampTz { subsecond_digits } => {
+                ts.set_offset(0);
+                ts.set_subsecond_digits(subsecond_digits as u8);
+                Ok(DfValue::TimestampTz(ts))
+            }
+            DfType::Date => {
+                ts.set_date_only();
+                Ok(DfValue::TimestampTz(ts))
+            }
+            DfType::Time { .. } => Ok(DfValue::None),
+            DfType::BigInt
+            | DfType::UnsignedBigInt
+            | DfType::Int
+            | DfType::UnsignedInt
+            | DfType::MediumInt
+            | DfType::UnsignedMediumInt
+            | DfType::SmallInt
+            | DfType::UnsignedSmallInt
+            | DfType::TinyInt
+            | DfType::UnsignedTinyInt
+            | DfType::Double
+            | DfType::Float
+            | DfType::Numeric { .. } => Err(ReadySetError::DfValueConversionError {
+                src_type: "DfValue::TimestampTz".to_string(),
+                target_type: format!("{to_ty:?}"),
+                details: format!("{self} is out of range"),
+            }),
+            _ => return None,
+        })
+    }
 }
 
 impl PartialEq for TimestampTz {
     fn eq(&self, other: &Self) -> bool {
-        (self.is_zero() && other.is_zero()) || { self.datetime } == { other.datetime }
+        match (self.utc_value(), other.utc_value()) {
+            (Some(a), Some(b)) => (self.is_zero() && other.is_zero()) || a == b,
+            _ => self.infinity_rank() == other.infinity_rank(),
+        }
     }
 }
 
@@ -704,14 +940,20 @@ impl PartialOrd for TimestampTz {
 
 impl Ord for TimestampTz {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        { self.datetime }.cmp(&{ other.datetime })
+        match (self.utc_value(), other.utc_value()) {
+            (Some(a), Some(b)) => a.cmp(&b),
+            _ => self.infinity_rank().cmp(&other.infinity_rank()),
+        }
     }
 }
 
 impl Hash for TimestampTz {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        self.is_zero().hash(state);
-        { self.datetime }.hash(state)
+        self.infinity_rank().hash(state);
+        if let Some(dt) = self.utc_value() {
+            self.is_zero().hash(state);
+            dt.hash(state);
+        }
     }
 }
 
@@ -721,17 +963,22 @@ impl Arbitrary for TimestampTz {
 
     fn arbitrary_with(_args: Self::Parameters) -> Self::Strategy {
         use proptest::prop_oneof;
-        use proptest::strategy::Strategy;
+        use proptest::strategy::{Just, Strategy};
         use readyset_util::arbitrary::{
             arbitrary_date, arbitrary_date_time, arbitrary_naive_date_time,
             arbitrary_timestamp_naive_date_time,
         };
 
+        let infinite = prop_oneof![
+            Just(TimestampTz::pos_infinity()),
+            Just(TimestampTz::neg_infinity()),
+        ];
         prop_oneof![
-            arbitrary_naive_date_time().prop_map(|n| n.into()),
-            arbitrary_date().prop_map(|n| n.into()),
-            arbitrary_date_time().prop_map(|n| n.into()),
-            arbitrary_timestamp_naive_date_time().prop_map(|n| n.into()),
+            4 => arbitrary_naive_date_time().prop_map(|n| n.into()),
+            4 => arbitrary_date().prop_map(|n| n.into()),
+            4 => arbitrary_date_time().prop_map(|n| n.into()),
+            4 => arbitrary_timestamp_naive_date_time().prop_map(|n| n.into()),
+            1 => infinite,
         ]
         .boxed()
     }
@@ -1362,7 +1609,7 @@ mod tests {
         let n1 = from_naive.normalize_for_key();
         let n2 = from_pg.normalize_for_key();
         assert_eq!(n1.extra, n2.extra);
-        let (dt1, dt2) = (n1.datetime, n2.datetime);
+        let (dt1, dt2) = (n1.inner, n2.inner);
         assert_eq!(dt1, dt2);
     }
 
@@ -1382,7 +1629,7 @@ mod tests {
         let n1 = ts_utc.normalize_for_key();
         let n2 = ts_offset.normalize_for_key();
         assert_eq!(n1.extra, n2.extra);
-        let (dt1, dt2) = (n1.datetime, n2.datetime);
+        let (dt1, dt2) = (n1.inner, n2.inner);
         assert_eq!(dt1, dt2);
     }
 
@@ -1408,7 +1655,7 @@ mod tests {
             "date-only should not have timezone flag"
         );
         assert_eq!(normalized.subsecond_digits(), 0);
-        let (dt1, dt2) = (date.datetime, normalized.datetime);
+        let (dt1, dt2) = (date.inner, normalized.inner);
         assert_eq!(dt1, dt2);
     }
 
@@ -1546,7 +1793,7 @@ mod tests {
             let twice = once.normalize_for_key();
 
             prop_assert_eq!(once.extra, twice.extra);
-            prop_assert_eq!(once.datetime, twice.datetime);
+            prop_assert_eq!(once.inner, twice.inner);
         }
 
         /// Property 2b: normalize_for_key preserves the UTC instant.
@@ -1555,7 +1802,7 @@ mod tests {
         /// representation (offset, subsecond_digits) changes.
         #[proptest]
         fn normalize_for_key_preserves_utc_instant(ts: TimestampTz) {
-            prop_assume!(!ts.is_zero());
+            prop_assume!(!ts.is_zero() && !ts.is_infinite());
             let normalized = ts.normalize_for_key();
             prop_assert_eq!(
                 ts.to_chrono().unwrap().naive_utc(),
