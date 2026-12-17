@@ -48,6 +48,7 @@ vec1 = { workspace = true }
 xxhash-rust = { workspace = true }
 
 database-utils = { path = "../database-utils" }
+readyset-tls = { path = "../readyset-tls" }
 dataflow-expression = { path = "../dataflow-expression" }
 failpoint-macros = { path = "../failpoint-macros" }
 health-reporter = { path = "../health-reporter" }

@@ -15,13 +15,13 @@ use tracing::{debug, info, warn};
 #[cfg(feature = "in-process-readyset")]
 use tracing::error;
 
-use database_utils::tls::ServerCertVerification;
 use database_utils::{
     DatabaseConnection, DatabaseError, DatabaseType, DatabaseURL, QueryableConnection,
 };
 use readyset_client_metrics::QueryDestination;
 use readyset_data::{Collation, DfType, DfValue};
 use readyset_sql_parsing::ParsingPreset;
+use readyset_tls::ServerCertVerification;
 use readyset_util::retry_with_exponential_backoff;
 
 use crate::ast::{

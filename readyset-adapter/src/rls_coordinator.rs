@@ -22,7 +22,6 @@ use parking_lot::Mutex;
 use tokio::sync::{OnceCell, RwLock};
 
 use database_utils::UpstreamConfig;
-use database_utils::tls::ServerCertVerification;
 use readyset_client::query::QueryId;
 use readyset_errors::{ReadySetError, ReadySetResult, internal_err};
 use readyset_rls::{
@@ -31,6 +30,7 @@ use readyset_rls::{
 };
 use readyset_shallow::CacheManager;
 use readyset_sql::ast::SqlIdentifier;
+use readyset_tls::ServerCertVerification;
 
 use crate::query_status_cache::QueryStatusCache;
 use crate::session_context::SessionContext;
@@ -523,7 +523,7 @@ where
             .preferred_upstream_server()
             .map(|server| server.raw_url())
             .ok_or(ReadySetError::InvalidUpstreamDatabase)?;
-        let verification = ServerCertVerification::from(&upstream_config).await?;
+        let verification = upstream_config.server_cert_verification().await?;
         let url_coordinator = &self.url_catalog.coordinator;
         let catalog = RlsCatalog::load(
             url,

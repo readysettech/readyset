@@ -4,7 +4,6 @@ use chrono::{NaiveDate, NaiveDateTime};
 use test_utils::{tags, upstream};
 use tokio_postgres::{CommandCompleteContents, SimpleQueryMessage};
 
-use database_utils::tls::ServerCertVerification;
 use database_utils::{DatabaseURL, QueryableConnection};
 use readyset_adapter::backend::QueryDestination;
 use readyset_client::consensus::{AuthorityControl, CacheDDLRequest};
@@ -15,6 +14,7 @@ use readyset_client_test_helpers::{
 };
 use readyset_data::Dialect;
 use readyset_server::Handle;
+use readyset_tls::ServerCertVerification;
 use readyset_util::eventually;
 
 use crate::common::setup_standalone_with_authority;

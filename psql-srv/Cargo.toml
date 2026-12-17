@@ -66,6 +66,7 @@ readyset-util = { path = "../readyset-util" }
 tokio = { workspace = true, features = ["full"] }
 tokio-test = { workspace = true }
 database-utils = { path = "../database-utils" }
+readyset-tls = { path = "../readyset-tls" }
 readyset-tracing = { path = "../readyset-tracing" }
 native-tls = { workspace = true, features = ["alpn", "alpn-accept"] }
 postgres-native-tls = { workspace = true }

@@ -24,7 +24,6 @@ use benchmarks::spec::WorkloadSpec;
 use benchmarks::utils::generate::DataGenerator;
 use benchmarks::utils::path::benchmark_path;
 use benchmarks::QuerySet;
-use database_utils::tls::ServerCertVerification;
 use database_utils::{
     DatabaseConnection, DatabaseStatement, DatabaseType, DatabaseURL, QueryableConnection, TlsMode,
 };
@@ -37,6 +36,7 @@ use readyset_data::DfValue;
 use readyset_psql::AuthenticationMethod;
 use readyset_server::FrontierStrategy;
 use readyset_sql::ast::DropAllCachesStatement;
+use readyset_tls::ServerCertVerification;
 use readyset_util::graphviz::FileFormat;
 
 /// Subdirectory where the benchmarks are kept
@@ -590,7 +590,7 @@ impl AdapterHandle {
 
                 rt.block_on(benchmarks::utils::readyset_ready(
                     &readyset_url(&args.database_name, database_type),
-                    &database_utils::tls::ServerCertVerification::Default,
+                    &readyset_tls::ServerCertVerification::Default,
                 ))?;
                 Ok(AdapterHandle {
                     pid: child_pid,
@@ -666,7 +666,7 @@ async fn prepare_db<P: Into<PathBuf>>(path: P, args: &SystemBenchArgs) -> anyhow
     drop(conn);
 
     let conn_str = args.upstream_url_with_db_name();
-    let verification = database_utils::tls::ServerCertVerification::Default;
+    let verification = readyset_tls::ServerCertVerification::Default;
     generator.install(&conn_str, &verification).await?;
     generator.generate(&conn_str, verification).await?;
     Ok(())

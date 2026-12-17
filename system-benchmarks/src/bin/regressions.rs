@@ -7,9 +7,9 @@ use std::str::FromStr;
 use clap::Parser;
 use serde::{Deserialize, Serialize};
 
-use database_utils::tls::ServerCertVerification;
 use database_utils::{DatabaseConnection, DatabaseType, DatabaseURL, QueryableConnection};
 use readyset_data::DfValue;
+use readyset_tls::ServerCertVerification;
 
 // How many build at most to check
 const MAX_BUILDS_TO_CHECK: usize = 150;

@@ -8,11 +8,11 @@ use tokio::fs::{File, OpenOptions};
 use tokio::io::{AsyncWriteExt, BufReader};
 use tracing::error;
 
-use database_utils::tls::ServerCertVerification;
 use database_utils::{DatabaseConnection, DatabaseURL, QueryableConnection};
 use readyset_sql::ast::{Expr, FieldDefinitionExpr, SqlQuery};
 use readyset_sql::{Dialect, DialectDisplay};
 use readyset_sql_parsing::parse_query;
+use readyset_tls::ServerCertVerification;
 
 use crate::ast::{Record, Statement, StatementResult, Value};
 

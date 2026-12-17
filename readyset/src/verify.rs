@@ -9,7 +9,6 @@ use regex::{Captures, Regex};
 use sysinfo::Disks;
 use tracing::{info, warn};
 
-use database_utils::tls::ServerCertVerification;
 use database_utils::{
     validate_servers, DatabaseConnection, DatabaseError, DatabaseType, DatabaseURL,
     QueryableConnection, UpstreamServers,
@@ -18,6 +17,7 @@ use readyset_client::consensus::StandaloneAuthority;
 use readyset_errors::ReadySetError;
 use readyset_sql::ast::SqlIdentifier;
 use readyset_sql::Dialect;
+use readyset_tls::ServerCertVerification;
 use replicators::{verify_replication_limits, verify_replication_slot, MYSQL_INTERNAL_DBS};
 
 use crate::Options;
@@ -115,10 +115,12 @@ async fn verify_servers(
 }
 
 async fn verify_tls(options: &Options) -> Result<Arc<ServerCertVerification>> {
-    let verification =
-        ServerCertVerification::from(&options.server_worker_options.replicator_config)
-            .await
-            .map_err(|e| anyhow!("Failed to verify TLS configuration: {e}"))?;
+    let verification = options
+        .server_worker_options
+        .replicator_config
+        .server_cert_verification()
+        .await
+        .map_err(|e| anyhow!("Failed to verify TLS configuration: {e}"))?;
     info!("Verified TLS configuration");
     Ok(Arc::new(verification))
 }

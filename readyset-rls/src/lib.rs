@@ -54,9 +54,9 @@ use std::sync::OnceLock;
 use std::time::Duration;
 
 use database_utils::error::DatabaseURLParseError;
-use database_utils::tls::ServerCertVerification;
 use database_utils::{DatabaseConnection, DatabaseError, DatabaseURL};
 use metrics::counter;
+use readyset_tls::ServerCertVerification;
 
 /// An [`InvalidationSink`] whose real target is installed after construction.
 ///

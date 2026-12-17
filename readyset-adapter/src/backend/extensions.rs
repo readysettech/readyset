@@ -11,7 +11,6 @@ use std::borrow::Cow;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use database_utils::tls::ServerCertVerification;
 use database_utils::{UpstreamServers, validate_servers};
 use itertools::Itertools;
 use readyset_client::consensus::mcp_tokens::McpTokenStore;
@@ -1330,7 +1329,7 @@ where
         {
             unsupported!("Cannot add or remove database in upstream URL");
         }
-        let verification = ServerCertVerification::from(&config).await?;
+        let verification = config.server_cert_verification().await?;
         let outcome = validate_servers(
             current.as_ref(),
             &servers,

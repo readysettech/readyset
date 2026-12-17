@@ -36,6 +36,7 @@ tracing = { workspace = true }
 walkdir = { workspace = true }
 
 database-utils = { path = "../database-utils" }
+readyset-tls = { path = "../readyset-tls" }
 mysql-srv = { path = "../mysql-srv" }
 mysql-time = { path = "../mysql-time" }
 psql-srv = { path = "../psql-srv", optional = true }

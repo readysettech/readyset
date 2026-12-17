@@ -17,15 +17,14 @@ use uuid::Uuid;
 
 use readyset_errors::{ReadySetError, ReadySetResult};
 use readyset_sql::{Dialect, ast::SqlIdentifier};
+use readyset_tls::{ServerCertVerification, get_mysql_tls_config, get_tls_connector};
 use readyset_util::redacted::RedactedString;
 use {mysql_async as mysql, tokio_postgres as pgsql};
 
 use crate::error::DatabaseURLParseError;
-use crate::tls::{ServerCertVerification, get_mysql_tls_config, get_tls_connector};
 
 mod connection;
 pub mod error;
-pub mod tls;
 pub mod upstream_health;
 pub mod upstream_registry;
 pub mod upstream_servers;
@@ -362,6 +361,17 @@ impl UpstreamConfig {
         let contents = tokio::fs::read(path).await?;
         let certs = pem::parse_many(&contents)?;
         Ok(Some(certs))
+    }
+
+    /// The verification of upstream server certificates that this configuration specifies.
+    pub async fn server_cert_verification(&self) -> ReadySetResult<ServerCertVerification> {
+        Ok(if self.disable_upstream_ssl_verification {
+            ServerCertVerification::None
+        } else if let Some(certs) = self.get_root_certs().await? {
+            ServerCertVerification::CustomCertificate(certs)
+        } else {
+            ServerCertVerification::Default
+        })
     }
 
     /// The `--upstream-db-url` servers, or `None` when it is unset. Errors if they do not form a
@@ -780,7 +790,7 @@ impl DatabaseURL {
     /// # Examples
     ///
     /// ```no_run
-    /// # use database_utils::tls::ServerCertVerification;
+    /// # use readyset_tls::ServerCertVerification;
     /// # use database_utils::{DatabaseURL, DatabaseError, QueryableConnection};
     /// # use std::str::FromStr;
     /// # #[tokio::main]
@@ -1030,7 +1040,40 @@ pub enum TlsMode {
 
 #[cfg(test)]
 mod tests {
+    use tokio::io::AsyncReadExt;
+    use tokio::net::TcpListener;
+    use tokio_postgres::config::{SslMode, SslNegotiation};
+
     use super::*;
+
+    #[tokio::test]
+    async fn postgres_connector_requests_postgresql_alpn() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut config = tokio_postgres::Config::new();
+        config
+            .host("127.0.0.1")
+            .port(listener.local_addr().unwrap().port())
+            .ssl_mode(SslMode::Require)
+            .ssl_negotiation(SslNegotiation::Direct);
+        // The connection fails once the listener closes it.
+        let client = tokio::spawn(async move {
+            let _ = DatabaseURL::PostgreSQL(config)
+                .connect(&ServerCertVerification::None)
+                .await;
+        });
+
+        // Read the TLS record holding the ClientHello: a 5-byte header ending in its length.
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut header = [0; 5];
+        socket.read_exact(&mut header).await.unwrap();
+        let mut hello = vec![0; u16::from_be_bytes([header[3], header[4]]).into()];
+        socket.read_exact(&mut hello).await.unwrap();
+        drop(socket);
+        client.await.unwrap();
+
+        // ALPN protocol names are length-prefixed in the ClientHello.
+        assert!(hello.windows(11).any(|w| w == b"\x0apostgresql"));
+    }
 
     #[test]
     fn postgres_url_without_database() {

@@ -57,7 +57,6 @@ use tokio::{
 use tracing::{debug, info, warn};
 use xxhash_rust::xxh3::Xxh3;
 
-use database_utils::tls::ServerCertVerification;
 use database_utils::{
     DatabaseConnection, DatabaseError, DatabaseURL, QueryResults, QueryableConnection,
     SharedUpstreamRegistry, UpstreamConfig,
@@ -70,6 +69,7 @@ use metric::{
 use readyset_client_metrics::QueryExecutionEvent;
 use readyset_data::DfValue;
 use readyset_sql::ast::{SqlIdentifier, SqlQuery};
+use readyset_tls::ServerCertVerification;
 use readyset_util::{
     logging::{SAMPLER_LOG_SAMPLER, rate_limit},
     shutdown::ShutdownReceiver,
@@ -185,7 +185,7 @@ async fn connect_rs(config: &UpstreamConfig, rs_addr: SocketAddr) -> Option<Data
     url.set_port(port);
     url.set_host(host.to_string());
     url.set_program_or_application_name(READYSET_QUERY_SAMPLER.to_string());
-    let verification = match ServerCertVerification::from(config).await {
+    let verification = match config.server_cert_verification().await {
         Ok(verification) => verification,
         Err(error) => {
             warn!(%error, "Failed to initialize TLS");
@@ -202,7 +202,7 @@ async fn connect_upstream(
 ) -> Option<(DatabaseConnection, PickedServer)> {
     debug!("Connecting to upstream");
     let registry = upstream_servers::registry_for(Some(registry), config)?;
-    let verification = match ServerCertVerification::from(config).await {
+    let verification = match config.server_cert_verification().await {
         Ok(verification) => verification,
         Err(error) => {
             warn!(%error, "Failed to initialize TLS");

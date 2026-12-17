@@ -38,6 +38,7 @@ walkdir = { workspace = true }
 
 # Local dependencies
 database-utils = { path = "../database-utils" }
+readyset-tls = { path = "../readyset-tls" }
 dataflow-state = { path = "../dataflow-state" }
 health-reporter = { path = "../health-reporter" }
 metric = { path = "../metric" }

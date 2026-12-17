@@ -15,7 +15,6 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::runtime::RuntimeFlavor;
 use tracing::{debug, error, info_span, warn, Instrument};
 
-use database_utils::tls::{get_mysql_tls_config, ServerCertVerification};
 use readyset_adapter::upstream_database::{
     fingerprint_rows, AclProbeOutcome, CommittedWrite, PendingFill, Refresh, UpstreamDestination,
     UpstreamStatementId,
@@ -32,6 +31,7 @@ use readyset_errors::{internal, unsupported, ReadySetError, ReadySetResult};
 use readyset_shallow::{CacheInsertGuard, ContentHash, MySqlMetadata, QueryMetadata, Warning};
 use readyset_sql::ast::{CommitStatement, Literal, Relation, RollbackStatement, SqlIdentifier};
 use readyset_sql::{Dialect, DialectDisplay};
+use readyset_tls::get_mysql_tls_config;
 use readyset_util::hash::hash;
 use readyset_util::SizeOf;
 use replication_offset::{GtidSet, WritePosition};
@@ -477,7 +477,7 @@ impl MySqlUpstream {
                 .prefer_socket(false)
         };
 
-        let ssl_opts = get_mysql_tls_config(&ServerCertVerification::from(&upstream_config).await?);
+        let ssl_opts = get_mysql_tls_config(&upstream_config.server_cert_verification().await?);
         if let Some(ssl_opts) = ssl_opts {
             builder = builder.ssl_opts(ssl_opts);
         }

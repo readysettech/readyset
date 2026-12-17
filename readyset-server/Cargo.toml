@@ -80,6 +80,7 @@ vec1 = { workspace = true }
 catalog-tables = { path = "../catalog-tables" }
 common = { path = "../readyset-common", package = "readyset-common" }
 database-utils = { path = "../database-utils" }
+readyset-tls = { path = "../readyset-tls" }
 dataflow = { path = "../readyset-dataflow", package = "readyset-dataflow" }
 dataflow-expression = { path = "../dataflow-expression" }
 dataflow-state = { path = "../dataflow-state" }

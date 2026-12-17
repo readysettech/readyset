@@ -15,13 +15,13 @@ use tokio_native_tls::{native_tls, TlsAcceptor};
 use tokio_postgres::config::{SslMode, SslNegotiation};
 use tokio_postgres::Config;
 
-use database_utils::tls::ServerCertVerification;
 use database_utils::{DatabaseURL, QueryableConnection, TlsMode};
 use psql_srv::{
     run_backend, Credentials, CredentialsNeeded, Error, PsqlBackend, PsqlSrvRow, TransferFormat,
     ALPN_PROTOCOL, DEFAULT_CONNECT_TIMEOUT,
 };
 use readyset_adapter_types::{DeallocateId, PreparedStatementType};
+use readyset_tls::ServerCertVerification;
 use readyset_util::redacted::RedactedString;
 
 struct TestBackend;

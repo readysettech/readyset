@@ -65,6 +65,7 @@ members = [
     "readyset-sql-parsing",
     "readyset-sql-passes",
     "readyset-telemetry-reporter",
+    "readyset-tls",
     "readyset-tools",
     "readyset-tracing",
     "readyset-util",

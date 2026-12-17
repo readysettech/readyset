@@ -13,7 +13,6 @@ use std::time::{Duration, SystemTime};
 
 use async_trait::async_trait;
 use crossbeam_skiplist::SkipSet;
-use database_utils::tls::ServerCertVerification;
 use database_utils::{
     DatabaseConnection, QueryableConnection, ReplicationServerId, SharedUpstreamRegistry,
     UpstreamHealthMonitor, UpstreamServers,
@@ -887,7 +886,8 @@ impl TestBuilder {
                     }
                     None => readyset_rls::RlsConfig::default(),
                 };
-                let verification = ServerCertVerification::from(&cdc_upstream_config)
+                let verification = cdc_upstream_config
+                    .server_cert_verification()
                     .await
                     .expect("RLS bootstrap TLS config");
                 RlsCatalog::load(

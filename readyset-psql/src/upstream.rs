@@ -24,7 +24,6 @@ use tracing::{debug, info_span};
 use tracing_futures::Instrument;
 
 use database_utils::DEFAULT_POSTGRES_DB_NAME;
-use database_utils::tls::{ServerCertVerification, get_tls_connector};
 use psql_srv::{Column, TransferFormat};
 use readyset_adapter::upstream_database::{
     AclProbeOutcome, PendingFill, Refresh, UpstreamDestination, UpstreamStatementId,
@@ -41,6 +40,7 @@ use readyset_sql::ast::{
     SetSessionAuthorization, SetStatement, SqlIdentifier,
 };
 use readyset_sql::{Dialect, DialectDisplay};
+use readyset_tls::get_tls_connector;
 use readyset_util::SizeOf;
 use readyset_util::hash::hash;
 use replication_offset::postgres::{Lsn, WRITE_MARKER_PREFIX};
@@ -500,7 +500,7 @@ impl UpstreamDatabase for PostgreSqlUpstream {
         }
         let user = pg_config.get_user().map(|s| s.to_owned());
 
-        let verification = ServerCertVerification::from(&upstream_config).await?;
+        let verification = upstream_config.server_cert_verification().await?;
         let connector = get_tls_connector(&verification)?;
         let tls = MakeTlsConnector::new(connector);
 

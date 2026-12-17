@@ -18,6 +18,7 @@ textwrap = { workspace = true }
 nom = { workspace = true }
 
 database-utils = { path = "../database-utils" }
+readyset-tls = { path = "../readyset-tls" }
 readyset-data = { path = "../readyset-data" }
 
 [lints]

@@ -13,7 +13,6 @@ use std::sync::{Arc, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
-use database_utils::tls::ServerCertVerification;
 use database_utils::{UpstreamConfig, UpstreamFailure, UpstreamServer, UpstreamServers};
 use dataflow::DomainIndex;
 use failpoint_macros::{failpoint, set_failpoint};
@@ -37,6 +36,7 @@ use readyset_sql::ast::{Relation, SqlIdentifier};
 use readyset_sql::Dialect;
 use readyset_sql_parsing::ParsingPreset;
 use readyset_telemetry_reporter::TelemetrySender;
+use readyset_tls::ServerCertVerification;
 #[cfg(feature = "failure_injection")]
 use readyset_util::failpoints;
 use readyset_util::futures::abort_on_panic;
@@ -422,7 +422,7 @@ impl Leader {
                 // resnapshot to capture changes made to replication-tables.
                 let mut server_startup = server_startup;
                 let mut selector = CdcServerSelector::new(config.upstream_connect_retries);
-                let verification = match ServerCertVerification::from(&config).await {
+                let verification = match config.server_cert_verification().await {
                     Ok(verification) => verification,
                     Err(error) => {
                         error!(%error, "Invalid TLS configuration for the CDC connection");

@@ -32,6 +32,7 @@ walkdir = { workspace = true }
 # local dependencies
 data-generator = { path = "../data-generator" }
 database-utils = { path = "../database-utils" }
+readyset-tls = { path = "../readyset-tls" }
 query-generator = { path = "../query-generator" }
 readyset-client = { path = "../readyset-client" }
 readyset-data = { path = "../readyset-data" }

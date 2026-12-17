@@ -1,0 +1,17 @@
+[package]
+name = "readyset-tls"
+version = "0.1.0"
+publish = false
+authors = ["Readyset Technology, Inc. <info@readyset.io>"]
+edition = "2024"
+
+description = "TLS configuration for Readyset's connections to and from MySQL and PostgreSQL"
+
+[dependencies]
+mysql_async = { workspace = true }
+native-tls = { workspace = true }
+pem = { workspace = true }
+postgres-native-tls = { workspace = true }
+
+[lints]
+workspace = true

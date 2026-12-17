@@ -7,7 +7,6 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{format_err, Context};
 use bytes::Bytes;
-use database_utils::tls::ServerCertVerification;
 use database_utils::{validate_servers, UpstreamConfig, UpstreamServer};
 use dataflow::node::{self, Column};
 use dataflow::prelude::ChannelCoordinator;
@@ -1334,7 +1333,7 @@ impl Controller {
             .and_then(|active| servers.position(&active))
             .and_then(|position| servers.get(position))
             .unwrap_or_else(|| servers.preferred());
-        let verification = ServerCertVerification::from(&config).await?;
+        let verification = config.server_cert_verification().await?;
         for (i, catalog) in catalogs.iter().enumerate() {
             let mut url = server.url().clone();
             url.set_db_name(catalog.clone());
@@ -1649,7 +1648,7 @@ impl Controller {
             )
         };
 
-        let verification = ServerCertVerification::from(&config).await?;
+        let verification = config.server_cert_verification().await?;
         let outcome = validate_servers(
             current.as_ref(),
             &servers,

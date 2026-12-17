@@ -23,7 +23,6 @@ use anyhow::{anyhow, bail, ensure};
 use clap::builder::NonEmptyStringValueParser;
 use clap::{ArgAction, Parser};
 use crossbeam_skiplist::SkipSet;
-use database_utils::tls::ServerCertVerification;
 use database_utils::{
     DatabaseType, SharedUpstreamRegistry, TlsMode, UpstreamConfig, UpstreamHealthMonitor,
     UpstreamServer, UpstreamServers,
@@ -2277,7 +2276,7 @@ where
                 None
             } else {
                 upstream_url.as_deref().and_then(|url| {
-                    let verification = match rt.block_on(ServerCertVerification::from(&config)) {
+                    let verification = match rt.block_on(config.server_cert_verification()) {
                         Ok(verification) => verification,
                         Err(e) => {
                             error!(

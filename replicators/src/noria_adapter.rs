@@ -21,7 +21,6 @@ use tokio_postgres::error::SqlState;
 use tracing::{debug, error, info, info_span, trace, warn, Instrument};
 use {mysql_async as mysql, tokio_postgres as pgsql};
 
-use database_utils::tls::{get_mysql_tls_config, get_tls_connector, ServerCertVerification};
 use database_utils::{DatabaseURL, UpstreamConfig};
 use failpoint_macros::set_failpoint;
 use metric::SnapshotStatusTag;
@@ -33,6 +32,7 @@ use readyset_sql::ast::{NonReplicatedRelation, NotReplicatedReason, Relation, Sq
 use readyset_sql::DialectDisplay;
 use readyset_sql_parsing::ParsingPreset;
 use readyset_telemetry_reporter::{TelemetryBuilder, TelemetryEvent, TelemetrySender};
+use readyset_tls::{get_mysql_tls_config, get_tls_connector};
 #[cfg(feature = "failure_injection")]
 use readyset_util::failpoints;
 use readyset_util::{retry_with_exponential_backoff, select};
@@ -159,7 +159,7 @@ pub async fn cleanup_catalog(
     }
     options.set_replication_database();
 
-    let verification = ServerCertVerification::from(config).await?;
+    let verification = config.server_cert_verification().await?;
     let tls = MakeTlsConnector::new(get_tls_connector(&verification)?);
 
     let (mut client, connection) = match options.connect(tls).await {
@@ -454,7 +454,7 @@ impl<'a> NoriaAdapter<'a> {
         );
         let mut mysql_opts_builder = OptsBuilder::from_opts(mysql_options).prefer_socket(false);
 
-        let ssl_opts = get_mysql_tls_config(&ServerCertVerification::from(config).await?);
+        let ssl_opts = get_mysql_tls_config(&config.server_cert_verification().await?);
         if let Some(ssl_opts) = ssl_opts {
             mysql_opts_builder = mysql_opts_builder.ssl_opts(ssl_opts);
         }
