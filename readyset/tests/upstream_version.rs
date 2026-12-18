@@ -1,6 +1,7 @@
 //! Runs the `readyset` binary, and restarts it, to check that its caches follow the upstream's
 //! version.
 
+use std::net::{SocketAddr, TcpListener};
 use std::path::Path;
 use std::process::{Child, Command};
 
@@ -12,26 +13,37 @@ use tokio_postgres::{Client, NoTls, SimpleQueryMessage};
 
 use crate::http::{adapter_args, upstream_db_url};
 
-const ADDRESS: &str = "127.0.0.1:54352";
-
 /// Kills the process when dropped.
-struct Readyset(Child);
+struct Readyset {
+    child: Child,
+    address: SocketAddr,
+}
 
 impl Drop for Readyset {
     fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
+        let _ = self.child.kill();
+        let _ = self.child.wait();
     }
 }
 
 fn start_readyset(dir: &Path) -> Readyset {
+    // A fixed port can already be taken, for instance as the local port of a client connection.
+    let address = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
     let child = Command::new(env!("CARGO_BIN_EXE_readyset"))
         .args(adapter_args("upstream_version", dir))
-        .args(["--address", ADDRESS, "--metrics-address", "127.0.0.1:6037"])
+        .args([
+            "--address",
+            &address.to_string(),
+            "--metrics-address",
+            "127.0.0.1:6037",
+        ])
         .args(["--admin-address", "disabled", "--cache-mode", "deep"])
         .spawn()
         .unwrap();
-    Readyset(child)
+    Readyset { child, address }
 }
 
 async fn connect(url: &str) -> Option<Client> {
@@ -40,10 +52,10 @@ async fn connect(url: &str) -> Option<Client> {
     Some(client)
 }
 
-async fn connect_readyset() -> Client {
+async fn connect_readyset(readyset: &Readyset) -> Client {
     let mut rs = None;
     eventually!(attempts: 120, {
-        rs = connect(&format!("postgresql://postgres@{ADDRESS}/noria")).await;
+        rs = connect(&format!("postgresql://postgres@{}/noria", readyset.address)).await;
         rs.is_some()
     });
     rs.unwrap()
@@ -96,7 +108,7 @@ async fn caches_use_the_upstream_version_before_and_after_a_restart() {
 
     let dir = temp_dir::TempDir::new().unwrap();
     let readyset = start_readyset(dir.path());
-    let rs = connect_readyset().await;
+    let rs = connect_readyset(&readyset).await;
     eventually!(attempts: 120, {
         rs.simple_query(&format!("CREATE CACHE FROM {query}")).await.is_ok()
     });
@@ -104,7 +116,7 @@ async fn caches_use_the_upstream_version_before_and_after_a_restart() {
 
     drop(rs);
     drop(readyset);
-    let _readyset = start_readyset(dir.path());
-    let rs = connect_readyset().await;
+    let readyset = start_readyset(dir.path());
+    let rs = connect_readyset(&readyset).await;
     assert_served_like_upstream(&rs, &upstream, query).await;
 }
