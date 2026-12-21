@@ -45,7 +45,7 @@ use super::{serialize_key, PersistentMeta, PointKey};
 ///   encoding)
 /// - Changes to how a replicator converts upstream values into `DfValue`s (e.g. the text of a
 ///   replicated JSON value), since rows from before and after the change no longer match
-pub(super) const PERSISTENT_STATE_VERSION: u8 = 9;
+pub(super) const PERSISTENT_STATE_VERSION: u8 = 10;
 
 /// Returns labeled single-element `DfValue`s exercising each normalization path in the key
 /// serialization pipeline.

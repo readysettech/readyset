@@ -60,6 +60,19 @@ fn set_names(names: &[&str], columns: &mut [DfColumn]) -> ReadySetResult<()> {
     Ok(())
 }
 
+fn reject_tsvector_order_by(
+    cols: &[DfColumn],
+    order: &[(usize, OrderType, NullOrder)],
+) -> ReadySetResult<()> {
+    if order
+        .iter()
+        .any(|&(i, _, _)| cols.get(i).is_some_and(|c| c.ty().contains_tsvector()))
+    {
+        unsupported!("ORDER BY on tsvector is not supported");
+    }
+    Ok(())
+}
+
 pub(super) fn mir_query_to_flow_parts(
     mir_query: &mut MirQuery<'_>,
     custom_types: &HashMap<Relation, DfType>,
@@ -887,6 +900,7 @@ fn make_window_node(
                 .map(|idx| (idx, *ord, *no))
         })
         .collect::<ReadySetResult<Vec<_>>>()?;
+    reject_tsvector_order_by(&cols, &order_col_indexes)?;
 
     let args_indexes = args
         .iter()
@@ -970,6 +984,10 @@ fn make_grouped_node(
 
     let na = match kind {
         GroupedNodeType::Accumulation(acc) => {
+            // DISTINCT keeps its values sorted, as ORDER BY does.
+            if (acc.order_by().is_some() || acc.is_distinct()) && over_col_ty.contains_tsvector() {
+                unsupported!("ORDER BY on tsvector is not supported");
+            }
             let grouped = Accumulator::over(
                 acc,
                 parent_na.address(),
@@ -998,6 +1016,9 @@ fn make_grouped_node(
             mig.add_ingredient(name, cols, grouped)
         }
         GroupedNodeType::Extremum(extr) => {
+            if over_col_ty.contains_tsvector() {
+                unsupported!("MIN/MAX on tsvector is not supported");
+            }
             let grouped = extr.over(
                 parent_na.address(),
                 over_col_indx,
@@ -1613,6 +1634,7 @@ fn make_paginate_or_topk_node(
                 .map(|id| (id, reversed_order_type, reversed_null_ordering))
         })
         .collect::<ReadySetResult<Vec<_>>>()?;
+    reject_tsvector_order_by(&parent_cols, &cmp_rows)?;
 
     // make the new operator and record its metadata
     let na = if is_topk {
@@ -1719,6 +1741,10 @@ fn materialize_leaf_node(
             mir_node_index: parent.index(),
         }
     })?;
+    if let Some(order_by) = reader_processing.post_processing.order_by.as_deref() {
+        let cols = mig.dataflow_state.ingredients[na.address()].columns();
+        reject_tsvector_order_by(cols, order_by)?;
+    }
 
     // we must add a new reader for this query. This also requires adding an identity node (at
     // least currently), since a node can only have a single associated reader. However, the
@@ -1732,6 +1758,15 @@ fn materialize_leaf_node(
             .iter()
             .map(|(c, _)| graph.column_id_for_column(parent, c))
             .collect::<ReadySetResult<Vec<_>>>()?;
+        // Keys arrive as the query's text, which need not be canonical tsvector text, and
+        // canonical text orders apart from PostgreSQL's tsvector.
+        let cols = mig.dataflow_state.ingredients[na.address()].columns();
+        if columns
+            .iter()
+            .any(|&i| cols.get(i).is_some_and(|c| c.ty().contains_tsvector()))
+        {
+            unsupported!("lookups on tsvector are not supported");
+        }
 
         let placeholder_map = key_cols
             .iter()

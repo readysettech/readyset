@@ -36,8 +36,9 @@ mod types {
     use readyset_adapter::backend::QueryDestination;
     use readyset_client_test_helpers::psql_helpers::{connect, last_query_info, upstream_config};
     use readyset_client_test_helpers::{Adapter, sleep};
-    use readyset_data::{DfValue, PostgresPath};
+    use readyset_data::{Array, DfValue, PostgresPath};
     use readyset_decimal::Decimal;
+    use readyset_sql_parsing::ParsingPreset;
     use readyset_util::arbitrary::{
         arbitrary_bitvec, arbitrary_date_time, arbitrary_decimal, arbitrary_ipcidr,
         arbitrary_ipinet, arbitrary_json, arbitrary_json_without_f64, arbitrary_mac_address,
@@ -1245,6 +1246,239 @@ mod types {
         }, then_assert: |result| {
             assert_eq!(result, vec!["a".to_string(), "b".to_string()]);
         });
+
+        shutdown_tx.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[tags(serial, slow)]
+    #[upstream(postgres)]
+    async fn tsvector_replication_and_select_output() {
+        readyset_tracing::init_test_logging();
+
+        PostgreSQLAdapter::recreate_database("noria").await;
+        let (upstream, upstream_conn) = upstream_config()
+            .dbname("noria")
+            .connect(NoTls)
+            .await
+            .unwrap();
+        tokio::spawn(upstream_conn);
+
+        upstream
+            .batch_execute(
+                "CREATE TABLE docs_tsvec (id int PRIMARY KEY, vec tsvector, vecs tsvector[]);
+                 INSERT INTO docs_tsvec VALUES
+                   (1, to_tsvector('english', 'The quick brown fox'), ARRAY['alpha'::tsvector]),
+                   (2, '''don''''t'' ''a\\\\b'':2A'::tsvector, NULL),
+                   (3, ''::tsvector, '{}'),
+                   (4, NULL, NULL),
+                   (7, array_to_tsvector(ARRAY[repeat('a', 2047), repeat('b', 2048)]), NULL),
+                   (8, to_tsvector('simple', U&'caf\\00E9'), NULL),
+                   (9, to_tsvector('simple', U&'cafe\\0301'), NULL);",
+            )
+            .await
+            .unwrap();
+
+        let (config, _handle, shutdown_tx) = TestBuilder::default()
+            .fallback(true)
+            .durability_mode(DurabilityMode::MemoryOnly)
+            .recreate_database(false)
+            .parsing_preset(ParsingPreset::OnlySqlparser)
+            .build::<PostgreSQLAdapter>()
+            .await;
+        let client = connect(config).await;
+
+        eventually! {
+            client
+                .simple_query(
+                    "CREATE CACHE FROM SELECT id, vec, vecs FROM docs_tsvec WHERE id = $1",
+                )
+                .await
+                .is_ok()
+        };
+
+        client
+            .simple_query(
+                "INSERT INTO docs_tsvec VALUES
+                   (5, 'b'::tsvector, ARRAY['x:1'::tsvector, 'y:2A'::tsvector]),
+                   (6, 'aa'::tsvector, NULL),
+                   (10, to_tsvector('simple', U&'caf\\00E9'), NULL),
+                   (11, to_tsvector('simple', U&'cafe\\0301'), NULL)",
+            )
+            .await
+            .unwrap();
+
+        eventually!(run_test: {
+            let row = client
+                .query_one("SELECT id, vec, vecs FROM docs_tsvec WHERE id = $1", &[&5i32])
+                .await
+                .unwrap();
+            (row.get::<_, DfValue>(1), row.get::<_, DfValue>(2))
+        }, then_assert: |(vec, vecs)| {
+            assert_eq!(vec, DfValue::from("'b'"));
+            assert_eq!(
+                vecs,
+                DfValue::from(Array::from(vec![
+                    DfValue::from("'x':1"),
+                    DfValue::from("'y':2A"),
+                ]))
+            );
+        });
+        assert_matches!(
+            last_query_info(&client).await.destination,
+            QueryDestination::Readyset(Some(_))
+        );
+
+        // PostgreSQL stores a 2048-byte lexeme as an empty one.
+        let long = format!("'{}' ''", "a".repeat(2047));
+        for (id, expected) in [
+            (1i32, Some("'brown':3 'fox':4 'quick':2")),
+            (2, Some("'a\\\\b':2A 'don''t'")),
+            (3, Some("")),
+            (4, None),
+            (5, Some("'b'")),
+            (6, Some("'aa'")),
+            (7, Some(long.as_str())),
+        ] {
+            let bin_val: DfValue = client
+                .query_one("SELECT id, vec, vecs FROM docs_tsvec WHERE id = $1", &[&id])
+                .await
+                .unwrap()
+                .get(1);
+            assert_matches!(
+                last_query_info(&client).await.destination,
+                QueryDestination::Readyset(Some(_)),
+                "id={id}"
+            );
+            assert_eq!(
+                bin_val,
+                expected.map(DfValue::from).unwrap_or(DfValue::None),
+                "binary id={id}"
+            );
+            let text_val = client
+                .simple_query(&format!("SELECT vec FROM docs_tsvec WHERE id = {id}"))
+                .await
+                .unwrap()
+                .into_iter()
+                .find_map(|m| match m {
+                    SimpleQueryMessage::Row(r) => Some(r.get(0).map(str::to_owned)),
+                    _ => None,
+                })
+                .unwrap();
+            assert_eq!(text_val.as_deref(), expected, "text id={id}");
+        }
+
+        client
+            .simple_query(
+                "CREATE SHALLOW CACHE FROM SELECT id, vec FROM docs_tsvec WHERE id BETWEEN $1 AND 6 ORDER BY id",
+            )
+            .await
+            .unwrap();
+        for _ in 0..2 {
+            let got: Vec<(i32, DfValue)> = client
+                .query(
+                    "SELECT id, vec FROM docs_tsvec WHERE id BETWEEN $1 AND 6 ORDER BY id",
+                    &[&5i32],
+                )
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|r| (r.get(0), r.get(1)))
+                .collect();
+            assert_eq!(
+                got,
+                vec![(5, DfValue::from("'b'")), (6, DfValue::from("'aa'"))]
+            );
+        }
+
+        // Equal tsvectors group together across the snapshot and replication, and lexemes
+        // PostgreSQL tells apart by their bytes stay apart.
+        client
+            .simple_query("CREATE CACHE FROM SELECT count(*) FROM docs_tsvec GROUP BY vec")
+            .await
+            .unwrap();
+        let mut counts: Vec<i64> = client
+            .query("SELECT count(*) FROM docs_tsvec GROUP BY vec", &[])
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|r| r.get(0))
+            .collect();
+        assert_matches!(
+            last_query_info(&client).await.destination,
+            QueryDestination::Readyset(Some(_))
+        );
+        counts.sort();
+        assert_eq!(counts, [1, 1, 1, 1, 1, 1, 1, 2, 2]);
+
+        // A NULL test and a COALESCE onto an empty tsvector stay cached.
+        client
+            .simple_query(
+                "CREATE CACHE FROM SELECT id, COALESCE(vec, '') FROM docs_tsvec \
+                 WHERE vec IS NULL AND id = $1",
+            )
+            .await
+            .unwrap();
+        let row = client
+            .query_one(
+                "SELECT id, COALESCE(vec, '') FROM docs_tsvec WHERE vec IS NULL AND id = $1",
+                &[&4i32],
+            )
+            .await
+            .unwrap();
+        assert_eq!(row.get::<_, DfValue>(1), DfValue::from(""));
+        assert_matches!(
+            last_query_info(&client).await.destination,
+            QueryDestination::Readyset(Some(_))
+        );
+
+        for query in [
+            "SELECT id, vec FROM docs_tsvec WHERE id >= 5 ORDER BY vec",
+            "SELECT id FROM docs_tsvec WHERE id >= $1 ORDER BY vec LIMIT 1",
+            "SELECT id, row_number() OVER (ORDER BY vec) FROM docs_tsvec WHERE id = $1",
+            "SELECT array_agg(vec ORDER BY vec) FROM docs_tsvec WHERE id = $1",
+            "SELECT array_agg(DISTINCT vec) FROM docs_tsvec WHERE id = $1",
+            "SELECT max(vecs) FROM docs_tsvec WHERE id = $1",
+            "SELECT id FROM docs_tsvec WHERE vec > $1",
+            "SELECT id FROM docs_tsvec WHERE id = $1 AND vec < 'b'",
+            "SELECT id FROM docs_tsvec WHERE id = $1 AND vec = 'b'",
+            "SELECT id FROM docs_tsvec WHERE id = $1 AND vec IN ('a', 'b')",
+            "SELECT id, vec || vec FROM docs_tsvec WHERE id = $1",
+            "SELECT id, length(vec) FROM docs_tsvec WHERE id = $1",
+            "SELECT id, greatest(vec, vec) FROM docs_tsvec WHERE id = $1",
+            "SELECT id, COALESCE(vec, 'fat rat') FROM docs_tsvec WHERE id = $1",
+            "SELECT id, CASE WHEN id > 5 THEN vec ELSE 'x y' END FROM docs_tsvec WHERE id = $1",
+        ] {
+            let err = client
+                .simple_query(&format!("CREATE CACHE FROM {query}"))
+                .await
+                .expect_err(query);
+            let message = err.as_db_error().map(|e| e.message()).unwrap_or_default();
+            assert!(message.contains("tsvector"), "{query}: {message}");
+        }
+        let ordered_ids: Vec<i32> = client
+            .query(
+                "SELECT id FROM docs_tsvec WHERE id BETWEEN 5 AND 6 ORDER BY vec",
+                &[],
+            )
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|r| r.get(0))
+            .collect();
+        assert_eq!(ordered_ids, vec![5, 6]);
+        let cmp_match: bool = client
+            .query_one(
+                "SELECT a.vec < b.vec FROM docs_tsvec a JOIN docs_tsvec b ON b.id = 6 WHERE a.id = $1",
+                &[&5i32],
+            )
+            .await
+            .unwrap()
+            .get(0);
+        assert!(
+            cmp_match,
+            "PostgreSQL orders 'b'::tsvector before 'aa'::tsvector"
+        );
 
         shutdown_tx.shutdown().await;
     }

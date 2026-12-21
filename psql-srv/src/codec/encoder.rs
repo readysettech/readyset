@@ -6,7 +6,7 @@ use geo_types::{Point, Rect};
 use postgres::error::ErrorPosition;
 use postgres_protocol::types::box_to_sql;
 use postgres_types::{Date, Kind, Timestamp, ToSql, Type};
-use readyset_data::{format_interval, PostgresPath};
+use readyset_data::{format_interval, tsvector_to_wire_bytes, PostgresPath};
 use readyset_util::fmt::FastEncode;
 use tokio_util::codec::Encoder;
 
@@ -649,6 +649,10 @@ fn put_binary_value(val: &PsqlValue, dst: &mut BytesMut) -> Result<(), Error> {
         PsqlValue::Interval(interval) => {
             ToSql::to_sql(interval, &Type::INTERVAL, dst)?;
         }
+        PsqlValue::TsVector(v) => {
+            tsvector_to_wire_bytes(v.as_str(), dst)
+                .map_err(Box::<dyn std::error::Error + Send + Sync>::from)?;
+        }
         PsqlValue::Array(arr, ty) => {
             arr.to_sql(ty, dst)?;
         }
@@ -777,6 +781,7 @@ fn put_text_payload(val: &PsqlValue, dst: &mut BytesMut) -> Result<(), Error> {
         PsqlValue::Box(rect) => write_box(rect, dst)?,
         PsqlValue::Path(path) => write_path(path, dst)?,
         PsqlValue::Interval(interval) => dst.put_slice(format_interval(interval).as_bytes()),
+        PsqlValue::TsVector(v) => dst.extend_from_slice(v.as_bytes()),
         PsqlValue::Array(arr, _) => write!(dst, "{arr}")?,
         PsqlValue::Row(fields, _) => put_record_text(fields, dst)?,
         PsqlValue::PassThrough(p) => {
@@ -1666,6 +1671,19 @@ mod tests {
     }
 
     #[test]
+    fn test_encode_binary_tsvector() {
+        let mut buf = BytesMut::new();
+        put_binary_value(&PsqlValue::TsVector("'fox':1A,4".into()), &mut buf).unwrap();
+        let payload: &[u8] = &[
+            0, 0, 0, 1, b'f', b'o', b'x', 0, 0, 2, 0xC0, 0x01, 0x00, 0x04,
+        ];
+        let mut exp = BytesMut::new();
+        exp.put_i32(payload.len() as i32);
+        exp.extend_from_slice(payload);
+        assert_eq!(buf, exp);
+    }
+
+    #[test]
     fn test_encode_binary_macaddr() {
         let mut buf = BytesMut::new();
         let macaddr = MacAddress::new([18, 52, 86, 171, 205, 239]);
@@ -2035,6 +2053,17 @@ mod tests {
             exp.extend_from_slice(text);
             assert_eq!(buf, exp);
         }
+    }
+
+    #[test]
+    fn test_encode_text_tsvector() {
+        let canonical = "'fox':1A,4";
+        let mut buf = BytesMut::new();
+        put_text_value(&PsqlValue::TsVector(canonical.into()), &mut buf).unwrap();
+        let mut exp = BytesMut::new();
+        exp.put_i32(canonical.len() as i32);
+        exp.extend_from_slice(canonical.as_bytes());
+        assert_eq!(buf, exp);
     }
 
     #[test]

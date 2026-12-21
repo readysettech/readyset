@@ -523,6 +523,7 @@ impl<'a> pgsql::types::FromSql<'a> for Value {
                 Timestamp::<DateTime<FixedOffset>>::from_sql(ty, raw)?,
             )),
             Type::BIT | Type::VARBIT => Ok(Self::BitVector(BitVec::from_sql(ty, raw)?)),
+            Type::TS_VECTOR => Ok(Self::Text(readyset_data::tsvector_from_wire_bytes(raw)?)),
             Type::JSON | Type::JSONB | Type::JSONB_ARRAY | Type::JSON_ARRAY => {
                 Ok(Self::Json(Self::parse_json_value(str::from_utf8(raw)?)?))
             }

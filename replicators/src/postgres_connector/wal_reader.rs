@@ -6,7 +6,7 @@ use std::sync::Arc;
 use bit_vec::BitVec;
 use mysql_time::MySqlTime;
 use postgres_types::Kind;
-use readyset_data::{Array, DfType, DfValue, TimestampTz};
+use readyset_data::{Array, Collation, DfType, DfValue, TimestampTz};
 use readyset_decimal::Decimal;
 use readyset_errors::ReadySetError;
 use replication_offset::postgres::{CommitLsn, Lsn, WRITE_MARKER_PREFIX};
@@ -628,9 +628,15 @@ impl wal::TupleData {
                                         trace!(?e, "got unsupported type '{member_type}'");
                                         unsupported_type_err()
                                     })?;
-                                let target_type = DfType::Array(Box::new(member_dftype.clone()));
+                                let parse_dftype = match member_dftype {
+                                    // `pgoutput` already formats `tsvector` elements with
+                                    // `tsvectorout`, which `DfValue` stores in canonical text form.
+                                    DfType::Tsvector => DfType::Text(Collation::Binary),
+                                    other => other,
+                                };
+                                let target_type = DfType::Array(Box::new(parse_dftype.clone()));
 
-                                DfValue::from(Array::parse_as(&str, &member_dftype).map_err(
+                                DfValue::from(Array::parse_as(&str, &parse_dftype).map_err(
                                     |_| WalError::TableError {
                                         kind: TableErrorKind::ArrayParseError,
                                         schema: relation.schema_name_lossy(),
@@ -834,8 +840,9 @@ impl wal::TupleData {
                                     }
                                     DfValue::from(bits)
                                 }
-                                // we intentionally throw away the tsvector data.
-                                PGType::TS_VECTOR => DfValue::None,
+                                PGType::TS_VECTOR => {
+                                    DfValue::from_str_and_collation(&str, Collation::Binary)
+                                }
                                 _ => return Err(unsupported_type_err()),
                             },
                         }

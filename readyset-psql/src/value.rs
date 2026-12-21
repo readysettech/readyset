@@ -168,6 +168,8 @@ impl TryFrom<TypedDfValue<'_>> for PsqlValue {
                         })?,
                 ))
             }
+            (&Type::TS_VECTOR, DfValue::Text(v)) => Ok(PsqlValue::TsVector(v)),
+            (&Type::TS_VECTOR, DfValue::TinyText(t)) => Ok(PsqlValue::TsVector(t.as_str().into())),
             (&Type::BIT, DfValue::BitVector(ref b)) => Ok(PsqlValue::Bit(b.as_ref().clone())),
             (&Type::VARBIT, DfValue::BitVector(ref b)) => Ok(PsqlValue::VarBit(b.as_ref().clone())),
             (t, DfValue::Array(ref arr)) => match t.kind() {

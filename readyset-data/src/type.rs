@@ -229,9 +229,8 @@ pub enum DfType {
 
     /// [PostgreSQL `tsvector`](https://www.postgresql.org/docs/current/datatype-textsearch.html).
     ///
-    /// We do not currently support the data in upstream `tsvector` columns, nor do we
-    /// support `tsquery` operations over that data. Note that we replicate the column,
-    /// but discard the data (as we have no need for it, and users shouldn't directly select it, either).
+    /// Replicated and projected in canonical `tsvectorout` text form; full-text operators and
+    /// `tsvector` ordering fall back to upstream PostgreSQL.
     Tsvector,
 }
 
@@ -727,6 +726,18 @@ impl DfType {
             current = ty;
         }
         current
+    }
+
+    /// Returns whether this type is `tsvector` or nests one inside an array or composite row.
+    /// PostgreSQL compares `tsvector` values by size before content, whereas
+    /// [`DfValue`](crate::DfValue) holds them in canonical text form.
+    pub fn contains_tsvector(&self) -> bool {
+        match self {
+            Self::Tsvector => true,
+            Self::Array(inner) => inner.contains_tsvector(),
+            Self::Row(fields) => fields.iter().any(Self::contains_tsvector),
+            _ => false,
+        }
     }
 
     /// Returns this type by value if not [`DfType::Unknown`], otherwise returns `other`.

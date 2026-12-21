@@ -266,7 +266,8 @@ impl TryFrom<ParamRef<'_>> for DfValue {
             PsqlValue::BpChar(v)
             | PsqlValue::VarChar(v)
             | PsqlValue::Name(v)
-            | PsqlValue::Text(v) => Ok(v.as_str().into()),
+            | PsqlValue::Text(v)
+            | PsqlValue::TsVector(v) => Ok(v.as_str().into()),
             PsqlValue::Char(v) => Ok((*v).into()),
             PsqlValue::Int(v) => Ok((*v).into()),
             PsqlValue::BigInt(v) => Ok((*v).into()),

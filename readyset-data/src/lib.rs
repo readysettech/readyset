@@ -51,6 +51,7 @@ mod ranges;
 mod serde;
 mod text;
 mod timestamp;
+mod tsvector;
 mod r#type;
 pub mod upstream_system_props;
 
@@ -72,6 +73,7 @@ pub use crate::timestamp::{
     map_timestamp, map_timestamp_to_date, parse_infinity, TimestampTz, TimestampTzInner,
     DATE_FORMAT, ISO_TIMESTAMP_PARSE_FORMAT, TIMESTAMP_FORMAT, TIMESTAMP_PARSE_FORMAT,
 };
+pub use crate::tsvector::{tsvector_from_wire_bytes, tsvector_to_wire_bytes};
 
 type JsonObject = serde_json::Map<String, JsonValue>;
 
@@ -2299,6 +2301,10 @@ impl ToSql for DfValue {
             (Self::Text(_) | Self::TinyText(_), &Type::INTERVAL) => {
                 ToSql::to_sql(&parse_interval(<&str>::try_from(self)?)?, ty, out)
             }
+            (Self::Text(_) | Self::TinyText(_), &Type::TS_VECTOR) => {
+                tsvector_to_wire_bytes(<&str>::try_from(self)?, out)?;
+                Ok(IsNull::No)
+            }
             (Self::Text(_) | Self::TinyText(_), _) => {
                 <&str>::try_from(self).unwrap().to_sql(ty, out)
             }
@@ -2442,8 +2448,10 @@ impl<'a> FromSql<'a> for DfValue {
                 Type::INTERVAL => Ok(DfValue::from(format_interval(
                     &<Interval as FromSql>::from_sql(ty, raw)?,
                 ))),
-                // we intentionally throw away the tsvector data.
-                Type::TS_VECTOR => Ok(DfValue::None),
+                Type::TS_VECTOR => Ok(DfValue::from_str_and_collation(
+                    &tsvector_from_wire_bytes(raw)?,
+                    Collation::Binary,
+                )),
                 ref ty if ty.name() == "citext" => Ok(DfValue::from_str_and_collation(
                     <&str>::from_sql(ty, raw)?,
                     Collation::Utf8Ci,

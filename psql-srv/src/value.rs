@@ -46,6 +46,7 @@ pub enum PsqlValue {
     Box(Rect),
     Interval(Interval),
     Path(PostgresPath),
+    TsVector(Text),
     Array(Array, Type),
     /// An anonymous composite (`record`) value. The second element is the composite [`Type`], whose
     /// [`Kind::Composite`] fields give the type of each field in the same order.

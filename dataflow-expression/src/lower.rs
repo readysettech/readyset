@@ -146,6 +146,31 @@ fn apply_collation_coercion(
     )
 }
 
+/// Refuses branches that mix a `tsvector` with anything but a NULL or, for a plain `tsvector`,
+/// `''`, the text of an empty one: the other values would be labeled `tsvector` without being
+/// parsed as one.
+fn check_tsvector_branches<'a>(branches: impl IntoIterator<Item = &'a Expr>) -> ReadySetResult<()> {
+    let branches: Vec<&Expr> = branches.into_iter().collect();
+    let Some(ty) = branches
+        .iter()
+        .map(|b| b.ty())
+        .find(|ty| ty.contains_tsvector())
+    else {
+        return Ok(());
+    };
+    let passes = |b: &Expr| match b {
+        Expr::Literal { val, .. } => {
+            val.is_none()
+                || (*ty == DfType::Tsvector && <&str>::try_from(val).is_ok_and(str::is_empty))
+        }
+        _ => b.ty() == ty,
+    };
+    if !branches.into_iter().all(passes) {
+        unsupported!("tsvector values mix only with NULL or ''");
+    }
+    Ok(())
+}
+
 /// The type of a comparison or a logical operator's result: a boolean in Postgres, and in MySQL a
 /// BIGINT 0 or 1, as MySQL sends it to the client.
 fn truth_type(dialect: Dialect) -> DfType {
@@ -1953,6 +1978,26 @@ impl BinaryOperator {
         Ok(())
     }
 
+    /// Refuses a `tsvector` operand outside a NULL test: Readyset holds a `tsvector` as its
+    /// canonical text, which neither compares nor combines the way PostgreSQL's `tsvector` does.
+    fn check_tsvector_operands(&self, left: &Expr, right: &Expr) -> ReadySetResult<()> {
+        let is_null = |e: &Expr| {
+            matches!(
+                e,
+                Expr::Literal {
+                    val: DfValue::None,
+                    ..
+                }
+            )
+        };
+        if (left.ty().contains_tsvector() || right.ty().contains_tsvector())
+            && !(*self == Self::Is && (is_null(left) || is_null(right)))
+        {
+            unsupported!("'{self}' on tsvector is not supported");
+        }
+        Ok(())
+    }
+
     /// Returns this operator's output type given its input types, or
     /// [`ReadySetError::InvalidQuery`](readyset_errors::ReadySetError::InvalidQuery) if it could
     /// not be inferred.
@@ -2214,6 +2259,12 @@ impl Expr {
                     .into_iter()
                     .map(|arg| Self::lower(arg, dialect, context))
                     .collect::<Result<Vec<_>, _>>()?;
+                if args.iter().any(|arg| arg.ty().contains_tsvector()) {
+                    if fname != "coalesce" {
+                        unsupported!("{fname} on tsvector is not supported");
+                    }
+                    check_tsvector_branches(&args)?;
+                }
                 let (func, ty) = BuiltinFunction::from_name_and_args(fname, args, dialect)?;
                 Ok(Self::Call {
                     func: Box::new(func),
@@ -2365,6 +2416,7 @@ impl Expr {
                 }
 
                 op.check_row_operands(left.ty(), right.ty())?;
+                op.check_tsvector_operands(&left, &right)?;
                 let out = op.output_type(dialect, left.ty(), right.ty())?;
                 let (left_coerce_target, right_coerce_target) =
                     op.argument_type_coercions(&left, &right, dialect)?;
@@ -2546,6 +2598,7 @@ impl Expr {
                 );
                 let mut arg_refs: Vec<&Expr> = branches.iter().map(|b| &b.body).collect();
                 arg_refs.push(&else_expr);
+                check_tsvector_branches(arg_refs.iter().copied())?;
                 let ty = ty.with_collation(resolve_collation(&arg_refs, dialect));
                 if let DfType::Unknown = ty {
                     Err(unsupported_err!(
@@ -2599,6 +2652,7 @@ impl Expr {
                         let mut left = Box::new(lhs.clone());
                         let mut right = Box::new(Self::lower(rhs, dialect, context)?);
                         BinaryOperator::Equal.check_row_operands(left.ty(), right.ty())?;
+                        BinaryOperator::Equal.check_tsvector_operands(&left, &right)?;
 
                         // Apply the same type coercions that BinaryOp uses for
                         // Equal, so that e.g. Int vs Numeric gets a Cast node
@@ -2808,6 +2862,7 @@ impl Expr {
         };
 
         op.check_row_operands(left.ty(), right_member_ty)?;
+        op.check_tsvector_operands(&left, &right)?;
         let ty = op.output_type(dialect, left.ty(), right_member_ty)?;
         if !ty.is_bool() {
             // localhost/noria=# select 1 + any('{1,2}');

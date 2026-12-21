@@ -3,26 +3,39 @@ create table documents (id int primary key, content_vector tsvector);
 
 statement ok
 insert into documents values
-  (1, to_tsvector('english', 'The quick brown fox jumps over the lazy dog'));
+  (1, to_tsvector('english', 'The quick brown fox jumps over the lazy dog')),
+  (2, setweight(to_tsvector('simple', 'alpha'), 'A') || setweight(to_tsvector('simple', 'beta'), 'B')),
+  (3, ''::tsvector),
+  (4, NULL);
 
 sleep 1000
 
 query T nosort
 select content_vector from documents where id = 1
+----
+'brown':3 'dog':9 'fox':4 'jump':5 'lazi':8 'quick':2
+
+query T nosort
+select content_vector from documents where id = 2
+----
+'alpha':1A 'beta':2B
+
+query T nosort
+select content_vector from documents where id = 3
+----
+(empty)
+
+query T nosort
+select content_vector from documents where id = 4
 ----
 NULL
 
 statement ok
-update documents values set content_vector = to_tsvector('english', 'A fast white rabbit jumps over the fence') where id = 1;
+update documents set content_vector = to_tsvector('english', 'A fast white rabbit jumps over the fence') where id = 1;
 
 sleep 1000
 
 query T nosort
 select content_vector from documents where id = 1
 ----
-NULL
-
-
-
-
-
+'fast':2 'fenc':8 'jump':5 'rabbit':4 'white':3
