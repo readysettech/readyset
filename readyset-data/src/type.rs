@@ -740,6 +740,23 @@ impl DfType {
         }
     }
 
+    /// Returns whether [`Array::parse_as`](crate::Array::parse_as) can coerce PostgreSQL text array
+    /// elements into this type.
+    pub fn supports_text_array_coercion(&self) -> bool {
+        match self {
+            Self::Array(inner) => inner.supports_text_array_coercion(),
+            Self::Blob
+            | Self::Bit(_)
+            | Self::VarBit(_)
+            | Self::Row(_)
+            | Self::Point
+            | Self::PostgisPoint
+            | Self::PostgisPolygon
+            | Self::Tsvector => false,
+            _ => true,
+        }
+    }
+
     /// Returns this type by value if not [`DfType::Unknown`], otherwise returns `other`.
     ///
     /// See [`Option::or`].

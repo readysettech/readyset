@@ -11,7 +11,7 @@ use geo_types::{Point, Rect};
 use pg_interval::Interval;
 use postgres_types::{Date, FromSql, Kind, Timestamp, Type};
 use readyset_data::{
-    parse_box, parse_infinity, parse_interval, parse_path, parse_point, Array, Collation,
+    parse_box, parse_infinity, parse_interval, parse_path, parse_point, Array, Collation, DfType,
     PassThroughFormat, PostgresPath, DATE_FORMAT, ISO_TIMESTAMP_PARSE_FORMAT,
     TIMESTAMP_PARSE_FORMAT,
 };
@@ -515,6 +515,16 @@ fn parse_bytea_escape(mut src: &[u8]) -> Option<Vec<u8>> {
     Some(bytes)
 }
 
+fn text_array_element(t: &Type) -> Option<(&Type, DfType)> {
+    let Kind::Array(inner) = t.kind() else {
+        return None;
+    };
+    let df_ty = DfType::try_from(inner).ok()?;
+    df_ty
+        .supports_text_array_coercion()
+        .then_some((inner, df_ty))
+}
+
 fn get_text_value(src: &mut Bytes, t: &Type) -> Result<PsqlValue, Error> {
     let len = get_i32(src)?;
     if len == LENGTH_NULL_SENTINEL {
@@ -612,16 +622,10 @@ fn get_text_value(src: &mut Bytes, t: &Type) -> Result<PsqlValue, Error> {
         Type::INTERVAL => parse_interval(text_str)
             .map_err(|_| DecodeError::InvalidTextIntervalValue(text_str.to_owned()))
             .map(PsqlValue::Interval),
-        ref t if matches!(t.kind(), Kind::Array(_)) => {
-            let inner_t = match t.kind() {
-                Kind::Array(inner_t) => inner_t.clone(),
-                _ => unreachable!(),
-            };
-            let array = (&inner_t)
-                .try_into()
-                .and_then(|ty| Array::parse_as(text_str, &ty))
+        ref t if let Some((inner_t, ty)) = text_array_element(t) => {
+            let array = Array::parse_as(text_str, &ty)
                 .map_err(|e| DecodeError::InvalidArrayValue(e.to_string()))?;
-            Ok(PsqlValue::Array(array, inner_t))
+            Ok(PsqlValue::Array(array, inner_t.clone()))
         }
         ref t if t.name() == "citext" => Ok(PsqlValue::Text(text_str.into())),
         _ => Ok(PsqlValue::PassThrough(readyset_data::PassThrough {
@@ -2167,6 +2171,40 @@ mod tests {
             get_text_value(&mut buf.freeze(), &Type::INT2_ARRAY).unwrap(),
             PsqlValue::Array(expected, Type::INT2)
         )
+    }
+
+    #[test]
+    fn test_decode_text_array_passthrough_for_unsupported_elements() {
+        let raw = "{\"'cat':1A\",\"'fat':2 'rat':3\"}";
+        for ty in [
+            Type::TS_VECTOR_ARRAY,
+            Type::TSQUERY_ARRAY,
+            Type::INT4_RANGE_ARRAY,
+            Type::POINT_ARRAY,
+            Type::BIT_ARRAY,
+            Type::BYTEA_ARRAY,
+        ] {
+            let mut buf = BytesMut::new();
+            buf.put_i32(raw.len() as i32);
+            buf.put_slice(raw.as_bytes());
+            assert_eq!(
+                get_text_value(&mut buf.freeze(), &ty).unwrap(),
+                PsqlValue::PassThrough(readyset_data::PassThrough {
+                    ty: ty.clone(),
+                    format: PassThroughFormat::Text,
+                    data: raw.as_bytes().to_vec().into_boxed_slice(),
+                })
+            );
+        }
+
+        let bad_ints = "{not_an_int}";
+        let mut buf = BytesMut::new();
+        buf.put_i32(bad_ints.len() as i32);
+        buf.put_slice(bad_ints.as_bytes());
+        assert!(matches!(
+            get_text_value(&mut buf.freeze(), &Type::INT4_ARRAY),
+            Err(DecodeError::InvalidArrayValue(_))
+        ));
     }
 
     #[test]
