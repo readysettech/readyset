@@ -8257,6 +8257,188 @@ async fn read_sorted(
     rows
 }
 
+/// Creates `sql`, writes `rows` to their tables, and checks each read of `reads` against its rows
+/// before and after a flush of every partial state, which is what memory pressure evicts. The
+/// reads after the flush replay into the holes the flush left.
+async fn reads_match_before_and_after_a_flush(
+    name: &str,
+    sql: &[&str],
+    rows: Vec<(&str, Vec<Vec<DfValue>>)>,
+    reads: &[(CacheRead, Vec<Vec<DfValue>>)],
+) {
+    let (mut g, shutdown_tx) = start_simple_unsharded(name).await;
+    g.extend_recipe(ChangeList::from_strings(sql.to_vec(), Dialect::DEFAULT_MYSQL).unwrap())
+        .await
+        .unwrap();
+    for (table, rows) in rows {
+        g.table(table)
+            .await
+            .unwrap()
+            .insert_many(rows)
+            .await
+            .unwrap();
+    }
+    for phase in ["before the flush", "after the flush"] {
+        if phase == "after the flush" {
+            g.flush_partial().await.unwrap();
+        }
+        for (read, expected) in reads {
+            eventually!(
+                run_test: { cache_rows(&mut g, read).await },
+                then_assert: |got| assert_eq!(&got, expected, "{phase} {:?}", read.key)
+            );
+        }
+    }
+    shutdown_tx.shutdown().await;
+}
+
+/// `t1` holds the rows (c0, c0 % 3, c0 % 2) for c0 in 0..6, and `t0` the rows (100 + c10, c10)
+/// for c10 in 0..3.
+const FLUSH_T1_T0: [&str; 2] = [
+    "CREATE TABLE t1 (c0 int, c2 int, c3 int)",
+    "CREATE TABLE t0 (c6 int, c10 int)",
+];
+
+fn flush_t1_t0_rows() -> Vec<(&'static str, Vec<Vec<DfValue>>)> {
+    let t1 = (0..6).map(|c0| int_row(&[c0, c0 % 3, c0 % 2])).collect();
+    let t0 = (0..3).map(|c10| int_row(&[100 + c10, c10])).collect();
+    vec![("t1", t1), ("t0", t0)]
+}
+
+/// The reader of a plain filter on `t1` replays from the base table. This checks the harness: it
+/// passes whether or not an eviction can reach a fully materialized replay source.
+#[tokio::test(flavor = "multi_thread")]
+async fn filter_reads_its_rows_after_a_flush() {
+    let mut sql = FLUSH_T1_T0.to_vec();
+    sql.push("CREATE CACHE q FROM SELECT c0 AS a, c3 AS k FROM t1 WHERE c3 = ?");
+    let reads = (0..3)
+        .map(|k| {
+            let rows = (0..6).filter(|c0| c0 % 2 == k).map(|c0| int_row(&[c0, k]));
+            (CacheRead::at("q", k, &["a", "k"]), rows.collect())
+        })
+        .collect::<Vec<_>>();
+    reads_match_before_and_after_a_flush("filter_flush", &sql, flush_t1_t0_rows(), &reads).await;
+}
+
+/// The cross join fully materializes the bogokey projection of its keyed side, `t1`, so the
+/// replay path of the reader starts at that projection rather than at a base table. The join of
+/// `cte1` with `t0` follows the shape of the query that first showed the crash.
+#[tokio::test(flavor = "multi_thread")]
+async fn cross_join_with_a_full_input_reads_its_rows_after_a_flush() {
+    let mut sql = FLUSH_T1_T0.to_vec();
+    sql.push(
+        "CREATE CACHE q FROM SELECT t1.c0 AS a, cte1.c2 AS b, t0.c6 AS c \
+         FROM (SELECT t1.c2 FROM t1) AS cte1 INNER JOIN t0 ON cte1.c2 = t0.c10 \
+         CROSS JOIN t1 WHERE t1.c3 = ?",
+    );
+    // Each row of `t1` meets one row of `t0` in `cte1 JOIN t0`, which gives (c0 % 3, 100 + c0 % 3).
+    let joined = (0..6).map(|c0| (c0 % 3, 100 + c0 % 3));
+    let reads = (0..3)
+        .map(|k| {
+            let rows = (0..6)
+                .filter(|c0| c0 % 2 == k)
+                .cartesian_product(joined.clone())
+                .map(|(c0, (c2, c6))| int_row(&[c0, c2, c6]))
+                .sorted();
+            (CacheRead::at("q", k, &["a", "b", "c"]), rows.collect())
+        })
+        .collect::<Vec<_>>();
+    reads_match_before_and_after_a_flush("cross_join_flush", &sql, flush_t1_t0_rows(), &reads)
+        .await;
+}
+
+/// A partial DISTINCT and a straddled join sit between the reader and the fully materialized
+/// bogokey projection that a replay path in the same domain starts at. A write after the flush
+/// must reach the next read.
+///
+/// The flush visits the domains in an order that differs from server to server, so the shape runs
+/// on several servers.
+#[tokio::test(flavor = "multi_thread")]
+async fn distinct_over_a_cross_join_reads_a_write_after_a_flush() {
+    let mut sql = FLUSH_T1_T0.to_vec();
+    sql.push(
+        "CREATE CACHE q FROM SELECT DISTINCT t1.c0 AS a, t0.c6 AS b FROM t0 CROSS JOIN t1 \
+         WHERE t1.c3 = ?",
+    );
+    // The cross product of the `c0` of `t1` with `c0 % 2 = k` and the `c6` of `t0`.
+    let expected = |t1_rows: i32, t0_rows: i32, k: i32| {
+        (0..t1_rows)
+            .filter(|c0| c0 % 2 == k)
+            .cartesian_product(0..t0_rows)
+            .map(|(c0, c10)| int_row(&[c0, 100 + c10]))
+            .collect::<Vec<_>>()
+    };
+    for trial in 0..4 {
+        let (mut g, shutdown_tx) =
+            start_simple_unsharded(&format!("distinct_over_a_cross_join_flush_{trial}")).await;
+        g.extend_recipe(ChangeList::from_strings(sql.clone(), Dialect::DEFAULT_MYSQL).unwrap())
+            .await
+            .unwrap();
+        for (table, rows) in flush_t1_t0_rows() {
+            g.table(table)
+                .await
+                .unwrap()
+                .insert_many(rows)
+                .await
+                .unwrap();
+        }
+        for k in 0..3 {
+            eventually!(
+                run_test: { cache_rows(&mut g, &CacheRead::at("q", k, &["a", "b"])).await },
+                then_assert: |got| assert_eq!(got, expected(6, 3, k), "trial {trial} before {k}")
+            );
+        }
+        g.flush_partial().await.unwrap();
+        g.table("t1")
+            .await
+            .unwrap()
+            .insert(int_row(&[6, 0, 0]))
+            .await
+            .unwrap();
+        g.table("t0")
+            .await
+            .unwrap()
+            .insert(int_row(&[103, 3]))
+            .await
+            .unwrap();
+        for k in 0..3 {
+            eventually!(
+                run_test: { cache_rows(&mut g, &CacheRead::at("q", k, &["a", "b"])).await },
+                then_assert: |got| assert_eq!(got, expected(7, 4, k), "trial {trial} after {k}")
+            );
+        }
+        shutdown_tx.shutdown().await;
+    }
+}
+
+/// Two placeholders compare one column, so the reader's key repeats that column.
+#[tokio::test(flavor = "multi_thread")]
+async fn cross_join_keyed_on_a_repeated_column_reads_its_rows_after_a_flush() {
+    let sql = [
+        "CREATE TABLE t2 (c0 int, c1 int)",
+        "CREATE CACHE q FROM SELECT a13.c0 AS a, a14.c0 AS b FROM t2 AS a14 CROSS JOIN t2 AS a13 \
+         WHERE a13.c1 = ? AND a13.c1 = ?",
+    ];
+    // `t2` holds the rows (c0, c0 % 2) for c0 in 0..4.
+    let rows = vec![("t2", (0..4).map(|c0| int_row(&[c0, c0 % 2])).collect())];
+    let reads = [(0, 0), (1, 1), (0, 1)]
+        .into_iter()
+        .map(|(k1, k2)| {
+            let rows = (0..4)
+                .filter(|a| a % 2 == k1 && k1 == k2)
+                .cartesian_product(0..4)
+                .map(|(a, b)| int_row(&[a, b]));
+            let read = CacheRead {
+                cache: "q",
+                key: vec![k1.into(), k2.into()],
+                columns: &["a", "b"],
+            };
+            (read, rows.collect())
+        })
+        .collect::<Vec<_>>();
+    reads_match_before_and_after_a_flush("repeated_column_flush", &sql, rows, &reads).await;
+}
+
 /// Builds a graph in which the join `q` has the base table `a` as its right input but runs in
 /// another domain, so `q` reads `a` through an ingress, and that ingress is partial:
 ///

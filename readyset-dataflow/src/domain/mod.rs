@@ -2925,14 +2925,11 @@ impl Domain {
         keys: Vec<KeyComparison>,
     ) -> ReadySetResult<()> {
         let (src, index, dst, _) = Self::lookup_replay(&self.replay_paths, tag)?;
-        let Some(node) = Self::get_node(&self.nodes, src)? else {
-            return Ok(());
-        };
 
-        let is_base = node.is_base();
-        drop(node);
-
-        if is_base {
+        // A source whose state is not partial (a base table or a fully materialized node) holds
+        // every key, so it is never a target of eviction: only the path below it evicts.
+        let source_is_partial = self.state.get(src).is_some_and(|state| state.is_partial());
+        if !source_is_partial {
             self.handle_eviction_keys(ex, dst, tag, keys)?;
         } else {
             let column_indices: Arc<[_]> = Arc::from(index.columns.as_slice());
