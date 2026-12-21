@@ -963,17 +963,15 @@ async fn initialize_state(
     } else {
         trace!("done initializing persistent state! notifying replica");
     }
-    sender
-        .send(MaterializedState {
-            node: node_idx,
-            state: Box::new(s),
-        })
-        .await
-        .map_err(|_| {
-            internal_err!(
-                "an error occurred while sending materialized state to replica for node {node_idx}"
-            )
-        })
+    let state = MaterializedState {
+        node: node_idx,
+        state: Box::new(s),
+    };
+    // The receiver is gone once the domain has exited, as at shutdown; no one reads the state then.
+    if sender.send(state).await.is_err() {
+        info!(%base_name, %node_idx, "Domain exited before its base table state was initialized");
+    }
+    Ok(())
 }
 
 impl Domain {
@@ -5490,6 +5488,29 @@ fn range_key_filled(
 mod test {
     use super::*;
     use crate::node::special::Egress;
+
+    /// A domain that exits while its base table's state initializes, as at shutdown, leaves the
+    /// state no reader. That ends the initialization without an error, which would abort the
+    /// process.
+    #[tokio::test]
+    async fn base_table_state_outliving_its_domain_is_no_error() {
+        let (sender, receiver) = tokio::sync::mpsc::channel(1);
+        drop(receiver);
+        let (table_status_tx, _table_status_rx) = tokio::sync::mpsc::unbounded_channel();
+        initialize_state(
+            LocalNodeIndex::make(0),
+            HashSet::new(),
+            "base_table_state_outliving_its_domain_is_no_error".to_owned(),
+            None,
+            Relation::from("t"),
+            vec![],
+            PersistenceParameters::default(),
+            sender,
+            table_status_tx,
+        )
+        .await
+        .expect("a domain that has exited takes no state");
+    }
 
     const BID: u128 = 666;
     const CREDITS: u128 = 0x40000000000000000000000000000000;
