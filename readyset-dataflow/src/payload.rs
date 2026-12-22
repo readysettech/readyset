@@ -688,6 +688,17 @@ impl Packet {
         }
     }
 
+    /// Return the barrier field of this packet, or `None` if this type of packet has no such field.
+    pub fn barrier_mut(&mut self) -> Option<&mut Option<BarrierCredit>> {
+        match self {
+            Packet::Evict(x) => Some(&mut x.barrier),
+            Packet::RequestEvictionFromReader(x) => Some(&mut x.barrier),
+            Packet::RequestEviction(x) => Some(&mut x.barrier),
+            Packet::WriteBarrier(x) => Some(&mut x.barrier),
+            _ => None,
+        }
+    }
+
     /// Perform a function on a packet's trace info if the packet has trace info and it is not
     /// None. Otherwise this is a noop and the function is not called.
     pub(crate) fn handle_trace<F>(&mut self, map: F)

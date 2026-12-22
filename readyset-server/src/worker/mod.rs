@@ -659,7 +659,10 @@ async fn write_barrier(
         if let Err(e) = sent {
             // The credit of a barrier that never left is returned here, so the others settle.
             bmgr.add(credit).await;
-            unreachable = Some(e);
+            // A domain that has no address was dropped, so there are no writes to wait for.
+            if coord.has(&domain) {
+                unreachable = Some(e);
+            }
         }
     }
 
@@ -869,6 +872,12 @@ impl BarrierManager {
         b.credits += credit.credits;
         if b.credits == Self::FULL_CREDIT {
             Self::notify(barriers, credit.id);
+        }
+    }
+
+    async fn add_all(&self, credits: impl IntoIterator<Item = BarrierCredit>) {
+        for credit in credits {
+            self.add(credit).await;
         }
     }
 
@@ -1084,6 +1093,23 @@ mod test {
 
         worker.kill_domains_impl(domains).await;
         assert!(worker.domains.is_empty());
+    }
+
+    #[tokio::test]
+    async fn write_barrier_fails_for_a_stopped_domain_but_not_a_removed_one() {
+        let coord = ChannelCoordinator::new();
+        let bm = BarrierManager::default();
+        let domain = DomainIndex::new(7);
+        let nodes = vec![(domain, LocalNodeIndex::make(0))];
+        coord.insert_remote(
+            domain,
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 7000),
+        );
+        coord.insert_local(domain, Domain::channel().0);
+
+        assert!(write_barrier(&coord, &bm, nodes.clone()).await.is_err());
+        coord.remove_addr(domain);
+        assert_eq!(write_barrier(&coord, &bm, nodes).await, Ok(()));
     }
 
     #[tokio::test]

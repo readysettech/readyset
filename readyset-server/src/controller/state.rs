@@ -2031,6 +2031,11 @@ impl DfState {
 
         self.disconnect_orphaned_domains(&orphaned).await;
 
+        // A domain that has no address returns its barrier credits when it shuts down.
+        for &addr in &domains_to_evict {
+            self.channel_coordinator.remove_addr(addr);
+        }
+
         if let Err(e) = self.kill_domains(orphaned.iter().copied()).await {
             warn!(
                 error = %e,

@@ -190,10 +190,6 @@ impl Outboxes {
         !self.domains.is_empty()
     }
 
-    pub fn have_barrier_credits(&self) -> bool {
-        !self.barrier_credits.is_empty()
-    }
-
     pub fn take_messages(&mut self) -> Vec<(DomainIndex, VecDeque<Packet>)> {
         self.domains.drain().collect()
     }

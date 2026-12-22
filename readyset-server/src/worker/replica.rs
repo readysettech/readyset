@@ -7,7 +7,8 @@ use std::time::Duration;
 use dataflow::payload::packets::*;
 use dataflow::payload::{MaterializedState, SourceChannelIdentifier};
 use dataflow::{
-    BaseWriteStream, Domain, DomainReceiver, DomainRequest, Outboxes, Packet, ReplayReceiver,
+    BarrierCredit, BaseWriteStream, Domain, DomainReceiver, DomainRequest, Outboxes, Packet,
+    ReplayReceiver,
 };
 use futures_util::sink::{Sink, SinkExt};
 use futures_util::stream::StreamExt;
@@ -124,6 +125,10 @@ impl Replica {
             barriers,
         }
     }
+}
+
+fn take_barrier(packet: &mut Packet) -> Option<BarrierCredit> {
+    packet.barrier_mut()?.take()
 }
 
 /// Merge multiple [`RequestReaderReplay`] packets into a single packet
@@ -267,12 +272,17 @@ impl Replica {
     /// Sends response packets asynchronously, the future takes ownership of a set of packets and
     /// their destination, therefore it can't be dropped before completion without risking some
     /// packets being lost
+    ///
+    /// Return the barrier credits of packets to dropped domains. The caller adds them to the
+    /// [`BarrierManager`]. Adding them here can deadlock, because the caller waits for the same lock
+    /// without polling this future.
     async fn send_packets(
         to_send: Vec<(DomainIndex, VecDeque<Packet>)>,
         connections: &tokio::sync::Mutex<Outputs>,
         coord: &ChannelCoordinator,
         failed: &Mutex<HashSet<SocketAddr>>,
-    ) -> ReadySetResult<()> {
+    ) -> ReadySetResult<Vec<BarrierCredit>> {
+        let mut returned = Vec::new();
         let mut lock = connections.lock().await;
 
         let connections = &mut *lock;
@@ -293,6 +303,7 @@ impl Replica {
                             num_messages = messages.len(),
                             "Missing channel for domain, dropping messages"
                         );
+                        returned.extend(messages.iter_mut().filter_map(take_barrier));
                         continue;
                     };
 
@@ -318,6 +329,7 @@ impl Replica {
                                 num_messages = messages.len(),
                                 "Dropping packets to removed domain"
                             );
+                            returned.extend(messages.iter_mut().filter_map(take_barrier));
                             continue;
                         }
                         Err(error) => return Err(error),
@@ -333,8 +345,11 @@ impl Replica {
             // The next time a batch of packets is sent to a domain, a new connection
             // will be established if the domain has been repaired.
             let mut send_err = false;
-            while let Some(m) = messages.pop_front() {
+            let mut unsent = None;
+            while let Some(mut m) = messages.pop_front() {
+                let credit = m.barrier_mut().and_then(|slot| *slot);
                 if let Err(e) = tx.feed(m).await {
+                    unsent = credit;
                     error!(err = ?e, "Error on feed.");
                     send_err = true;
                     break;
@@ -350,14 +365,35 @@ impl Replica {
 
             if send_err {
                 connections.remove(&domain);
+                // A domain that crashed still has its address. Drop the credits sent to it, so that
+                // no barrier completes before the domain is rebuilt.
                 if let Some(addr) = coord.get_addr(&domain) {
                     failed.lock().await.insert(addr);
                 } else {
-                    warn!(target = ?domain, "Failure on sending packet to domain")
+                    warn!(target = ?domain, "Failure on sending packet to domain");
+                    returned.extend(unsent);
+                    returned.extend(messages.iter_mut().filter_map(take_barrier));
                 }
             }
         }
-        Ok(())
+
+        Ok(returned)
+    }
+
+    /// Refuse new packets, and return the barrier credits of all packets that are still queued.
+    async fn take_unprocessed_barriers(
+        locals: &mut DomainReceiver,
+        out: &mut Outboxes,
+    ) -> Vec<BarrierCredit> {
+        let mut credits = out.take_barrier_credits();
+        for (_, mut packets) in out.take_messages() {
+            credits.extend(packets.iter_mut().filter_map(take_barrier));
+        }
+        locals.close();
+        while let Some(mut packet) = locals.recv().await {
+            credits.extend(take_barrier(&mut packet));
+        }
+        credits
     }
 
     async fn handle_address_change(
@@ -579,11 +615,25 @@ impl Replica {
                 }
 
                 // Domain requests
-                req = requests.recv() => call!(
-                    "handle_domain_request",
-                    req.as_ref().map(|x| x.req.clone()),
-                    Self::handle_domain_request(domain, req, out)
-                ),
+                req = requests.recv() => {
+                    // The worker stops this domain after the reply, so return the credits first.
+                    if matches!(&req, Some(WrappedDomainRequest { req: DomainRequest::Shutdown, .. }))
+                        && !coord.has(&domain.address())
+                    {
+                        let mut credits = Self::take_unprocessed_barriers(locals, out).await;
+                        while let Some(res) = send_packets.next().await {
+                            credits.extend(res?);
+                        }
+                        barriers.add_all(credits).await;
+                        let _ = Self::handle_domain_request(domain, req, out);
+                        return Ok(());
+                    }
+                    call!(
+                        "handle_domain_request",
+                        req.as_ref().map(|x| x.req.clone()),
+                        Self::handle_domain_request(domain, req, out)
+                    )
+                }
 
                 state = init_state_reqs.recv() => call!(
                     "handle_state_request",
@@ -615,7 +665,9 @@ impl Replica {
                 },
 
                 // Poll the send packets future and reissue if outstanding packets are present
-                Some(res) = send_packets.next() => res?,
+                Some(res) = send_packets.next() => {
+                    barriers.add_all(res?).await;
+                }
 
                 // Wait for a possible sleep
                 _ = Self::sleep(domain) => domain.handle_timeout()?,
@@ -631,11 +683,7 @@ impl Replica {
             }
 
             // Return any accumulated barrier credits to the worker's BarrierManager in-process.
-            if out.have_barrier_credits() {
-                for credit in out.take_barrier_credits() {
-                    barriers.add(credit).await;
-                }
-            }
+            barriers.add_all(out.take_barrier_credits()).await;
         }
     }
 
@@ -648,9 +696,11 @@ impl Replica {
 #[cfg(test)]
 mod tests {
     use common::Tag;
+    use dataflow::prelude::Executor;
     use readyset_client::internal::LocalNodeIndex;
 
     use super::*;
+    use crate::worker::Barrier;
 
     #[tokio::test]
     async fn send_packets_survives_peer_removal_during_connect() {
@@ -667,8 +717,10 @@ mod tests {
         let connections = Mutex::new(Outputs::new());
         let failed = Mutex::new(HashSet::new());
         let failed_guard = failed.lock().await;
+        let barriers = BarrierManager::default();
+        let mut barrier = barriers.create(1).await;
         let batch = vec![
-            (removed, VecDeque::from([Packet::Spin])),
+            (removed, VecDeque::from([write_barrier(&mut barrier)])),
             (live, VecDeque::from([Packet::Spin])),
         ];
         let mut sending =
@@ -679,9 +731,69 @@ mod tests {
         coord.remove(removed);
         drop(failed_guard);
 
-        sending.await.unwrap();
+        barriers.add_all(sending.await.unwrap()).await;
         assert_eq!(removed_rx.recv().now_or_never(), Some(None));
         assert_eq!(live_rx.recv().now_or_never(), Some(Some(Packet::Spin)));
+        assert_eq!(barrier.now_or_never(), Some(Ok(())));
+    }
+
+    fn write_barrier(barrier: &mut Barrier) -> Packet {
+        Packet::WriteBarrier(WriteBarrier {
+            node: LocalNodeIndex::make(0),
+            barrier: Some(BarrierCredit {
+                id: barrier.id(),
+                credits: barrier.split(),
+            }),
+        })
+    }
+
+    /// Send a barrier to a domain that no longer receives packets, and return its result, if any.
+    async fn barrier_after_receiver_closed(address_removed: bool) -> Option<ReadySetResult<()>> {
+        let coord = ChannelCoordinator::new();
+        let domain = DomainIndex::new(7);
+        let (tx, rx) = Domain::channel();
+        coord.insert_remote(domain, ([127, 0, 0, 1], 7000).into());
+        coord.insert_local(domain, tx);
+        let connections = Mutex::new(Outputs::from([(
+            domain,
+            coord.connect_to(&domain).unwrap(),
+        )]));
+        drop(rx);
+        if address_removed {
+            coord.remove(domain);
+        }
+
+        let barriers = BarrierManager::default();
+        let mut barrier = barriers.create(2).await;
+        let packets = VecDeque::from([write_barrier(&mut barrier), write_barrier(&mut barrier)]);
+        let batch = vec![(domain, packets)];
+        let failed = Default::default();
+        let sending = Replica::send_packets(batch, &connections, &coord, &failed);
+        barriers.add_all(sending.await.unwrap()).await;
+        barrier.now_or_never()
+    }
+
+    #[tokio::test]
+    async fn barrier_completes_only_if_the_closed_domain_was_removed() {
+        assert_eq!(barrier_after_receiver_closed(true).await, Some(Ok(())));
+        assert_eq!(barrier_after_receiver_closed(false).await, None);
+    }
+
+    #[tokio::test]
+    async fn removed_domain_returns_the_barriers_it_holds() {
+        let barriers = BarrierManager::default();
+        let mut barrier = barriers.create(2).await;
+        let (tx, mut rx) = Domain::channel();
+        let mut out = Outboxes::new();
+        tx.send(Packet::Spin).unwrap();
+        tx.send(write_barrier(&mut barrier)).unwrap();
+        Executor::send(&mut out, DomainIndex::new(8), write_barrier(&mut barrier));
+
+        barriers
+            .add_all(Replica::take_unprocessed_barriers(&mut rx, &mut out).await)
+            .await;
+        assert_eq!(barrier.now_or_never(), Some(Ok(())));
+        assert!(tx.send(Packet::Spin).is_err());
     }
 
     #[test]

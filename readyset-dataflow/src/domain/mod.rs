@@ -5449,25 +5449,16 @@ impl Barrier {
     }
 
     fn send(&self, ex: &mut dyn Executor, rep: DomainIndex, mut msg: Packet, credits: u128) {
-        let slot = match msg {
-            Packet::Evict(ref mut e) => &mut e.barrier,
-            Packet::RequestEvictionFromReader(ref mut e) => &mut e.barrier,
-            Packet::RequestEviction(ref mut e) => &mut e.barrier,
-            Packet::WriteBarrier(ref mut b) => &mut b.barrier,
-            ref pkt => {
-                warn!("unexpected packet type during eviction: {:?}", pkt);
-                ex.barrier_credit(BarrierCredit {
-                    id: self.credit.id,
-                    credits,
-                });
-                ex.send(rep, msg);
-                return;
-            }
-        };
-        *slot = Some(BarrierCredit {
+        let credit = BarrierCredit {
             id: self.credit.id,
             credits,
-        });
+        };
+        if let Some(slot) = msg.barrier_mut() {
+            *slot = Some(credit);
+        } else {
+            warn!(?msg, "Packet without a barrier slot sent under a barrier");
+            ex.barrier_credit(credit);
+        }
         ex.send(rep, msg);
     }
 }

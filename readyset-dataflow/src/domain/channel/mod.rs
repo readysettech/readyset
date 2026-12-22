@@ -125,6 +125,11 @@ pub struct DomainReceiver {
 }
 
 impl DomainReceiver {
+    /// Refuse new packets. Packets that are already in the queue can still be received.
+    pub fn close(&mut self) {
+        self.rx.close();
+    }
+
     pub async fn recv(&mut self) -> Option<Packet> {
         let packet = self.rx.recv().await;
         packet.as_ref().inspect(|packet| {
@@ -214,13 +219,20 @@ impl ChannelCoordinator {
     }
 
     pub fn remove(&self, key: DomainIndex) {
+        self.remove_addr(key);
+        let mut guard = self.inner.write().expect("poisoned mutex");
+        guard.locals.remove(&key);
+        guard.published.remove(&key);
+    }
+
+    /// Remove the address of a domain that is about to be dropped. Keep its channel, because a
+    /// domain exits when its last sender is dropped.
+    pub fn remove_addr(&self, key: DomainIndex) {
         #[allow(clippy::expect_used)]
         // This can only fail if the mutex is poisoned, in which case we can't recover,
         // so we allow to panic if that happens.
         let removed = {
             let mut guard = self.inner.write().expect("poisoned mutex");
-            guard.locals.remove(&key);
-            guard.published.remove(&key);
             guard.addrs.remove(&key).is_some()
         };
 
