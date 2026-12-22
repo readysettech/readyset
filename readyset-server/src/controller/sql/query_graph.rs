@@ -1388,6 +1388,16 @@ pub fn to_query_graph(stmt: SelectStatement, dialect: Dialect) -> ReadySetResult
                     unsupported!("more than 2 tables mentioned in join condition!");
                 };
 
+                if let Some(missing) = [&left_table, &right_table]
+                    .into_iter()
+                    .find(|t| !relations.contains_key(*t))
+                {
+                    invalid_query!(
+                        "Table {} in join condition is not in the query",
+                        missing.display_unquoted()
+                    );
+                }
+
                 for pred in join_preds.iter_mut() {
                     // the condition tree might specify tables in opposite order to
                     // their join order in the query; if so, flip them
@@ -2283,6 +2293,21 @@ mod tests {
         )
         .unwrap();
         to_query_graph(query, readyset_data::Dialect::DEFAULT_MYSQL).unwrap_err();
+    }
+
+    #[test]
+    fn join_condition_table_not_in_query() {
+        for sql in [
+            "SELECT COUNT(*) FROM t1 LEFT JOIN t2 ON t2.id = no_table.id",
+            "SELECT COUNT(*) FROM t1 JOIN t2 ON no_table.a = no_table.b",
+        ] {
+            let err = query_graph_postgres(sql).unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains("no_table in join condition is not in the query"),
+                "{sql}: {err}"
+            );
+        }
     }
 
     #[test]
