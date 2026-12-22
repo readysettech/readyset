@@ -40,7 +40,7 @@ steps:
       - ecr#${ECR_PLUGIN_VERSION}:
           login: true
           retries: 3
-    agents: { queue: c7a-xlarge-nospot }
+    agents: { queue: c7g-xlarge }
     retry: *retry_on_agent_kill
 
   - label: ':rust: :lock: Check Cargo.lock'
@@ -54,7 +54,7 @@ steps:
       - ecr#${ECR_PLUGIN_VERSION}:
           login: true
           retries: 3
-    agents: { queue: c7a-xlarge-nospot }
+    agents: { queue: c7g-xlarge }
     retry: *retry_on_agent_kill
 
   - label: ':rust: :lock: Check cargo-deny'
@@ -87,7 +87,7 @@ steps:
       - ecr#${ECR_PLUGIN_VERSION}:
           login: true
           retries: 3
-    agents: { queue: c7a-2xlarge-nospot }
+    agents: { queue: c7g-2xlarge }
     retry: *retry_on_agent_kill
     soft_fail:
       - exit_status: 3
@@ -119,7 +119,7 @@ steps:
       - ecr#${ECR_PLUGIN_VERSION}:
           login: true
           retries: 3
-    agents: { queue: c7a-2xlarge-nospot }
+    agents: { queue: c7g-2xlarge }
     retry: *retry_on_agent_kill
 
   # No need to run tests for both architectures on Gerrit CL builds.
@@ -171,7 +171,7 @@ steps:
           - ecr#${ECR_PLUGIN_VERSION}:
               login: true
               retries: 3
-        agents: { queue: c7g-4xlarge-nospot }
+        agents: { queue: c7g-4xlarge }
         retry: *retry_on_agent_kill
 
       # Add x86 run when not a Gerrit CL build, or if dist packages were requested.
@@ -181,7 +181,7 @@ steps:
         if: >-
           (build.env("GERRIT_CHANGE_ID") == null && build.env("GERRIT_PATCHSET") == null)
           || build.env("BUILD_DIST_PACKAGE_ON_CL") != null
-        agents: { queue: c6a-4xlarge-nospot }
+        agents: { queue: c6a-4xlarge }
 
   - label: ":junit: Annotate JUnit XML"
     depends_on:
@@ -240,7 +240,7 @@ steps:
       - ecr#${ECR_PLUGIN_VERSION}:
           login: true
           retries: 3
-    agents: { queue: c6a-4xlarge-nospot }
+    agents: { queue: c7g-4xlarge }
     retry: *retry_on_agent_kill
 
   - label: ":sqlite: Run logictest"
@@ -270,5 +270,5 @@ steps:
           pull-retries: 3
       - ecr#${ECR_PLUGIN_VERSION}:
           retries: 3
-    agents: { queue: "c6a-4xlarge-nospot" }
+    agents: { queue: "c6a-4xlarge" }
     retry: *retry_on_agent_kill
