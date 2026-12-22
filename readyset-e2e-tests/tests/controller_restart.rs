@@ -433,3 +433,93 @@ async fn a_restart_keeps_implicit_defaults_for_minimal_row_images() {
 
     shutdown_tx.shutdown().await;
 }
+
+#[cfg(feature = "failure_injection")]
+#[tokio::test(flavor = "multi_thread")]
+#[tags(serial)]
+#[upstream(mysql, modern)]
+async fn a_format_change_resnapshots_only_the_affected_tables() {
+    readyset_tracing::init_test_logging();
+    let db_name = derive_test_name();
+    mysql_helpers::recreate_database(&db_name).await;
+
+    let upstream_opts = mysql_helpers::upstream_config().db_name(Some(&db_name));
+    let mut upstream_conn = mysql_async::Conn::new(upstream_opts).await.unwrap();
+    for stmt in [
+        "CREATE TABLE plain (id INT PRIMARY KEY, v INT)",
+        "CREATE TABLE doc (id INT PRIMARY KEY, v JSON)",
+        "INSERT INTO plain VALUES (1, 10)",
+        "INSERT INTO doc VALUES (1, '[1]')",
+    ] {
+        upstream_conn.query_drop(stmt).await.unwrap();
+    }
+
+    let (rs_opts, handle, shutdown_tx) = TestBuilder::default()
+        .recreate_database(false)
+        .replicate_db(&db_name)
+        .fallback(true)
+        .build::<MySQLAdapter>()
+        .await;
+    let mut rs_conn = mysql_async::Conn::new(rs_opts).await.unwrap();
+    eventually!(run_test: {
+        readyset_status(&mut rs_conn).await
+    }, then_assert: |status| {
+        assert_eq!(status, "Online");
+    });
+    drop(rs_conn);
+
+    // Without a binlog event, these rows can reach Readyset only through a snapshot.
+    for stmt in [
+        "SET SESSION sql_log_bin = 0",
+        "INSERT INTO plain VALUES (2, 20)",
+        "INSERT INTO doc VALUES (2, '[2]')",
+        "SET SESSION sql_log_bin = 1",
+    ] {
+        upstream_conn.query_drop(stmt).await.unwrap();
+    }
+
+    fail::cfg(
+        readyset_util::failpoints::PERSISTENT_STATE_JSON_CHANGE,
+        "return",
+    )
+    .unwrap();
+    let (rs_opts, _handle, shutdown_tx) = shutdown_tx.restart(handle).await;
+    let mut rs_conn = mysql_async::Conn::new(rs_opts).await.unwrap();
+
+    // These rows show that both tables still replicate after the restart.
+    for stmt in [
+        "INSERT INTO plain VALUES (3, 30)",
+        "INSERT INTO doc VALUES (3, '[3]')",
+    ] {
+        upstream_conn.query_drop(stmt).await.unwrap();
+    }
+
+    for (table, expected) in [
+        ("plain", [Some(1), None, Some(3)]),
+        ("doc", [Some(1), Some(2), Some(3)]),
+    ] {
+        let query = format!("SELECT id FROM {table} WHERE id = ?");
+        eventually! {
+            rs_conn
+                .query_drop(format!("CREATE CACHE FROM {query}"))
+                .await
+                .is_ok()
+        }
+        eventually!(run_test: {
+            let mut ids = [None; 3];
+            let mut destinations = Vec::new();
+            for (id, got) in (1..).zip(&mut ids) {
+                *got = rs_conn.exec_first::<i32, _, _>(&query, (id,)).await.unwrap();
+                destinations.push(last_query_info(&mut rs_conn).await.destination);
+            }
+            (ids, destinations)
+        }, then_assert: |(ids, destinations)| {
+            for destination in destinations {
+                assert_matches!(destination, QueryDestination::Readyset(_));
+            }
+            assert_eq!(ids, expected, "{table}");
+        });
+    }
+
+    shutdown_tx.shutdown().await;
+}

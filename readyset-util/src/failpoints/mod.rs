@@ -45,6 +45,8 @@ pub const HANDLE_PACKET: &str = "handle-packet";
 pub const READER_HANDLE_PACKET: &str = "reader-handle-packet";
 /// A failpoint at the beginning of manual compaction for persistent state
 pub const PERSISTENT_STATE_COMPACTION: &str = "persistent-state-compaction";
+/// A failpoint that opens base tables as if JSON storage had changed since their data was stored
+pub const PERSISTENT_STATE_JSON_CHANGE: &str = "persistent-state-json-change";
 /// A failpoint at the beginning of starting the controller
 pub const START_CONTROLLER: &str = "start-controller";
 /// A failpoint at the beginning of starting the worker

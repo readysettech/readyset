@@ -12,17 +12,20 @@
 //!    optional extra data (epoch + sequence number for non-unique keys).
 //!
 //! [`PERSISTENT_STATE_VERSION`] is stored in [`super::PersistentMeta`] alongside each RocksDB
-//! database and checked at startup. If the persisted version does not match, the database is
-//! deleted and re-snapshotted from upstream.
+//! database and checked at startup. An upgrade deletes the tables that [`CHANGELOG`] lists as
+//! affected and re-snapshots them from upstream. A downgrade does the same for all tables.
 
 use std::borrow::Cow;
 use std::sync::Arc;
 
 use bit_vec::BitVec;
+use failpoint_macros::set_failpoint;
 use mysql_time::MySqlTime;
 use readyset_client::internal::{Index, IndexType};
-use readyset_data::{Array, Collation, DfValue, TinyText};
+use readyset_data::{Array, Collation, DfType, DfValue, TinyText};
 use readyset_decimal::Decimal;
+#[cfg(feature = "failure_injection")]
+use readyset_util::failpoints;
 use replication_offset::mysql::MySqlPosition;
 use replication_offset::postgres::PostgresPosition;
 use replication_offset::{GtidSet, ReplicationOffset};
@@ -45,7 +48,81 @@ use super::{serialize_key, PersistentMeta, PointKey};
 ///   encoding)
 /// - Changes to how a replicator converts upstream values into `DfValue`s (e.g. the text of a
 ///   replicated JSON value), since rows from before and after the change no longer match
+/// - Changes to [`PersistentMeta`] that make older metadata unreadable
+///
+/// To bump the version:
+///
+/// 1. Increment this constant
+/// 2. Add an entry for the new version to [`CHANGELOG`], or the build fails
+/// 3. Regenerate the reference files with `cargo run -p dataflow-state --example <name>`, where the
+///    name is `make_serialized_meta`, `make_serialized_keys` or `make_serialized_row`
 pub(super) const PERSISTENT_STATE_VERSION: u8 = 10;
+
+/// The tables that must be resnapshotted after a version bump.
+#[derive(Debug, Clone, Copy)]
+pub(super) enum Affected {
+    AllTables,
+    /// Tables with a column whose type, or array element type, satisfies the predicate.
+    Types(fn(&DfType) -> bool),
+}
+
+/// The tables that each version bump affects. The entry for version `v` is at index `v - 1`.
+///
+/// An upgrade resnapshots a table if any version after the stored one affects it. A table that is
+/// kept by mistake returns wrong results, so use [`Affected::Types`] only if both are true:
+///
+/// - The change can't affect columns of other types. Many types are stored as text, so a change to
+///   text storage affects more than the text types. Changes to key wrapping or [`PersistentMeta`]
+///   affect all tables.
+/// - The commits since the previous version contain no other change to stored data. Check them,
+///   because such a change can be merged without a version bump.
+pub(super) const CHANGELOG: [Affected; PERSISTENT_STATE_VERSION as usize] = [
+    // 1: The version was added.
+    Affected::AllTables,
+    // 2: `DfValue::Default` was added, which renumbered the variants after it.
+    Affected::AllTables,
+    // 3: Text collation moved to ICU.
+    Affected::AllTables,
+    // 4: Decimals moved to `bigdecimal`.
+    Affected::AllTables,
+    // 5: The default collation of MySQL text changed. Text values are stored with their collation.
+    Affected::AllTables,
+    // 6: Timestamps are normalized in keys.
+    Affected::AllTables,
+    // 7: Text values are stored with their collation hash.
+    Affected::AllTables,
+    // 8: Accents are ignored in the keys of some MySQL collations.
+    Affected::AllTables,
+    // 9: MySQL JSON is stored as MySQL prints it. `citext[]` storage also changed after version 8.
+    Affected::AllTables,
+    // 10: Version 9 stored `tsvector` values as NULL. It could also store large unsigned integers
+    // from a MySQL 5.7 binlog as negative numbers.
+    Affected::Types(|ty| matches!(ty, DfType::Tsvector) || ty.is_any_unsigned_int()),
+];
+
+/// Return whether a table with the given column types must be resnapshotted if its data was stored
+/// at version `stored`.
+pub(super) fn needs_resnapshot(stored: u8, column_types: &[DfType]) -> bool {
+    set_failpoint!(failpoints::PERSISTENT_STATE_JSON_CHANGE, |_| {
+        is_affected(&[Affected::Types(DfType::is_any_json)], 0, column_types)
+    });
+    is_affected(&CHANGELOG, stored, column_types)
+}
+
+/// Return whether any version in `changelog` after `stored` affects a table with the given column
+/// types. If `stored` is newer than the changelog, all tables are affected.
+pub(super) fn is_affected(changelog: &[Affected], stored: u8, column_types: &[DfType]) -> bool {
+    // The entry for version `stored + 1` is at index `stored`.
+    let Some(newer) = changelog.get(usize::from(stored)..) else {
+        return true;
+    };
+    newer.iter().any(|affected| match affected {
+        Affected::AllTables => true,
+        Affected::Types(matches) => column_types
+            .iter()
+            .any(|ty| matches(ty) || matches(ty.innermost_array_type())),
+    })
+}
 
 /// Returns labeled single-element `DfValue`s exercising each normalization path in the key
 /// serialization pipeline.
@@ -284,6 +361,57 @@ mod tests {
     use readyset_data::DfValueKind;
 
     use super::*;
+
+    #[test]
+    fn upgrade_applies_all_versions_after_the_stored_one() {
+        // Versions 6 to 10 each affect one type.
+        let mut by_type = [Affected::AllTables; 10];
+        by_type[5] = Affected::Types(DfType::is_bool);
+        by_type[6] = Affected::Types(DfType::is_any_json);
+        by_type[7] = Affected::Types(DfType::is_any_float);
+        by_type[8] = Affected::Types(DfType::is_numeric);
+        by_type[9] = Affected::Types(|ty| matches!(ty, DfType::Tsvector));
+        let mut all_tables_at_9 = by_type;
+        all_tables_at_9[8] = Affected::AllTables;
+
+        for (changelog, stored, ty, expected) in [
+            (&by_type, 5, DfType::Bool, true),
+            (&by_type, 6, DfType::Bool, false),
+            (&by_type, 6, DfType::Json, true),
+            (&by_type, 6, DfType::Double, true),
+            (&by_type, 6, DfType::DEFAULT_NUMERIC, true),
+            (&by_type, 6, DfType::Tsvector, true),
+            (&by_type, 6, DfType::BigInt, false),
+            (&by_type, 10, DfType::Tsvector, false),
+            (&by_type, 11, DfType::BigInt, true),
+            (&by_type, u8::MAX, DfType::BigInt, true),
+            (&all_tables_at_9, 6, DfType::BigInt, true),
+            (&all_tables_at_9, 8, DfType::BigInt, true),
+            (&all_tables_at_9, 9, DfType::BigInt, false),
+        ] {
+            let affected = is_affected(changelog, stored, &[DfType::Int, ty.clone()]);
+            assert_eq!(affected, expected, "{ty:?} stored at version {stored}");
+        }
+    }
+
+    #[test]
+    fn version_10_affects_tsvector_and_unsigned_integers() {
+        let affected = |ty| is_affected(&CHANGELOG[..10], 9, &[DfType::Int, ty]);
+        assert!(affected(DfType::Tsvector));
+        assert!(affected(DfType::Array(Box::new(DfType::Tsvector))));
+        assert!(affected(DfType::UnsignedBigInt));
+        assert!(!affected(DfType::BigInt));
+        assert!(!affected(DfType::DEFAULT_TEXT));
+    }
+
+    #[test]
+    fn array_columns_match_by_array_and_by_element_type() {
+        let array = [DfType::Array(Box::new(DfType::Json))];
+        let affected = |matches| is_affected(&[Affected::Types(matches)], 0, &array);
+        assert!(affected(DfType::is_any_json));
+        assert!(affected(DfType::is_array));
+        assert!(!affected(DfType::is_any_text));
+    }
 
     /// Returns one canonical DfValue per serializable variant, alongside an exhaustive
     /// match that forces a compiler error when DfValue gains a variant.

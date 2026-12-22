@@ -900,6 +900,7 @@ async fn initialize_state(
     legacy_name: Option<String>,
     table: Relation,
     unique_keys: Vec<Box<[usize]>>,
+    column_types: Vec<DfType>,
     persistence_params: PersistenceParameters,
     sender: Sender<MaterializedState>,
     table_status_tx: UnboundedSender<(Relation, TableStatus)>,
@@ -939,13 +940,13 @@ async fn initialize_state(
                             ),
                         }
                     }
-                    PersistentState::new(
+                    PersistentState::new_base_table(
                         base_name,
-                        Some(table),
+                        table,
                         unique_keys,
+                        &column_types,
                         &persistence_params,
-                        PersistenceType::BaseTable,
-                        Some(table_status_tx),
+                        table_status_tx,
                     )
                     .map_err(|e| ReadySetError::from(e))
                 })
@@ -2486,6 +2487,7 @@ impl Domain {
                     let persistence_params = self.persistence_parameters.clone();
                     let init_state_tx = self.init_state_tx.clone();
                     let unique_keys = base.all_unique_keys();
+                    let column_types = node.columns().iter().map(|c| c.ty().clone()).collect();
 
                     // run the base table initialization in a separate task, as we know
                     // this might take a lot of time for large
@@ -2502,6 +2504,7 @@ impl Domain {
                             legacy_name,
                             node_name.clone(),
                             unique_keys,
+                            column_types,
                             persistence_params,
                             init_state_tx,
                             self.table_status_tx.clone(),

@@ -90,7 +90,7 @@ use readyset_alloc::thread::StdThreadBuildWrapper;
 use readyset_client::debug::info::KeyCount;
 use readyset_client::internal::Index;
 use readyset_client::{KeyComparison, TableStatus, TABLE_STATUS_REPORT_INTERVAL};
-use readyset_data::{Bound, BoundedRange, DfValue};
+use readyset_data::{Bound, BoundedRange, DfType, DfValue};
 use readyset_errors::{internal_err, invariant, ReadySetError, ReadySetResult};
 use readyset_sql::ast::{Relation, SqlIdentifier};
 use readyset_util::SizeOf;
@@ -110,10 +110,10 @@ use tracing::{debug, error, info, info_span, trace, warn};
 
 mod format_version;
 
-use format_version::PERSISTENT_STATE_VERSION;
 pub use format_version::{
     example_serialized_keys, example_serialized_metas, example_serialized_row,
 };
+use format_version::{needs_resnapshot, PERSISTENT_STATE_VERSION};
 
 use crate::persistent_state::metrics::{MetricsReporter, MetricsReporterStop};
 use crate::{
@@ -250,10 +250,11 @@ impl Put for &mut rocksdb::WriteBatch {
 }
 
 /// Load the saved [`PersistentMeta`] from the database, increment its
-/// [epoch](PersistentMeta::epoch) by one, and return it
-fn increment_epoch(db: &DB) -> Result<PersistentMeta<'static>> {
+/// [epoch](PersistentMeta::epoch) by one, set its version to the current one, and return it
+fn update_meta_on_open(db: &DB) -> Result<PersistentMeta<'static>> {
     let mut meta = get_meta(db)?;
     meta.epoch += 1;
+    meta.persistent_state_version = PERSISTENT_STATE_VERSION;
     db.save_meta(&meta);
     Ok(meta)
 }
@@ -458,8 +459,8 @@ pub enum Error {
     BadDbFormat,
 
     #[error(
-        "Persisted state at {} has format version {persisted_version}, which does not match \
-         our format version {our_version}",
+        "Persisted state at {} has format version {persisted_version}, which is not compatible \
+         with our format version {our_version}",
         path.display(),
     )]
     PersistentStateVersionMismatch {
@@ -521,8 +522,8 @@ struct PendingBuildMeta {
 /// Data structure used to persist metadata about the [`PersistentState`] to rocksdb
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub(crate) struct PersistentMeta<'a> {
-    /// The on-disk format version, compared against [`PERSISTENT_STATE_VERSION`] at startup. If
-    /// unequal, the database is deleted and re-snapshotted.
+    /// The on-disk format version. At startup, a database whose data is not compatible with
+    /// [`PERSISTENT_STATE_VERSION`] is deleted and re-snapshotted.
     #[serde(alias = "serde_version")]
     persistent_state_version: u8,
 
@@ -1834,6 +1835,8 @@ enum AutoCompact {
 }
 
 impl PersistentState {
+    /// Open or create a state without knowing its column types. Delete existing data if its format
+    /// version differs from [`PERSISTENT_STATE_VERSION`].
     pub fn new<C: AsRef<[usize]>, K: IntoIterator<Item = C>>(
         name: String,
         table: Option<Relation>,
@@ -1841,6 +1844,49 @@ impl PersistentState {
         params: &PersistenceParameters,
         persistence_type: PersistenceType,
         table_status_tx: Option<UnboundedSender<(Relation, TableStatus)>>,
+    ) -> Result<Self> {
+        Self::open(
+            name,
+            table,
+            unique_keys,
+            params,
+            persistence_type,
+            table_status_tx,
+            &|stored| stored != PERSISTENT_STATE_VERSION,
+        )
+    }
+
+    /// Open or create the state of a base table. `column_types` must include all of the table's
+    /// columns, because existing data is kept if no format change affects these types.
+    pub fn new_base_table<C: AsRef<[usize]>, K: IntoIterator<Item = C>>(
+        name: String,
+        table: Relation,
+        unique_keys: K,
+        column_types: &[DfType],
+        params: &PersistenceParameters,
+        table_status_tx: UnboundedSender<(Relation, TableStatus)>,
+    ) -> Result<Self> {
+        Self::open(
+            name,
+            Some(table),
+            unique_keys,
+            params,
+            PersistenceType::BaseTable,
+            Some(table_status_tx),
+            &|stored| needs_resnapshot(stored, column_types),
+        )
+    }
+
+    /// Open or create a state. Delete existing data if `is_stale` returns `true` for its format
+    /// version.
+    fn open<C: AsRef<[usize]>, K: IntoIterator<Item = C>>(
+        name: String,
+        table: Option<Relation>,
+        unique_keys: K,
+        params: &PersistenceParameters,
+        persistence_type: PersistenceType,
+        table_status_tx: Option<UnboundedSender<(Relation, TableStatus)>>,
+        is_stale: &dyn Fn(u8) -> bool,
     ) -> Result<Self> {
         let mut params = params.clone();
 
@@ -1900,6 +1946,7 @@ impl PersistentState {
             &params,
             persistence_type,
             table_status_tx.clone(),
+            is_stale,
         ) {
             Ok(mut ps) => {
                 ps._tmpdir = tmpdir;
@@ -1922,11 +1969,13 @@ impl PersistentState {
                     &params,
                     persistence_type,
                     table_status_tx,
+                    is_stale,
                 )
             }
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn new_inner(
         name: SqlIdentifier,
         table: Option<Relation>,
@@ -1935,6 +1984,7 @@ impl PersistentState {
         params: &PersistenceParameters,
         persistence_type: PersistenceType,
         table_status_tx: Option<UnboundedSender<(Relation, TableStatus)>>,
+        is_stale: &dyn Fn(u8) -> bool,
     ) -> Result<Self> {
         let default_options = base_options(params);
         // We use a column family for each index, and one for metadata.
@@ -1950,7 +2000,7 @@ impl PersistentState {
             .and_then(|db| get_meta(&db).ok());
 
         if let Some(meta) = &meta {
-            if meta.persistent_state_version != PERSISTENT_STATE_VERSION {
+            if is_stale(meta.persistent_state_version) {
                 return Err(Error::PersistentStateVersionMismatch {
                     path,
                     persisted_version: meta.persistent_state_version,
@@ -2002,7 +2052,7 @@ impl PersistentState {
             }
         };
 
-        let meta = increment_epoch(&db)?;
+        let meta = update_meta_on_open(&db)?;
         let indices = meta.get_indices(&unique_keys);
 
         // --- Crash recovery: clean up any interrupted online index build ---
@@ -3097,6 +3147,7 @@ mod tests {
 
     use readyset_decimal::Decimal;
 
+    use super::format_version::{is_affected, Affected};
     use super::*;
 
     // Verify new serialize_key produces identical bytes to the old implementation
@@ -3756,6 +3807,7 @@ mod tests {
             &params,
             PersistenceType::BaseTable,
             None,
+            &|stored| stored != PERSISTENT_STATE_VERSION,
         )
         .expect_err("new_inner should fail on version mismatch");
         match &err {
@@ -3786,6 +3838,75 @@ mod tests {
         )
         .expect("auto-recovery should succeed after version mismatch");
         drop(recovered);
+    }
+
+    /// Store a row at version `stored` and reopen the state with the given column types and
+    /// changelog. Return whether the row was kept.
+    fn keeps_data_on_upgrade(stored: u8, column_types: &[DfType], changelog: &[Affected]) -> bool {
+        let (_dir, name) = get_tmp_path();
+        let params = PersistenceParameters {
+            mode: DurabilityMode::Permanent,
+            ..Default::default()
+        };
+        let open = || {
+            PersistentState::open(
+                name.clone(),
+                None,
+                Some(&[0]),
+                &params,
+                PersistenceType::BaseTable,
+                None,
+                &|stored| is_affected(changelog, stored, column_types),
+            )
+            .unwrap()
+        };
+        let offset = ReplicationOffset::Postgres(PostgresPosition {
+            commit_lsn: 1.into(),
+            lsn: 1.into(),
+        });
+
+        let mut state = open();
+        let row: Vec<DfValue> = vec![10.into(), "Cat".into()];
+        state
+            .process_records(&mut vec![row.clone()].into(), None, Some(offset.clone()))
+            .unwrap();
+        let mut meta = get_meta(state.db.db()).unwrap();
+        meta.persistent_state_version = stored;
+        state.db.db().save_meta(&meta);
+        drop(state);
+
+        let state = open();
+        assert_eq!(
+            get_meta(state.db.db()).unwrap().persistent_state_version,
+            PERSISTENT_STATE_VERSION
+        );
+        let kept = match state.lookup(&[0], &PointKey::Single(10.into())) {
+            LookupResult::Some(rows) if rows.is_empty() => false,
+            LookupResult::Some(rows) => {
+                assert_eq!(rows, vec![row].into());
+                true
+            }
+            LookupResult::Missing => unreachable!(),
+        };
+        // The replicator snapshots a table only if it has no offset.
+        assert_eq!(state.replication_offset(), kept.then_some(&offset));
+        kept
+    }
+
+    #[test]
+    fn version_upgrade_deletes_only_affected_tables() {
+        const VERSION: u8 = 5;
+        let mut changelog = [Affected::AllTables; VERSION as usize];
+        changelog[usize::from(VERSION) - 1] = Affected::Types(DfType::is_any_json);
+        let keeps = |stored, ty| keeps_data_on_upgrade(stored, &[DfType::Int, ty], &changelog);
+
+        assert!(keeps(VERSION - 1, DfType::DEFAULT_TEXT));
+        assert!(!keeps(VERSION - 1, DfType::Json));
+        assert!(!keeps(VERSION - 1, DfType::Array(Box::new(DfType::Json))));
+        assert!(keeps(VERSION, DfType::Json));
+        // This upgrade includes `VERSION - 1`, which affects all tables.
+        assert!(!keeps(VERSION - 2, DfType::DEFAULT_TEXT));
+        assert!(!keeps(VERSION + 1, DfType::DEFAULT_TEXT));
     }
 
     #[test]
