@@ -5505,6 +5505,7 @@ mod test {
             None,
             Relation::from("t"),
             vec![],
+            vec![],
             PersistenceParameters::default(),
             sender,
             table_status_tx,
