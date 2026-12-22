@@ -24,7 +24,8 @@ use std::time::Instant;
 use common::{IndexPair, Tag};
 use dataflow::domain::replay_paths::ReplayPath;
 use dataflow::node::{self, Column};
-use dataflow::payload::{packets::Evict, Eviction};
+use dataflow::payload::packets::{Evict, RemoveEgressTx};
+use dataflow::payload::Eviction;
 use dataflow::prelude::{ChannelCoordinator, DomainIndex, DomainNodes, Graph, NodeIndex};
 use dataflow::{
     BaseTableState, DomainBuilder, DomainConfig, DomainRequest, DurabilityMode, NodeMap, Packet,
@@ -32,7 +33,7 @@ use dataflow::{
 };
 use failpoint_macros::set_failpoint;
 use futures::stream::{self, FuturesUnordered, StreamExt, TryStreamExt};
-use futures::{FutureExt, TryFutureExt, TryStream};
+use futures::{FutureExt, SinkExt, TryFutureExt, TryStream};
 use metrics::{counter, gauge, histogram};
 use petgraph::visit::{Bfs, IntoNodeReferences};
 use petgraph::Direction;
@@ -1969,6 +1970,38 @@ impl DfState {
             .collect()
     }
 
+    /// Tell the live domains that feed `orphaned` to stop sending to them. Otherwise, the live
+    /// domains copy every write for a dead domain, and write barriers that reach it time out.
+    ///
+    /// Send a packet and not a request, because a request waits until the domain is idle. Barriers
+    /// use the same queue, so later barriers see the change.
+    async fn disconnect_orphaned_domains(&self, orphaned: &HashSet<DomainIndex>) {
+        for nodes in orphaned.iter().filter_map(|di| self.domain_nodes.get(di)) {
+            for (_, &ingress_node) in nodes {
+                for sender in self
+                    .ingredients
+                    .neighbors_directed(ingress_node, petgraph::Direction::Incoming)
+                {
+                    let egress = &self.ingredients[sender];
+                    if !egress.is_egress() || orphaned.contains(&egress.domain()) {
+                        continue;
+                    }
+                    let packet = Packet::RemoveEgressTx(RemoveEgressTx {
+                        egress_node: egress.local_addr(),
+                        ingress_node,
+                    });
+                    let sent = match self.channel_coordinator.connect_to(&egress.domain()) {
+                        Ok(mut tx) => tx.send(packet).await.map_err(Into::into),
+                        Err(error) => Err(error),
+                    };
+                    if let Err(error) = sent {
+                        warn!(%error, domain = %egress.domain(), "Failed to disconnect domain");
+                    }
+                }
+            }
+        }
+    }
+
     /// Kill the runtime threads of any orphaned domains and purge their bookkeeping from the
     /// controller (`self.domains`, `self.domain_nodes`, `self.domain_node_index_pairs`,
     /// [`ChannelCoordinator`], and [`Materializations`] entries) and flag any non-dropped
@@ -1995,6 +2028,8 @@ impl DfState {
             .filter_map(|di| self.domains.get(di))
             .flat_map(|dh| dh.assignments().map(|(addr, _)| addr))
             .collect();
+
+        self.disconnect_orphaned_domains(&orphaned).await;
 
         if let Err(e) = self.kill_domains(orphaned.iter().copied()).await {
             warn!(

@@ -12149,6 +12149,87 @@ async fn write_barrier_waits_for_caches() {
     shutdown_tx.shutdown().await;
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn write_barrier_completes_after_dropping_a_cache() {
+    let (mut g, shutdown_tx) = start_simple_unsharded("write_barrier_after_drop").await;
+    // These caches have no operators, so the table sends writes directly to their readers.
+    let by_id = "CREATE CACHE cars_by_id FROM SELECT * FROM cars WHERE id = $1";
+    let by_brand = "CREATE CACHE cars_by_brand FROM SELECT * FROM cars WHERE brand = $1";
+    let sql = vec![
+        "CREATE TABLE cars (id int, brand int, PRIMARY KEY(id))",
+        by_id,
+    ];
+    eventually! {
+        g.extend_recipe(ChangeList::from_strings(sql.clone(), Dialect::DEFAULT_POSTGRESQL).unwrap())
+            .await
+            .is_ok()
+    };
+    g.extend_recipe(ChangeList::from_strings(vec![by_brand], Dialect::DEFAULT_POSTGRESQL).unwrap())
+        .await
+        .unwrap();
+
+    let mut cars = g.table("cars").await.unwrap();
+    let mut written = 0;
+    let mut write = async |g: &mut crate::Handle| {
+        written += 1;
+        cars.insert(vec![written.into(), 7.into()]).await.unwrap();
+        g.write_barrier(vec!["cars".into()]).await.unwrap();
+        written
+    };
+    write(&mut g).await;
+
+    // The first read fills the cache entry, so only the last write arrives through dataflow.
+    g.remove_query(&"cars_by_id".into()).await.unwrap();
+    for _ in 0..2 {
+        let ids: Vec<_> = (1..=write(&mut g).await).map(|id| vec![id]).collect();
+        assert_eq!(
+            read_sorted(&mut g, "cars_by_brand", &[7], &["id"]).await,
+            ids
+        );
+    }
+
+    g.remove_query(&"cars_by_brand".into()).await.unwrap();
+    write(&mut g).await;
+    g.extend_recipe(ChangeList::from_strings(vec![by_id], Dialect::DEFAULT_POSTGRESQL).unwrap())
+        .await
+        .unwrap();
+    let last = write(&mut g).await;
+    let rows = read_sorted(&mut g, "cars_by_id", &[last], &["id"]).await;
+    assert_eq!(rows, [[last]]);
+
+    shutdown_tx.shutdown().await;
+}
+
+#[cfg(feature = "failure_injection")]
+#[tokio::test(flavor = "multi_thread")]
+async fn drop_cache_does_not_wait_for_a_busy_table() {
+    use readyset_util::failpoints::HANDLE_PACKET;
+
+    let (mut g, shutdown_tx) = start_simple_unsharded("drop_cache_busy_table").await;
+    let sql = vec![
+        "CREATE TABLE cars (id int, PRIMARY KEY(id))",
+        "CREATE CACHE cars_by_id FROM SELECT * FROM cars WHERE id = $1",
+    ];
+    eventually! {
+        g.extend_recipe(ChangeList::from_strings(sql.clone(), Dialect::DEFAULT_POSTGRESQL).unwrap())
+            .await
+            .is_ok()
+    };
+
+    let mut cars = g.table("cars").await.unwrap();
+    fail::cfg(HANDLE_PACKET, "1*sleep(3000)->off").unwrap();
+    let write = tokio::spawn(async move { cars.insert(vec![1.into()]).await });
+    // Give the write time to reach the table first.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    g.remove_query(&"cars_by_id".into()).await.unwrap();
+    assert!(!write.is_finished());
+
+    write.await.unwrap().unwrap();
+    g.write_barrier(vec!["cars".into()]).await.unwrap();
+    shutdown_tx.shutdown().await;
+}
+
 /// A write barrier waits without holding the Leader, so a request that needs the Leader to itself
 /// runs while one waits.
 #[cfg(feature = "failure_injection")]

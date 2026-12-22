@@ -3132,6 +3132,13 @@ impl Domain {
                 self.handle_request_eviction(executor, pkt)?;
             }
             Packet::WriteBarrier(pkt) => self.handle_write_barrier(executor, pkt)?,
+            Packet::RemoveEgressTx(pkt) => {
+                // A later request can drop the egress node before this packet arrives.
+                let mut node = Self::get_node(&self.nodes, pkt.egress_node)?;
+                if let Some(egress) = node.as_mut().and_then(|n| n.as_mut_egress()) {
+                    egress.remove_tx(pkt.ingress_node);
+                }
+            }
         }
 
         Ok(())

@@ -531,6 +531,15 @@ pub mod packets {
         pub barrier: Option<BarrierCredit>,
     }
 
+    /// Tell an egress node to stop sending to an ingress node.
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct RemoveEgressTx {
+        /// The local index of the egress node
+        pub egress_node: LocalNodeIndex,
+        /// The global index of the ingress node
+        pub ingress_node: NodeIndex,
+    }
+
     #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
     pub struct Timestamp {
         pub link: Option<Link>,
@@ -626,6 +635,9 @@ pub enum Packet {
     /// Follows the updates of a node downstream. Once its credit is returned, every domain below
     /// the node has applied the updates sent before it.
     WriteBarrier(WriteBarrier),
+
+    /// Tell an egress node to stop sending to an ingress node.
+    RemoveEgressTx(RemoveEgressTx),
 
     /// A packet used solely to drive the event loop forward.
     Spin,
@@ -725,6 +737,7 @@ impl fmt::Display for Packet {
             Packet::RequestEvictionFromReader(_) => write!(f, "RequestEvictionFromReader"),
             Packet::RequestEviction(_) => write!(f, "RequestEviction"),
             Packet::WriteBarrier(_) => write!(f, "WriteBarrier"),
+            Packet::RemoveEgressTx(_) => write!(f, "RemoveEgressTx"),
         }
     }
 }
@@ -757,6 +770,7 @@ impl fmt::Debug for Packet {
             Packet::RequestEvictionFromReader(_) => write!(f, "RequestEvictionFromReader"),
             Packet::RequestEviction(_) => write!(f, "RequestEviction"),
             Packet::WriteBarrier(x) => write!(f, "WriteBarrier(node={})", x.node),
+            Packet::RemoveEgressTx(x) => write!(f, "RemoveEgressTx(node={})", x.egress_node),
         }
     }
 }

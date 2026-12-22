@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 
 use metrics::counter;
-use readyset_errors::{ReadySetResult, internal_err, invariant};
+use readyset_errors::{ReadySetResult, internal_err};
 use serde::{Deserialize, Serialize};
 use serde_with::serde_as;
 
@@ -84,6 +84,13 @@ impl Egress {
         self.txs.insert(tx.key(), tx);
     }
 
+    /// Stop sending to the ingress `node`. Keep its replay tags, because a replay that is already
+    /// running can still reach this egress, and a replay with an unknown tag is an error.
+    pub fn remove_tx(&mut self, node: NodeIndex) {
+        self.txs.retain(|key, _| key.node != node);
+        self.packet_filter.remove(node);
+    }
+
     pub fn add_for_filtering(&mut self, target: NodeIndex) {
         self.packet_filter.add_for_filtering(target);
     }
@@ -104,6 +111,8 @@ impl Egress {
         }
     }
 
+    /// Send `message` to the nodes that this egress feeds. Always consume the message, even if
+    /// there are no such nodes.
     pub fn process(
         &mut self,
         message: &mut Option<Packet>,
@@ -118,8 +127,7 @@ impl Egress {
         } = self;
 
         // send any queued updates to all external children
-        invariant!(!txs.is_empty());
-        let txn = txs.len() - 1;
+        let ntxs = txs.len();
 
         // we need to find the ingress node following this egress according to the path
         // with replay.tag, and then forward this message only on the channel corresponding
@@ -136,7 +144,7 @@ impl Egress {
             .transpose()?;
 
         for (txi, ref mut tx) in txs.values_mut().enumerate() {
-            let mut take = txi == txn;
+            let mut take = txi + 1 == ntxs;
             if let Some(replay_to) = replay_to.as_ref() {
                 if *replay_to == tx.node {
                     take = true;
@@ -173,6 +181,46 @@ impl Egress {
                 break;
             }
         }
+        *message = None;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::payload::Eviction;
+
+    fn send(egress: &mut Egress, tag: u32) -> Vec<DomainIndex> {
+        let mut message = Some(Packet::Evict(Evict {
+            req: Eviction::Keys {
+                link: Link::new(LocalNodeIndex::make(0), LocalNodeIndex::make(0)),
+                tag: Tag::new(tag),
+                keys: vec![],
+            },
+            barrier: None,
+        }));
+        let mut out = Outboxes::new();
+        egress.process(&mut message, None, 0, &mut out).unwrap();
+        assert_eq!(message, None);
+        out.take_messages().into_iter().map(|(d, _)| d).collect()
+    }
+
+    #[test]
+    fn removed_tx_receives_nothing() {
+        let (kept, removed) = (NodeIndex::new(1), NodeIndex::new(2));
+        let mut egress = Egress::default();
+        for node in [kept, removed] {
+            let domain = DomainIndex::new(node.index());
+            egress.add_tx(EgressTx::new(node, LocalNodeIndex::make(0), domain, 0));
+            egress.add_tag(Tag::new(node.index() as u32), node);
+        }
+
+        egress.remove_tx(removed);
+        assert_eq!(send(&mut egress, 1), [DomainIndex::new(1)]);
+        assert_eq!(send(&mut egress, 2), []);
+
+        egress.remove_tx(kept);
+        assert_eq!(send(&mut egress, 1), []);
     }
 }
