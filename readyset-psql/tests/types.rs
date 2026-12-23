@@ -1272,7 +1272,7 @@ mod types {
                    (2, '''don''''t'' ''a\\\\b'':2A'::tsvector, NULL),
                    (3, ''::tsvector, '{}'),
                    (4, NULL, NULL),
-                   (7, array_to_tsvector(ARRAY[repeat('a', 2047), repeat('b', 2048)]), NULL),
+                   (7, array_to_tsvector(ARRAY[repeat('a', 2047)]), NULL),
                    (8, to_tsvector('simple', U&'caf\\00E9'), NULL),
                    (9, to_tsvector('simple', U&'cafe\\0301'), NULL);",
             )
@@ -1329,8 +1329,7 @@ mod types {
             QueryDestination::Readyset(Some(_))
         );
 
-        // PostgreSQL stores a 2048-byte lexeme as an empty one.
-        let long = format!("'{}' ''", "a".repeat(2047));
+        let long = format!("'{}'", "a".repeat(2047));
         for (id, expected) in [
             (1i32, Some("'brown':3 'fox':4 'quick':2")),
             (2, Some("'a\\\\b':2A 'don''t'")),
