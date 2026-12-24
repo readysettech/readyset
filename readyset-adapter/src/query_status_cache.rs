@@ -940,6 +940,11 @@ impl QueryStatusCache {
         q.with_status(self, |s| s.cloned())
     }
 
+    /// Return the transaction cache policy of the query with `id`, if the query is in the cache.
+    pub fn trx_cache_policy(&self, id: &QueryId) -> Option<TrxCachePolicy> {
+        self.id_to_status.get(id).map(|s| s.trx_cache_policy)
+    }
+
     /// Updates the transition time in the execution info for the given query.
     pub fn update_transition_time<Q>(&self, q: &Q, transition: &std::time::Instant)
     where

@@ -145,7 +145,12 @@ impl ViewsSynchronizer {
         self.report_metrics().await;
         let (queries, hashes): (Vec<_>, Vec<_>) = self
             .query_status_cache
-            .queries_with_statuses(&[MigrationState::Supported, MigrationState::Pending])
+            .queries_with_statuses(&[
+                MigrationState::Supported,
+                MigrationState::Pending,
+                // A read can find a restored cache before its transaction cache policy is known.
+                MigrationState::Successful(CacheType::Deep),
+            ])
             .into_iter()
             .filter_map(|(q, _)| {
                 q.into_parsed().and_then(|p| {

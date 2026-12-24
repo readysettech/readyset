@@ -6,6 +6,8 @@ use std::assert_matches;
 
 use mysql_async::Row;
 use mysql_async::prelude::Queryable;
+use readyset_adapter::backend::MigrationMode;
+use readyset_adapter::query_status_cache::MigrationStyle;
 use readyset_client::consensus::{AuthorityControl, CacheDDLRequest};
 use readyset_client_metrics::QueryDestination;
 use readyset_client_test_helpers::mysql_helpers::{self, MySQLAdapter, last_query_info};
@@ -257,6 +259,103 @@ async fn a_cache_on_a_dropped_table_leaves_the_others_restored() {
     }, then_assert: |names| {
         assert_eq!(names, ["first", "last"]);
     });
+
+    shutdown_tx.shutdown().await;
+}
+
+/// Execute `query` as a prepared statement and return where it was served from.
+async fn exec_destination(
+    conn: &mut mysql_async::Conn,
+    query: &str,
+    param: i32,
+) -> QueryDestination {
+    let _: Option<i32> = conn.exec_first(query, (param,)).await.unwrap();
+    last_query_info(conn).await.destination
+}
+
+/// A cache keeps its `UNTIL WRITE` or `ALWAYS` policy across a restart.
+#[tokio::test(flavor = "multi_thread")]
+#[tags(serial)]
+#[upstream(mysql, modern)]
+async fn transaction_policy_survives_restart() {
+    readyset_tracing::init_test_logging();
+    let db_name = derive_test_name();
+    mysql_helpers::recreate_database(&db_name).await;
+
+    let upstream_opts = mysql_helpers::upstream_config().db_name(Some(&db_name));
+    let mut upstream_conn = mysql_async::Conn::new(upstream_opts).await.unwrap();
+    upstream_conn
+        .query_drop("CREATE TABLE t (id INT PRIMARY KEY, val INT)")
+        .await
+        .unwrap();
+    upstream_conn
+        .query_drop("INSERT INTO t VALUES (1, 10), (2, 20)")
+        .await
+        .unwrap();
+
+    let (rs_opts, handle, shutdown_tx) = TestBuilder::default()
+        .recreate_database(false)
+        .replicate_db(&db_name)
+        .migration_mode(MigrationMode::OutOfBand)
+        .migration_style(MigrationStyle::Explicit)
+        .fallback(true)
+        .build::<MySQLAdapter>()
+        .await;
+    let mut rs_conn = mysql_async::Conn::new(rs_opts).await.unwrap();
+    eventually!(run_test: {
+        readyset_status(&mut rs_conn).await
+    }, then_assert: |status| {
+        assert_eq!(status, "Online");
+    });
+
+    let until_write = "SELECT val FROM t WHERE id = ?";
+    let always = "SELECT id FROM t WHERE val = ?";
+    for (policy, query) in [("UNTIL WRITE", until_write), ("ALWAYS", always)] {
+        rs_conn
+            .query_drop(format!("CREATE CACHE {policy} FROM {query}"))
+            .await
+            .unwrap();
+    }
+    drop(rs_conn);
+
+    let (rs_opts, _handle, shutdown_tx) = shutdown_tx.restart(handle).await;
+    let mut rs_conn = mysql_async::Conn::new(rs_opts).await.unwrap();
+    eventually! {
+        let caches: Vec<Row> = rs_conn.query("SHOW CACHES").await.unwrap();
+        caches.len() == 2
+    }
+
+    // A prepare outside a transaction finds the restored cache before its policy is loaded.
+    for (query, param) in [(until_write, 1), (always, 20)] {
+        eventually!(run_test: {
+            exec_destination(&mut rs_conn, query, param).await
+        }, then_assert: |destination| {
+            assert_matches!(destination, QueryDestination::Readyset(_));
+        });
+    }
+
+    rs_conn.query_drop("BEGIN").await.unwrap();
+    for (query, param) in [(until_write, 1), (always, 20)] {
+        eventually!(run_test: {
+            exec_destination(&mut rs_conn, query, param).await
+        }, then_assert: |destination| {
+            assert_matches!(destination, QueryDestination::Readyset(_));
+        });
+    }
+
+    rs_conn
+        .query_drop("UPDATE t SET val = 11 WHERE id = 1")
+        .await
+        .unwrap();
+    assert_eq!(
+        exec_destination(&mut rs_conn, until_write, 1).await,
+        QueryDestination::Upstream
+    );
+    assert_matches!(
+        exec_destination(&mut rs_conn, always, 20).await,
+        QueryDestination::Readyset(_)
+    );
+    rs_conn.query_drop("ROLLBACK").await.unwrap();
 
     shutdown_tx.shutdown().await;
 }

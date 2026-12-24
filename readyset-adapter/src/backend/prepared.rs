@@ -127,10 +127,9 @@ where
     prep: PrepareResult<DB>,
     /// The current ReadySet migration state
     migration_state: MigrationState,
-    /// The transaction cache policy for the cached query, captured at prepare time. See
-    /// [`TrxCachePolicy`].
-    /// This is imperfect, but leans on performance over correctness. It requires a user to
-    /// re-prepare queries if they decide to change the policy.
+    /// The transaction cache policy for the cached query. See [`TrxCachePolicy`].
+    /// A deep statement reads it again from the query status cache on each execute. A shallow
+    /// statement keeps the policy from prepare time.
     trx_cache_policy: TrxCachePolicy,
     /// Holds information about if executes have been succeeding, or failing, along with a state
     /// transition timestamp. None if prepared statement has never been executed.
@@ -1604,6 +1603,13 @@ where
         {
             true
         } else {
+            // The policy of a cache can be loaded or changed after the prepare.
+            if cached_statement.shallow.is_none()
+                && let Some(id) = cached_statement.query_id
+                && let Some(policy) = self.state.query_status_cache.trx_cache_policy(&id)
+            {
+                cached_statement.trx_cache_policy = policy;
+            }
             let policy = cached_statement.trx_cache_policy;
             // Per-execute ACL gate: a statement prepared before a revocation sees the new
             // verdict here. Checked ahead of the ALWAYS pin, which it overrides.
