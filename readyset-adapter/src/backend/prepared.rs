@@ -1368,6 +1368,7 @@ where
                     ReadKind::Prepared,
                 )?;
                 let statement = view_request.statement.clone();
+                cached_entry.query_id = Some(QueryId::from(&view_request));
                 cached_entry.view_request = Some(view_request);
                 noria
                     .prepare_select(statement, params, false, rewrite_context)
@@ -1442,7 +1443,6 @@ where
             event.query.clone_from(&cached_statement.parsed_query);
             event.catalog = self.connectors.noria.upstream_database().cloned();
         }
-        event.query_id = cached_statement.query_id;
 
         // Stamp the session's `last_write_at` before dispatching, so that the routing
         // rule for `TrxCachePolicy::UntilWrite` kicks in for subsequent reads in this
@@ -1575,6 +1575,7 @@ where
                 }
             }
         }
+        event.query_id = cached_statement.query_id;
 
         // The values this execute carries choose the cache keeping its literals inline, so it is
         // matched here; the statement's own plan stands for an execute matching none.

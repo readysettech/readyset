@@ -205,7 +205,9 @@ async fn test_topk_dual_lookup_prepared() {
     assert_last_target_was(&mut rs_conn, QueryDestination::Upstream).await;
 
     rs_conn
-        .query_drop("CREATE CACHE parameterized_cache FROM SELECT * FROM test ORDER BY x LIMIT ?")
+        .query_drop(
+            "CREATE CACHE ALWAYS parameterized_cache FROM SELECT * FROM test ORDER BY x LIMIT ?",
+        )
         .await
         .unwrap();
 
@@ -217,6 +219,13 @@ async fn test_topk_dual_lookup_prepared() {
         assert_eq!(rows, vec![(1, 1), (2, 2)]);
         assert_eq!(destination, served);
     });
+
+    // The statement has the policy of the cache it now reads from.
+    rs_conn.query_drop("BEGIN").await.unwrap();
+    let rows: Vec<(i32, i32)> = rs_conn.exec(read, ()).await.unwrap();
+    assert_eq!(rows, vec![(1, 1), (2, 2)]);
+    assert_last_target_was(&mut rs_conn, served.clone()).await;
+    rs_conn.query_drop("ROLLBACK").await.unwrap();
 
     // Prepared once the cache exists, a statement reaches it from its first execute.
     let rows: Vec<(i32, i32)> = rs_conn
