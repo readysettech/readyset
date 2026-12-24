@@ -22,11 +22,19 @@ steps:
   # it must have a "depends_on: build-image" set.  Putting "depends_on" on these steps won't do the
   # trick and may in fact interfere with correct buildkite step scheduling.
 
-  - label: ':rust: Check rustfmt'
-    key: check-rustfmt
+  - label: ':rust: :clippy: Lint (rustfmt, Cargo.lock, cargo-deny, clippy)'
+    key: lint
     commands:
       - '[ -d public ] && cd public'
-      - "cargo fmt -- --check"
+      - >-
+        .buildkite/run-checks.sh
+        'rustfmt=cargo fmt -- --check'
+        'Cargo.lock=cargo update --workspace --locked'
+        'cargo-deny=cargo deny --locked check bans licenses sources'
+        'cargo-about=cargo about generate --locked -c about.toml -m readyset/Cargo.toml -o /dev/null about.hbs'
+        'clippy=cargo clippy --locked --workspace --all-targets --all-features -- -D warnings'
+        'check (no default features)=cargo check --locked --workspace --all-targets --no-default-features'
+        'advisories?=cargo deny --locked check advisories'
     plugins:
       - docker#${DOCKER_PLUGIN_VERSION}:
           image: '305232526136.dkr.ecr.us-east-2.amazonaws.com/readyset-build:${BUILDKITE_COMMIT}'
@@ -40,55 +48,9 @@ steps:
       - ecr#${ECR_PLUGIN_VERSION}:
           login: true
           retries: 3
-    agents: { queue: c7g-xlarge }
-    retry: *retry_on_agent_kill
-
-  - label: ':rust: :lock: Check Cargo.lock'
-    key: check-cargo-lock
-    commands:
-      - '[ -d public ] && cd public'
-      - cargo update --workspace --locked
-    plugins:
-      - docker#${DOCKER_PLUGIN_VERSION}:
-          image: '305232526136.dkr.ecr.us-east-2.amazonaws.com/readyset-build:${BUILDKITE_COMMIT}'
-      - ecr#${ECR_PLUGIN_VERSION}:
-          login: true
-          retries: 3
-    agents: { queue: c7g-xlarge }
-    retry: *retry_on_agent_kill
-
-  - label: ':rust: :lock: Check cargo-deny'
-    key: check-deny
-    command: |
-      [ -d public ] && cd public
-      export RUST_BACKTRACE=full
-      hard_fail=0
-      soft_fail=0
-      cargo deny --locked check bans licenses sources  || hard_fail=1
-      cargo about generate --locked -c about.toml -m readyset/Cargo.toml \
-        -o /dev/null about.hbs || hard_fail=1
-      cargo deny --locked check advisories             || soft_fail=1
-
-      if [ $$hard_fail -eq 1 ]; then
-        exit 1  # Hard fail for bans/licenses/sources
-      elif [ $$soft_fail -eq 1 ]; then
-        exit 3  # Soft fail for advisories only
-      else
-        exit 0
-      fi
-    plugins:
-      - docker#${DOCKER_PLUGIN_VERSION}:
-          image: '305232526136.dkr.ecr.us-east-2.amazonaws.com/readyset-build:${BUILDKITE_COMMIT}'
-          environment:
-            - SCCACHE_BUCKET=readysettech-build-sccache-us-east-2
-            - SCCACHE_REGION=us-east-2
-            - CARGO_INCREMENTAL=0
-            - RUST_BACKTRACE=full
-      - ecr#${ECR_PLUGIN_VERSION}:
-          login: true
-          retries: 3
     agents: { queue: c7g-2xlarge }
     retry: *retry_on_agent_kill
+    # Exit 3 means only the advisories check failed.
     soft_fail:
       - exit_status: 3
     notify:
@@ -98,29 +60,6 @@ steps:
         if: |
           step.outcome == "soft_failed" &&
           build.branch == "refs/heads/main"
-
-  - label: ':clippy: Check clippy'
-    key: check-clippy
-    commands:
-      - '[ -d public ] && cd public'
-      - export RUST_BACKTRACE=full
-      - cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
-      - cargo check --locked --workspace --all-targets --no-default-features
-    plugins:
-      - docker#${DOCKER_PLUGIN_VERSION}:
-          image: '305232526136.dkr.ecr.us-east-2.amazonaws.com/readyset-build:${BUILDKITE_COMMIT}'
-          volumes:
-            - 'target:/workdir/target'
-          environment:
-            - SCCACHE_BUCKET=readysettech-build-sccache-us-east-2
-            - SCCACHE_REGION=us-east-2
-            - CARGO_INCREMENTAL=0
-            - RUST_BACKTRACE=full
-      - ecr#${ECR_PLUGIN_VERSION}:
-          login: true
-          retries: 3
-    agents: { queue: c7g-2xlarge }
-    retry: *retry_on_agent_kill
 
   # No need to run tests for both architectures on Gerrit CL builds.
   - group: ":rust: Run tests"
