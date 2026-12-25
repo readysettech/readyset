@@ -31,7 +31,6 @@ use readyset_sql_parsing::ParsingPreset;
 use readyset_util::failpoints;
 use replication_offset::mysql::MySqlPosition;
 use replication_offset::{GtidSet, ReplicationOffset, ReplicationOffsets};
-use serde_json::Value;
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::task::JoinHandle;
 use tracing::{debug, error, info, info_span, warn};
@@ -94,7 +93,10 @@ pub async fn load_table_list<Q: Queryable>(
     kind: TableKind,
     db: &str,
 ) -> mysql::Result<Vec<String>> {
-    let query = format!("show full tables in `{db}` where Table_Type={kind}");
+    let query = format!(
+        "show full tables in {} where Table_Type={kind}",
+        readyset_sql::Dialect::MySQL.quote_identifier(db)
+    );
     let tables_entries: Vec<(String, String)> = q.query_map(query, std::convert::identity).await?;
     Ok(tables_entries.into_iter().map(|(name, _)| name).collect())
 }
@@ -129,7 +131,12 @@ pub async fn create_for_table<Q: Queryable>(
     table_name: &str,
     kind: TableKind,
 ) -> mysql::Result<String> {
-    let query = format!("show create {} `{db}`.`{table_name}`", kind.kind());
+    let query = format!(
+        "show create {} {}.{}",
+        kind.kind(),
+        readyset_sql::Dialect::MySQL.quote_identifier(db),
+        readyset_sql::Dialect::MySQL.quote_identifier(table_name)
+    );
     match kind {
         TableKind::View => {
             // For SHOW CREATE VIEW the format is the name of the view, the create DDL,
@@ -213,10 +220,7 @@ impl MySqlReplicator<'_> {
                     .into_iter()
                     .map(|(schema, name)| {
                         Change::AddNonReplicatedRelation(NonReplicatedRelation {
-                            name: Relation {
-                                schema: Some(schema.into()),
-                                name: name.into(),
-                            },
+                            name: Relation::new(Some(schema.into()), name.into()),
                             reason: NotReplicatedReason::Configuration,
                         })
                     })
@@ -227,7 +231,13 @@ impl MySqlReplicator<'_> {
 
         let all_tables_formatted = replicated_tables
             .iter()
-            .map(|(db, tbl)| format!("`{db}`.`{tbl}`"))
+            .map(|(db, tbl)| {
+                format!(
+                    "{}.{}",
+                    readyset_sql::Dialect::MySQL.quote_identifier(db),
+                    readyset_sql::Dialect::MySQL.quote_identifier(tbl)
+                )
+            })
             .collect::<Vec<_>>();
 
         for tables in all_tables_formatted.chunks(20) {
@@ -275,10 +285,7 @@ impl MySqlReplicator<'_> {
                     noria
                         .extend_recipe_no_leader_ready(ChangeList::from_change(
                             Change::AddNonReplicatedRelation(NonReplicatedRelation {
-                                name: Relation {
-                                    schema: Some(db.into()),
-                                    name: table.into(),
-                                },
+                                name: Relation::new(Some(db.into()), table.into()),
                                 reason: NotReplicatedReason::from_string(&error.to_string()),
                             }),
                             Dialect::DEFAULT_MYSQL,
@@ -327,10 +334,7 @@ impl MySqlReplicator<'_> {
                     noria
                         .extend_recipe_no_leader_ready(ChangeList::from_change(
                             Change::AddNonReplicatedRelation(NonReplicatedRelation {
-                                name: Relation {
-                                    schema: Some(db.into()),
-                                    name: view.into(),
-                                },
+                                name: Relation::new(Some(db.into()), view.into()),
                                 reason: NotReplicatedReason::from_string(&error.to_string()),
                             }),
                             Dialect::DEFAULT_MYSQL,
@@ -347,7 +351,7 @@ impl MySqlReplicator<'_> {
         let schema_offset = self.current_replication_offset().await?;
 
         noria
-            .set_schema_replication_offset(Some(&schema_offset))
+            .set_schema_replication_offset(None, Some(&schema_offset))
             .await?;
 
         let table_list = replicated_tables
@@ -357,10 +361,7 @@ impl MySqlReplicator<'_> {
                 self.table_filter
                     .should_be_processed(schema.as_str(), table.as_str())
             })
-            .map(|(schema, name)| Relation {
-                schema: Some(schema.into()),
-                name: name.into(),
-            })
+            .map(|(schema, name)| Relation::new(Some(schema.into()), name.into()))
             .collect::<Vec<_>>();
         Ok((tx, table_list))
     }
@@ -740,7 +741,7 @@ impl MySqlReplicator<'_> {
             .map_err(log_err)?;
 
         // Replication offsets could change following a schema update, so get a new list
-        let replication_offsets = noria.replication_offsets().await?;
+        let replication_offsets = noria.replication_offsets(None).await?;
 
         self.dump_tables(
             noria,
@@ -802,6 +803,41 @@ impl MySqlReplicator<'_> {
         }))
     }
 
+    /// Marks `table`, whose snapshot could not start, as not replicated, so queries against it go to
+    /// the upstream while the other tables are snapshotted.
+    async fn drop_failed_table(
+        &mut self,
+        noria: &mut readyset_client::ReadySetHandle,
+        table: Relation,
+        error: ReadySetError,
+    ) -> ReadySetResult<()> {
+        error!(
+            table = %table.display(readyset_sql::Dialect::MySQL),
+            %error,
+            "Could not start table snapshot, table will not be replicated"
+        );
+        noria
+            .extend_recipe_no_leader_ready(ChangeList::from_changes(
+                vec![
+                    Change::Drop {
+                        name: table.clone(),
+                        if_exists: true,
+                    },
+                    Change::AddNonReplicatedRelation(NonReplicatedRelation {
+                        name: table.clone(),
+                        reason: NotReplicatedReason::from_string(&error.to_string()),
+                    }),
+                ],
+                Dialect::DEFAULT_MYSQL,
+            ))
+            .await?;
+        if let Some(schema) = &table.schema {
+            self.table_filter
+                .deny_replication(schema.as_str(), table.name.as_str());
+        }
+        Ok(())
+    }
+
     /// Copy all base tables into noria
     async fn dump_tables(
         &mut self,
@@ -824,10 +860,13 @@ impl MySqlReplicator<'_> {
                     "Replication offset already exists for table, skipping snapshot"
                 );
             } else {
-                replication_tasks.push(
-                    self.dumper_task_for_table(noria, table, snapshot_report_interval_secs)
-                        .await?,
-                );
+                match self
+                    .dumper_task_for_table(noria, table.clone(), snapshot_report_interval_secs)
+                    .await
+                {
+                    Ok(task) => replication_tasks.push(task),
+                    Err(error) => self.drop_failed_table(noria, table, error).await?,
+                }
             }
 
             if replication_tasks.len() == max_parallel_snapshot_tables {
@@ -871,10 +910,13 @@ impl MySqlReplicator<'_> {
                         error = %err,
                         "Replication failed, retrying"
                     );
-                    replication_tasks.push(
-                        self.dumper_task_for_table(noria, table, snapshot_report_interval_secs)
-                            .await?,
-                    );
+                    match self
+                        .dumper_task_for_table(noria, table.clone(), snapshot_report_interval_secs)
+                        .await
+                    {
+                        Ok(task) => replication_tasks.push(task),
+                        Err(error) => self.drop_failed_table(noria, table, error).await?,
+                    }
                 }
             }
 
@@ -887,10 +929,13 @@ impl MySqlReplicator<'_> {
                         "Replication offset already exists for table, skipping snapshot"
                     );
                 } else {
-                    replication_tasks.push(
-                        self.dumper_task_for_table(noria, table, snapshot_report_interval_secs)
-                            .await?,
-                    );
+                    match self
+                        .dumper_task_for_table(noria, table.clone(), snapshot_report_interval_secs)
+                        .await
+                    {
+                        Ok(task) => replication_tasks.push(task),
+                        Err(error) => self.drop_failed_table(noria, table, error).await?,
+                    }
                 }
             }
         }
@@ -944,10 +989,7 @@ impl MySqlReplicator<'_> {
         let current_tables = noria.tables().await?;
         let snapshot_tables_set: HashSet<Relation> = snapshot_tables
             .iter()
-            .map(|(schema, name)| Relation {
-                schema: Some(schema.clone().into()),
-                name: name.clone().into(),
-            })
+            .map(|(schema, name)| Relation::new(Some(schema.clone().into()), name.clone().into()))
             .collect();
 
         for table in current_tables.keys() {
@@ -1108,12 +1150,12 @@ fn mysql_value_to_noria_value(
             },
             ColumnType::MYSQL_TYPE_JSON => {
                 let df_val = match val {
+                    // Upstream renders JSON columns canonically, so its bytes are already the
+                    // representation we want to store.
                     mysql_common::value::Value::Bytes(b) => {
                         let s = str::from_utf8(&b)
-                            .map_err(|e| internal_err!("Failed to parse JSON value: {e}"))?;
-                        let json: Value = serde_json::from_str(s)
-                            .map_err(|e| internal_err!("Failed to parse JSON value: {e}"))?;
-                        DfValue::from(json)
+                            .map_err(|e| internal_err!("Invalid UTF-8 in JSON value: {e}"))?;
+                        DfValue::from(s)
                     }
                     mysql_common::value::Value::NULL => DfValue::None,
                     _ => {

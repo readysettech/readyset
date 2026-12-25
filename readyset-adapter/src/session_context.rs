@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use crate::shallow_key::SessionInputValue;
 use parking_lot::RwLock;
-use readyset_rls::SessionInputType;
+use readyset_rls::{InputSource, SessionInput, SessionInputType};
 use readyset_sql::ast::{
     Literal, PostgresParameterScope, PostgresParameterValue, PostgresParameterValueInner,
     SetPostgresParameter, SetPostgresParameterValue, SetStatement, SqlIdentifier,
@@ -68,9 +68,10 @@ struct SessionInner {
     /// not clear it, since it re-establishes only the GUCs it names.
     trx_untrusted: bool,
     /// Session-scoped trust gap: a `SET SESSION AUTHORIZATION` (an identity change we cannot mirror)
-    /// or a malformed `set_config(...)` batch with any session-scoped or unresolvable call. Survives
-    /// transaction end and a clean `set_config(...)` batch, so it clears only at `DISCARD ALL` /
-    /// `RESET ALL`. While either flag is set `rls_input_values` returns `None`, routing off-cache.
+    /// or a malformed `set_config(...)` batch with any session-scoped or unresolvable call. It
+    /// survives transaction end, a clean `set_config(...)` batch and `RESET ALL`, so it clears only
+    /// at `DISCARD ALL`. While either flag is set `rls_input_values` returns `None`, routing
+    /// off-cache.
     session_untrusted: bool,
     /// Login-time snapshot of the connection role's default GUCs (`ALTER ROLE ... SET`). Postgres
     /// applies these at login keyed on the login role and freezes them, so this is captured once and
@@ -91,7 +92,7 @@ pub enum SetSessionEffect {
     /// Nothing role-affecting happened; the GUC update (if any) is already applied.
     None,
     /// `SET ROLE` (or `SET LOCAL ROLE`). The caller must look up `bypass_rls` for `role` and call
-    /// [`SessionContext::set_effective_role`].
+    /// [`SessionContext::set_effective_role_scoped`].
     RoleSet {
         role: SqlIdentifier,
         scope: Option<PostgresParameterScope>,
@@ -184,8 +185,9 @@ impl SessionContext {
     }
 
     /// Mark a session-scoped trust gap: a `SET SESSION AUTHORIZATION`, or a malformed
-    /// `set_config(...)` batch with any session-scoped or unresolvable call. Survives transaction
-    /// end and a clean `set_config(...)` batch, so it clears only at `DISCARD ALL` / `RESET ALL`.
+    /// `set_config(...)` batch with any session-scoped or unresolvable call. The gap survives
+    /// transaction end, a clean `set_config(...)` batch and `RESET ALL`, so it clears only at
+    /// `DISCARD ALL`.
     pub fn mark_session_untrusted(&self) {
         self.inner.write().session_untrusted = true;
     }
@@ -194,6 +196,16 @@ impl SessionContext {
     pub fn is_untrusted(&self) -> bool {
         let inner = self.inner.read();
         inner.trx_untrusted || inner.session_untrusted
+    }
+
+    /// `true` when the session-scoped trust gap is set.
+    pub fn is_session_untrusted(&self) -> bool {
+        self.inner.read().session_untrusted
+    }
+
+    /// Return the names of the session-scope GUCs this context holds.
+    pub fn setting_names(&self) -> Vec<String> {
+        self.inner.read().session_gucs.keys().cloned().collect()
     }
 
     /// The identity the cache ACL judges this session by: the effective role (the login user, or
@@ -207,12 +219,14 @@ impl SessionContext {
         Some(inner.effective_role.clone())
     }
 
-    /// Set a session-scope GUC.
+    /// Set a session-scope GUC. Like a `SET` after a `SET LOCAL`, it replaces a transaction-local
+    /// value.
     pub fn set_session_guc(&self, name: impl Into<String>, value: impl Into<String>) {
         let name = name.into();
         let value = value.into();
         let mut inner = self.inner.write();
         update_jwt_claims_if_needed(&mut inner, &name, Some(&value));
+        inner.trx_local_gucs.remove(&name);
         inner.session_gucs.insert(name, value);
     }
 
@@ -234,7 +248,17 @@ impl SessionContext {
         inner.trx_local_gucs.remove(name);
     }
 
-    /// Clear all session and transaction-local GUC state. Used for `DISCARD ALL` and `RESET ALL`.
+    /// Clear all session and transaction-local GUC state for `RESET ALL`, which keeps the role,
+    /// the session authorization and the trust flags.
+    pub fn reset_all(&self) {
+        let mut inner = self.inner.write();
+        inner.session_gucs.clear();
+        inner.trx_local_gucs.clear();
+        inner.jwt_claims = None;
+    }
+
+    /// Clear all session and transaction-local GUC state for `DISCARD ALL`, and return the role
+    /// and session user to the startup user.
     pub fn discard_all(&self) {
         let mut inner = self.inner.write();
         inner.session_gucs.clear();
@@ -401,47 +425,24 @@ impl SessionContext {
         self.set_session_authorization(role, bypass);
     }
 
-    /// If `set` is `SET [LOCAL] ROLE <role>` for a concrete role, return the role and whether the
-    /// change is transaction-local. This is the one `SET` form whose mirroring must wait for
-    /// upstream to accept it: role membership is an authorization boundary, so a rejected
-    /// `SET ROLE` must not advance `effective_role`. `RESET ROLE` / `SET ROLE DEFAULT`, GUC sets,
-    /// and `SET SESSION AUTHORIZATION` return `None` -- the first two are applied eagerly by
-    /// [`Self::apply_set_statement`] (they cannot be rejected as an authorization decision) and the
-    /// last has its own post-acceptance mirror.
-    pub fn pending_set_role(set: &SetStatement) -> Option<(SqlIdentifier, bool)> {
-        let SetStatement::PostgresParameter(SetPostgresParameter { scope, name, value }) = set
-        else {
-            return None;
-        };
-        if !name.as_str().eq_ignore_ascii_case("role") {
-            return None;
-        }
-        match value {
-            SetPostgresParameterValue::Value(v) => {
-                let role = identifier_value(v)?;
-                Some((role, matches!(scope, Some(PostgresParameterScope::Local))))
-            }
-            SetPostgresParameterValue::Default => None,
-        }
-    }
-
     /// Resolve this session's values for a cache's keyed input set, or `None` when the session
     /// cannot be keyed safely (untrusted mirror) and the lookup must route off-cache. The registry
     /// generation is not part of the result -- the coordinator stamps it per lookup.
-    pub fn rls_input_values(
-        &self,
-        inputs: &[SessionInputType],
-    ) -> Option<Arc<[SessionInputValue]>> {
+    pub fn rls_input_values(&self, inputs: &[SessionInput]) -> Option<Arc<[SessionInputValue]>> {
         // Read role + bypass + trust under the same lock as the projection so a concurrent SET ROLE
         // or failed set_config batch never produces a mismatched tuple. Either trust gap routes
-        // off-cache (None); a bypass session collapses to the canonical shared bypass marker.
+        // off-cache (None). A bypass session skips policies, so it keys only on the inputs read
+        // outside them, and collapses to the canonical shared bypass marker when there are none.
         let inner = self.inner.read();
         if inner.trx_untrusted || inner.session_untrusted {
             None
-        } else if inner.bypass_rls {
-            Some(Arc::from(vec![SessionInputValue::Bypass]))
+        } else if !inner.bypass_rls {
+            Some(Arc::from(compute_input_values(&inner, inputs.iter())))
+        } else if inputs.iter().any(|i| i.source == InputSource::View) {
+            let view = inputs.iter().filter(|i| i.source == InputSource::View);
+            Some(Arc::from(compute_input_values(&inner, view)))
         } else {
-            Some(Arc::from(compute_input_values(&inner, inputs)))
+            Some(Arc::from(vec![SessionInputValue::Bypass]))
         }
     }
 
@@ -479,18 +480,20 @@ fn update_jwt_claims_if_needed(inner: &mut SessionInner, name: &str, value: Opti
 }
 
 /// Project the per-session state into the values a scoped cache keys on. The caller already holds
-/// the inner read guard so role, bypass, and GUC values are mutually consistent. Every non-bypass
-/// scoped key folds in the effective role and session user regardless of what the policy reads.
-fn compute_input_values(
+/// the inner read guard so role, bypass, and GUC values are mutually consistent. Every keyed
+/// partition folds in the effective role and session user regardless of what the cache reads.
+fn compute_input_values<'a>(
     inner: &SessionInner,
-    inputs: &[SessionInputType],
+    inputs: impl Iterator<Item = &'a SessionInput>,
 ) -> Vec<SessionInputValue> {
-    let mut out = Vec::with_capacity(inputs.len() + 2);
-    out.push(SessionInputValue::Role(inner.effective_role.clone()));
-    out.push(SessionInputValue::SessionUser(inner.session_user.clone()));
-    for input in inputs {
-        let value = resolve_input_value(inner, input).map(String::into_boxed_str);
-        out.push(SessionInputValue::Rls(input.clone(), value));
+    let mut out = vec![
+        SessionInputValue::Role(inner.effective_role.clone()),
+        SessionInputValue::SessionUser(inner.session_user.clone()),
+    ];
+    // `Role` adds nothing beyond the identity above.
+    for input in inputs.filter(|i| i.kind != SessionInputType::Role) {
+        let value = resolve_input_value(inner, &input.kind).map(String::into_boxed_str);
+        out.push(SessionInputValue::Rls(input.kind.clone(), value));
     }
     out
 }
@@ -534,6 +537,7 @@ fn resolve_input_value(inner: &SessionInner, input: &SessionInputType) -> Option
             }
             lookup_guc(inner, name)
         }
+        _ => None,
     }
 }
 
@@ -642,18 +646,55 @@ mod tests {
         SessionContext::new(SqlIdentifier::from("authenticator"))
     }
 
-    fn guc(name: &str) -> Arc<[SessionInputType]> {
-        Arc::from(vec![SessionInputType::guc(name)])
+    fn guc(name: &str) -> Arc<[SessionInput]> {
+        Arc::from(vec![SessionInput::policy(SessionInputType::guc(name))])
     }
 
-    fn claim(segments: &[&str]) -> Arc<[SessionInputType]> {
-        Arc::from(vec![SessionInputType::jwt_claim(segments)])
+    fn claim(segments: &[&str]) -> Arc<[SessionInput]> {
+        Arc::from(vec![SessionInput::policy(SessionInputType::jwt_claim(
+            segments,
+        ))])
     }
 
     /// Unwrap a keyed (non-bypass, trusted) partition for a session and
     /// input set.
-    fn part(s: &SessionContext, g: &Arc<[SessionInputType]>) -> Arc<[SessionInputValue]> {
+    fn part(s: &SessionContext, g: &Arc<[SessionInput]>) -> Arc<[SessionInputValue]> {
         s.rls_input_values(g).expect("session should be keyable")
+    }
+
+    /// A cache reading the role keys bypass sessions by role instead of collapsing them onto the
+    /// shared bypass marker.
+    #[test]
+    fn role_input_keeps_bypass_sessions_apart() {
+        let role = Arc::from(vec![SessionInput::view(SessionInputType::Role)]);
+        let a = ctx();
+        let b = ctx();
+        a.set_effective_role(SqlIdentifier::from("postgres"), true);
+        b.set_effective_role(SqlIdentifier::from("service_role"), true);
+        assert_ne!(part(&a, &role), part(&b, &role));
+        assert_eq!(
+            &*part(&a, &guc("request.method")),
+            &[SessionInputValue::Bypass]
+        );
+    }
+
+    /// A bypass session skips policies but still evaluates a view's own reads, so it keys on the
+    /// inputs read outside a policy and ignores the ones only a policy reads.
+    #[test]
+    fn bypass_session_keys_on_inputs_read_outside_a_policy() {
+        let inputs: Arc<[SessionInput]> = Arc::from(vec![
+            SessionInput::view(SessionInputType::jwt_claim(&["sub"])),
+            SessionInput::policy(SessionInputType::jwt_claim(&["tenant"])),
+        ]);
+        let a = ctx();
+        let b = ctx();
+        a.set_effective_role(SqlIdentifier::from("service_role"), true);
+        b.set_effective_role(SqlIdentifier::from("service_role"), true);
+        a.set_trx_local_guc("request.jwt.claims", r#"{"sub":"alice","tenant":"t1"}"#);
+        b.set_trx_local_guc("request.jwt.claims", r#"{"sub":"bob","tenant":"t1"}"#);
+        assert_ne!(part(&a, &inputs), part(&b, &inputs));
+        b.set_trx_local_guc("request.jwt.claims", r#"{"sub":"alice","tenant":"t2"}"#);
+        assert_eq!(part(&a, &inputs), part(&b, &inputs));
     }
 
     #[test]
@@ -880,14 +921,15 @@ mod tests {
         assert!(s.rls_input_values(&g).is_some());
     }
 
-    /// A session-scoped trust gap (`SET SESSION AUTHORIZATION`) survives both
-    /// transaction end and a clean batch; only `DISCARD ALL` / `RESET ALL`
-    /// (modeled by `discard_all`) clears it.
+    /// A session-scoped trust gap (`SET SESSION AUTHORIZATION`) survives transaction end, a clean
+    /// batch and `RESET ALL`, and only `DISCARD ALL` clears it.
     #[test]
     fn session_scoped_untrust_clears_only_on_discard_all() {
         let s = ctx();
         s.mark_session_untrusted();
         s.on_trx_end();
+        assert!(s.is_untrusted());
+        s.reset_all();
         assert!(s.is_untrusted());
         s.discard_all();
         assert!(!s.is_untrusted());
@@ -1024,11 +1066,35 @@ mod tests {
     }
 
     #[test]
+    fn reset_all_keeps_role_and_clears_gucs() {
+        let s = ctx();
+        s.set_session_guc("a", "1");
+        s.set_trx_local_guc("b", "2");
+        s.set_effective_role(SqlIdentifier::from("authenticated"), false);
+        s.reset_all();
+
+        assert_eq!(s.effective_role().as_str(), "authenticated");
+        assert!(!s.has_session_gucs());
+        assert!(!s.has_trx_local_gucs());
+    }
+
+    #[test]
     fn trx_local_gucs_cleared_on_trx_end() {
         let s = ctx();
         s.set_trx_local_guc("a", "1");
         s.on_trx_end();
         assert!(!s.has_trx_local_gucs());
+    }
+
+    #[test]
+    fn session_guc_replaces_trx_local_guc() {
+        let g = guc("app.tenant_id");
+        let s = ctx();
+        s.set_trx_local_guc("app.tenant_id", "acme");
+        s.set_session_guc("app.tenant_id", "globex");
+        let expected = ctx();
+        expected.set_session_guc("app.tenant_id", "globex");
+        assert_eq!(part(&s, &g), part(&expected, &g));
     }
 
     /// A transaction-local role (SET LOCAL ROLE / set_config with

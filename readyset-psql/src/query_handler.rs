@@ -514,6 +514,34 @@ impl QueryHandler for PostgreSqlQueryHandler {
         }
     }
 
+    fn setting_reverted_by_rollback(stmt: &SetStatement) -> Option<String> {
+        match stmt {
+            SetStatement::PostgresParameter(SetPostgresParameter { name, .. }) => {
+                Some(name.to_ascii_lowercase())
+            }
+            SetStatement::SessionAuthorization(auth) if !auth.local => {
+                Some("session_authorization".to_owned())
+            }
+            _ => None,
+        }
+    }
+
+    fn setting_reverted_at_transaction_end(stmt: &SetStatement) -> Option<String> {
+        match stmt {
+            SetStatement::PostgresParameter(SetPostgresParameter { scope, name, .. })
+                if *scope == Some(PostgresParameterScope::Local)
+                    && name.eq_ignore_ascii_case("search_path") =>
+            {
+                Some("search_path".to_owned())
+            }
+            _ => None,
+        }
+    }
+
+    fn settings_reset_by_reset_all() -> &'static [&'static str] {
+        &["search_path"]
+    }
+
     fn session_defaults(raw: &BTreeMap<String, String>) -> BTreeMap<String, Literal> {
         raw.iter()
             .map(|(name, value)| (name.clone(), Literal::from(value.as_str())))
@@ -525,13 +553,14 @@ impl QueryHandler for PostgreSqlQueryHandler {
             Some(Literal::String(value)) => Some(value.as_str()),
             _ => None,
         };
-        // A SET of either variable to any other value is also unsupported. The DateStyle input
-        // order after the comma stays in the cache key.
+        // A SET of any of these variables to any other value is also unsupported. The DateStyle
+        // input order after the comma stays in the cache key.
         let iso_dates = |style: &str| {
             let output = style.split(',').next().unwrap_or_default();
             output.trim().eq_ignore_ascii_case("iso")
         };
         value("datestyle").is_some_and(|style| !iso_dates(style))
+            || value("intervalstyle").is_some_and(|style| !style.eq_ignore_ascii_case("postgres"))
             || value("standard_conforming_strings").is_some_and(|v| !v.eq_ignore_ascii_case("on"))
     }
 }
@@ -592,6 +621,17 @@ mod tests {
     fn reported_non_iso_datestyle_is_unsupported() {
         let vars = reported(&[("datestyle", "SQL, DMY")]);
         assert!(PostgreSqlQueryHandler::unsupported_session_vars(&vars));
+    }
+
+    #[test]
+    fn reported_non_postgres_intervalstyle_is_unsupported() {
+        for style in ["iso_8601", "sql_standard", "postgres_verbose"] {
+            let vars = reported(&[("intervalstyle", style)]);
+            assert!(
+                PostgreSqlQueryHandler::unsupported_session_vars(&vars),
+                "{style}"
+            );
+        }
     }
 
     #[test]

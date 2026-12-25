@@ -302,6 +302,8 @@ impl ConstraintRegistry {
             .filter(|(i, p)| {
                 !excluded.contains(i)
                     && filter.matches(&p.tags, p.min_depth)
+                    && (filter.only_patterns.is_empty()
+                        || filter.only_patterns.iter().any(|n| n == p.name))
                     && p.dialect_support.supports(dialect)
                     && filter
                         .dialect_support
@@ -319,37 +321,32 @@ impl ConstraintRegistry {
 
     /// Create a registry with all default patterns and rules.
     pub fn default_registry() -> Self {
+        Self::try_default_registry().expect("dante's default patterns are well formed")
+    }
+
+    /// [`Self::default_registry`], or the first default pattern that fails to register.
+    fn try_default_registry() -> Result<Self, PatternRegistrationError> {
         use crate::registry::*;
+        use readyset_sql::ast::SqlType;
 
         let mut reg = Self::new();
 
         // Basic patterns
-        reg.register(basic::single_table())
-            .expect("pattern is malformed");
-        reg.register(basic::single_parameter())
-            .expect("pattern is malformed");
-        reg.register(basic::project_literal())
-            .expect("pattern is malformed");
+        reg.register(basic::single_table())?;
+        reg.register(basic::single_parameter())?;
+        reg.register(basic::project_literal())?;
 
         // Example-pinned bait patterns (exercise the full example pipeline)
-        reg.register(examples::int_int_divide_bait())
-            .expect("pattern is malformed");
+        reg.register(examples::int_int_divide_bait())?;
 
         // Aggregate patterns
-        reg.register(aggregates::count())
-            .expect("pattern is malformed");
-        reg.register(aggregates::sum())
-            .expect("pattern is malformed");
-        reg.register(aggregates::avg())
-            .expect("pattern is malformed");
-        reg.register(aggregates::min_max())
-            .expect("pattern is malformed");
-        reg.register(aggregates::count_distinct())
-            .expect("pattern is malformed");
-        reg.register(aggregates::aggregate_with_group_by())
-            .expect("pattern is malformed");
-        reg.register(aggregates::having_clause())
-            .expect("pattern is malformed");
+        reg.register(aggregates::count())?;
+        reg.register(aggregates::sum())?;
+        reg.register(aggregates::avg())?;
+        reg.register(aggregates::min_max())?;
+        reg.register(aggregates::count_distinct())?;
+        reg.register(aggregates::aggregate_with_group_by())?;
+        reg.register(aggregates::having_clause())?;
         // Bare `group_concat()` and bare `array_agg()` yield
         // non-deterministic per-group ordering without an inner `ORDER BY`,
         // so they're skipped until `AggregateFn` carries an
@@ -359,297 +356,193 @@ impl ConstraintRegistry {
         // pattern still emits `MirNodeInner::Accumulator` so the
         // Antithesis `Create dataflow node::Accumulator` reachability
         // assertion fires on MySQL.
-        reg.register(aggregates::array_agg())
-            .expect("pattern is malformed");
-        reg.register(aggregates::group_concat_grouped())
-            .expect("pattern is malformed");
-        reg.register(aggregates::multi_aggregate())
-            .expect("pattern is malformed");
+        reg.register(aggregates::array_agg())?;
+        reg.register(aggregates::group_concat_grouped())?;
+        reg.register(aggregates::multi_aggregate())?;
         // Multi-aggregate without GROUP BY or parameters targets the
         // JoinAggregates empty group_by Antithesis assertion.
-        reg.register(aggregates::multi_aggregate_no_group_by())
-            .expect("pattern is malformed");
-        reg.register(aggregates::in_list_aggregate())
-            .expect("pattern is malformed");
+        reg.register(aggregates::multi_aggregate_no_group_by())?;
+        reg.register(aggregates::in_list_aggregate())?;
         // Max as a bare aggregate and as a post-lookup aggregate.
-        reg.register(aggregates::max())
-            .expect("pattern is malformed");
-        reg.register(aggregates::max_in_list())
-            .expect("pattern is malformed");
-        reg.register(aggregates::min_in_list())
-            .expect("pattern is malformed");
-        reg.register(aggregates::avg_in_list())
-            .expect("pattern is malformed");
-        reg.register(aggregates::count_in_list())
-            .expect("pattern is malformed");
+        reg.register(aggregates::max())?;
+        reg.register(aggregates::max_in_list())?;
+        reg.register(aggregates::min_in_list())?;
+        reg.register(aggregates::avg_in_list())?;
+        reg.register(aggregates::count_in_list())?;
         // JsonObjectAgg accumulation (Antithesis Accumulation: JsonObjectAgg) and
         // post-lookup (Post-lookup aggregate: JsonObjectAgg); GroupConcat
         // post-lookup (Post-lookup aggregate: GroupConcat). All MySQL-only.
-        reg.register(aggregates::json_object_agg_grouped())
-            .expect("pattern is malformed");
-        reg.register(aggregates::json_object_agg_in_list())
-            .expect("pattern is malformed");
-        reg.register(aggregates::group_concat_in_list())
-            .expect("pattern is malformed");
+        reg.register(aggregates::json_object_agg_grouped())?;
+        reg.register(aggregates::json_object_agg_in_list())?;
+        reg.register(aggregates::group_concat_in_list())?;
         // StringAgg accumulation (Antithesis Accumulation: StringAgg) and
         // post-lookup (Post-lookup aggregate: StringAgg). PostgreSQL-only.
-        reg.register(aggregates::string_agg_grouped())
-            .expect("pattern is malformed");
-        reg.register(aggregates::string_agg_in_list())
-            .expect("pattern is malformed");
+        reg.register(aggregates::string_agg_grouped())?;
+        reg.register(aggregates::string_agg_in_list())?;
         // CountStar post-lookup (Post-lookup aggregate::CountStar). Both dialects.
-        reg.register(aggregates::count_star_in_list())
-            .expect("pattern is malformed");
+        reg.register(aggregates::count_star_in_list())?;
         // ArrayAgg post-lookup (Post-lookup aggregate::ArrayAgg). PostgreSQL-only.
-        reg.register(aggregates::array_agg_in_list())
-            .expect("pattern is malformed");
+        reg.register(aggregates::array_agg_in_list())?;
         // array_to_string(ARRAY_AGG(col), ',') — scalar over aggregate. PostgreSQL-only.
-        reg.register(aggregates::array_to_string_agg())
-            .expect("pattern is malformed");
+        reg.register(aggregates::array_to_string_agg())?;
         // normalize_topk_with_aggregate: aggregate without GROUP BY + ORDER BY/LIMIT.
-        reg.register(aggregates::aggregate_no_group_by_with_topk())
-            .expect("pattern is malformed");
+        reg.register(aggregates::aggregate_no_group_by_with_topk())?;
 
         // Filter patterns
-        reg.register(filters::between())
-            .expect("pattern is malformed");
-        reg.register(filters::in_list())
-            .expect("pattern is malformed");
-        reg.register(filters::like()).expect("pattern is malformed");
-        reg.register(filters::is_null())
-            .expect("pattern is malformed");
-        reg.register(filters::compound_where())
-            .expect("pattern is malformed");
+        reg.register(filters::between())?;
+        reg.register(filters::in_list())?;
+        reg.register(filters::like())?;
+        reg.register(filters::is_null())?;
+        reg.register(filters::compound_where())?;
+        reg.register(filters::pg_overlong_key(
+            "pg_overlong_char_key",
+            SqlType::Char(Some(3)),
+        ))?;
+        reg.register(filters::pg_overlong_key(
+            "pg_overlong_varchar_key",
+            SqlType::VarChar(Some(3)),
+        ))?;
+        reg.register(filters::pg_char_text_compare())?;
 
         // Join patterns
-        reg.register(joins::inner_join())
-            .expect("pattern is malformed");
-        reg.register(joins::left_join())
-            .expect("pattern is malformed");
-        reg.register(joins::self_join())
-            .expect("pattern is malformed");
-        reg.register(joins::self_join_with_filter())
-            .expect("pattern is malformed");
-        reg.register(joins::self_join_same_column())
-            .expect("pattern is malformed");
-        reg.register(joins::cross_join())
-            .expect("pattern is malformed");
-        reg.register(joins::left_join_with_rhs_filter())
-            .expect("pattern is malformed");
-        reg.register(joins::straddled_inner_join_with_both_filters())
-            .expect("pattern is malformed");
-        reg.register(joins::values_join())
-            .expect("pattern is malformed");
-        reg.register(joins::inner_join_using())
-            .expect("pattern is malformed");
-        reg.register(joins::redundant_join_on_unique_key())
-            .expect("pattern is malformed");
+        reg.register(joins::inner_join())?;
+        reg.register(joins::pg_char_varchar_join("pg_char_varchar_join", Some(5)))?;
+        reg.register(joins::pg_char_varchar_join(
+            "pg_char_unbounded_varchar_join",
+            None,
+        ))?;
+        reg.register(joins::left_join())?;
+        reg.register(joins::self_join())?;
+        reg.register(joins::self_join_with_filter())?;
+        reg.register(joins::self_join_same_column())?;
+        reg.register(joins::cross_join())?;
+        reg.register(joins::left_join_with_rhs_filter())?;
+        reg.register(joins::straddled_inner_join_with_both_filters())?;
+        reg.register(joins::values_join())?;
+        reg.register(joins::inner_join_using())?;
+        reg.register(joins::redundant_join_on_unique_key())?;
         // lateral_join pass: LATERAL correlated subquery (PostgreSQL-only).
-        reg.register(joins::lateral_correlated_subquery())
-            .expect("pattern is malformed");
+        reg.register(joins::lateral_correlated_subquery())?;
 
         // Ordering patterns
-        reg.register(ordering::topk())
-            .expect("pattern is malformed");
-        reg.register(ordering::order_by())
-            .expect("pattern is malformed");
-        reg.register(ordering::paginate())
-            .expect("pattern is malformed");
-        reg.register(ordering::topk_unique_key_eq())
-            .expect("pattern is malformed");
+        reg.register(ordering::topk())?;
+        reg.register(ordering::order_by())?;
+        reg.register(ordering::paginate())?;
+        reg.register(ordering::paginate_whole_page())?;
+        reg.register(ordering::topk_unique_key_eq())?;
 
         // Subquery patterns
-        reg.register(subqueries::exists_subquery())
-            .expect("pattern is malformed");
-        reg.register(subqueries::in_subquery())
-            .expect("pattern is malformed");
-        reg.register(subqueries::scalar_subquery())
-            .expect("pattern is malformed");
-        reg.register(subqueries::join_subquery())
-            .expect("pattern is malformed");
-        reg.register(subqueries::not_in_subquery())
-            .expect("pattern is malformed");
+        reg.register(subqueries::exists_subquery())?;
+        reg.register(subqueries::in_subquery())?;
+        reg.register(subqueries::scalar_subquery())?;
+        reg.register(subqueries::join_subquery())?;
+        reg.register(subqueries::not_in_subquery())?;
 
         // CTE patterns
-        reg.register(ctes::simple_cte())
-            .expect("pattern is malformed");
-        reg.register(ctes::cte_with_join())
-            .expect("pattern is malformed");
-        reg.register(ctes::cte_with_param())
-            .expect("pattern is malformed");
+        reg.register(ctes::simple_cte())?;
+        reg.register(ctes::cte_with_join())?;
+        reg.register(ctes::cte_with_param())?;
 
         // Hoisting patterns (exercise HoistParametrizableFilters pass)
-        reg.register(hoisting::aggregated_join_subquery_eq_filter())
-            .expect("pattern is malformed");
-        reg.register(hoisting::aggregated_join_subquery_having_filter())
-            .expect("pattern is malformed");
-        reg.register(hoisting::having_to_where_promotion())
-            .expect("pattern is malformed");
-        reg.register(hoisting::from_subquery_filter())
-            .expect("pattern is malformed");
-        reg.register(hoisting::from_aggregated_subquery_join())
-            .expect("pattern is malformed");
+        reg.register(hoisting::aggregated_join_subquery_eq_filter())?;
+        reg.register(hoisting::aggregated_join_subquery_having_filter())?;
+        reg.register(hoisting::having_to_where_promotion())?;
+        reg.register(hoisting::from_subquery_filter())?;
+        reg.register(hoisting::from_aggregated_subquery_join())?;
 
         // Compound patterns
-        reg.register(compound::union_all_same_table())
-            .expect("pattern is malformed");
+        reg.register(compound::union_all_same_table())?;
         for class in [
             crate::constraint::TypeClass::Integer,
             crate::constraint::TypeClass::String,
             crate::constraint::TypeClass::DateTime,
         ] {
-            reg.register(compound::union_all_two_tables(class))
-                .expect("pattern is malformed");
+            reg.register(compound::union_all_two_tables(class))?;
         }
-        reg.register(compound::union_all_cross_type())
-            .expect("pattern is malformed");
+        reg.register(compound::union_all_cross_type())?;
 
         // Advanced patterns
-        reg.register(advanced::window_function())
-            .expect("pattern is malformed");
-        reg.register(advanced::window_rank())
-            .expect("pattern is malformed");
-        reg.register(advanced::window_dense_rank())
-            .expect("pattern is malformed");
-        reg.register(advanced::window_row_number_in_list())
-            .expect("pattern is malformed");
-        reg.register(advanced::window_rank_in_list())
-            .expect("pattern is malformed");
-        reg.register(advanced::window_dense_rank_in_list())
-            .expect("pattern is malformed");
-        reg.register(advanced::distinct())
-            .expect("pattern is malformed");
-        reg.register(advanced::multi_join())
-            .expect("pattern is malformed");
+        reg.register(advanced::window_function())?;
+        reg.register(advanced::window_rank())?;
+        reg.register(advanced::window_dense_rank())?;
+        reg.register(advanced::window_row_number_in_list())?;
+        reg.register(advanced::window_rank_in_list())?;
+        reg.register(advanced::window_dense_rank_in_list())?;
+        reg.register(advanced::distinct())?;
+        reg.register(advanced::multi_join())?;
 
         // Scalar function patterns
-        reg.register(functions::coalesce())
-            .expect("pattern is malformed");
-        reg.register(functions::ifnull())
-            .expect("pattern is malformed");
-        reg.register(functions::ifnull_datetime())
-            .expect("pattern is malformed");
-        reg.register(functions::concat())
-            .expect("pattern is malformed");
-        reg.register(functions::substring())
-            .expect("pattern is malformed");
-        reg.register(functions::round())
-            .expect("pattern is malformed");
-        reg.register(functions::length())
-            .expect("pattern is malformed");
-        reg.register(functions::month())
-            .expect("pattern is malformed");
-        reg.register(functions::dayofweek())
-            .expect("pattern is malformed");
-        reg.register(functions::greatest())
-            .expect("pattern is malformed");
-        reg.register(functions::concat_ws())
-            .expect("pattern is malformed");
-        reg.register(functions::least())
-            .expect("pattern is malformed");
-        reg.register(functions::ascii())
-            .expect("pattern is malformed");
-        reg.register(functions::split_part())
-            .expect("pattern is malformed");
-        reg.register(functions::date_trunc())
-            .expect("pattern is malformed");
-        reg.register(functions::upper())
-            .expect("pattern is malformed");
-        reg.register(functions::lower())
-            .expect("pattern is malformed");
-        reg.register(functions::upper_in_list())
-            .expect("pattern is malformed");
-        reg.register(functions::lower_in_list())
-            .expect("pattern is malformed");
-        reg.register(functions::substring_in_list())
-            .expect("pattern is malformed");
-        reg.register(functions::json_object())
-            .expect("pattern is malformed");
-        reg.register(functions::json_quote())
-            .expect("pattern is malformed");
-        reg.register(functions::json_overlaps())
-            .expect("pattern is malformed");
-        reg.register(functions::json_valid())
-            .expect("pattern is malformed");
-        reg.register(functions::json_depth())
-            .expect("pattern is malformed");
-        reg.register(functions::json_build_object())
-            .expect("pattern is malformed");
-        reg.register(functions::jsonb_build_object())
-            .expect("pattern is malformed");
-        reg.register(functions::json_strip_nulls())
-            .expect("pattern is malformed");
-        reg.register(functions::json_typeof())
-            .expect("pattern is malformed");
-        reg.register(functions::json_extract_path_text())
-            .expect("pattern is malformed");
-        reg.register(functions::date_format())
-            .expect("pattern is malformed");
-        reg.register(functions::timediff())
-            .expect("pattern is malformed");
-        reg.register(functions::addtime())
-            .expect("pattern is malformed");
-        reg.register(functions::convert_tz())
-            .expect("pattern is malformed");
-        reg.register(functions::hex())
-            .expect("pattern is malformed");
-        reg.register(functions::jsonb_strip_nulls())
-            .expect("pattern is malformed");
-        reg.register(functions::jsonb_pretty())
-            .expect("pattern is malformed");
-        reg.register(functions::jsonb_extract_path())
-            .expect("pattern is malformed");
-        reg.register(functions::jsonb_set())
-            .expect("pattern is malformed");
-        reg.register(functions::jsonb_set_lax())
-            .expect("pattern is malformed");
-        reg.register(functions::jsonb_insert())
-            .expect("pattern is malformed");
-        reg.register(functions::st_astext())
-            .expect("pattern is malformed");
-        reg.register(functions::st_asewkt())
-            .expect("pattern is malformed");
-        reg.register(functions::json_array_length())
-            .expect("pattern is malformed");
-        reg.register(functions::jsonb_array_length())
-            .expect("pattern is malformed");
+        reg.register(functions::coalesce())?;
+        reg.register(functions::ifnull())?;
+        reg.register(functions::ifnull_datetime())?;
+        reg.register(functions::concat())?;
+        reg.register(functions::substring())?;
+        reg.register(functions::round())?;
+        reg.register(functions::length())?;
+        reg.register(functions::month())?;
+        reg.register(functions::dayofweek())?;
+        reg.register(functions::greatest())?;
+        reg.register(functions::concat_ws())?;
+        reg.register(functions::least())?;
+        for pattern in functions::pg_int_bigint_extrema() {
+            reg.register(pattern)?;
+        }
+        reg.register(functions::ascii())?;
+        reg.register(functions::split_part())?;
+        reg.register(functions::date_trunc())?;
+        reg.register(functions::upper())?;
+        reg.register(functions::lower())?;
+        reg.register(functions::upper_in_list())?;
+        reg.register(functions::lower_in_list())?;
+        reg.register(functions::substring_in_list())?;
+        reg.register(functions::json_object())?;
+        reg.register(functions::json_quote())?;
+        reg.register(functions::json_overlaps())?;
+        reg.register(functions::json_valid())?;
+        reg.register(functions::json_depth())?;
+        reg.register(functions::json_build_object())?;
+        reg.register(functions::jsonb_build_object())?;
+        reg.register(functions::json_strip_nulls())?;
+        reg.register(functions::json_typeof())?;
+        reg.register(functions::json_extract_path_text())?;
+        reg.register(functions::date_format())?;
+        reg.register(functions::timediff())?;
+        reg.register(functions::addtime())?;
+        reg.register(functions::convert_tz())?;
+        reg.register(functions::hex())?;
+        reg.register(functions::jsonb_strip_nulls())?;
+        reg.register(functions::jsonb_pretty())?;
+        reg.register(functions::jsonb_extract_path())?;
+        reg.register(functions::jsonb_set())?;
+        reg.register(functions::jsonb_set_lax())?;
+        reg.register(functions::jsonb_insert())?;
+        reg.register(functions::st_astext())?;
+        reg.register(functions::st_asewkt())?;
+        reg.register(functions::json_array_length())?;
+        reg.register(functions::jsonb_array_length())?;
 
         // Expression-eval patterns (tagged `expr_eval`)
-        reg.register(expressions::binary_op_int_int_add())
-            .expect("pattern is malformed");
-        reg.register(expressions::binary_op_int_int_subtract())
-            .expect("pattern is malformed");
-        reg.register(expressions::binary_op_int_int_multiply())
-            .expect("pattern is malformed");
-        reg.register(expressions::binary_op_int_int_divide())
-            .expect("pattern is malformed");
-        reg.register(expressions::binary_op_int_int_modulo())
-            .expect("pattern is malformed");
-        reg.register(expressions::binary_op_signed_unsigned_modulo())
-            .expect("pattern is malformed");
-        reg.register(expressions::binary_op_float_double_add())
-            .expect("pattern is malformed");
-        reg.register(expressions::binary_op_float_double_subtract())
-            .expect("pattern is malformed");
-        reg.register(expressions::binary_op_float_double_multiply())
-            .expect("pattern is malformed");
-        reg.register(expressions::binary_op_float_double_divide())
-            .expect("pattern is malformed");
-        reg.register(expressions::cast_decimal_widen_to_narrow())
-            .expect("pattern is malformed");
-        reg.register(expressions::cast_decimal_to_bigint())
-            .expect("pattern is malformed");
-        reg.register(expressions::cast_float_to_double())
-            .expect("pattern is malformed");
-        reg.register(expressions::where_lookup_decimal_eq_int_div_int())
-            .expect("pattern is malformed");
+        reg.register(expressions::binary_op_int_int_add())?;
+        reg.register(expressions::binary_op_int_int_subtract())?;
+        reg.register(expressions::binary_op_int_int_multiply())?;
+        reg.register(expressions::binary_op_int_int_divide())?;
+        reg.register(expressions::binary_op_int_int_modulo())?;
+        reg.register(expressions::binary_op_signed_unsigned_modulo())?;
+        reg.register(expressions::binary_op_float_double_add())?;
+        reg.register(expressions::binary_op_float_double_subtract())?;
+        reg.register(expressions::binary_op_float_double_multiply())?;
+        reg.register(expressions::binary_op_float_double_divide())?;
+        reg.register(expressions::cast_decimal_widen_to_narrow())?;
+        reg.register(expressions::cast_decimal_to_bigint())?;
+        reg.register(expressions::cast_float_to_double())?;
+        reg.register(expressions::where_lookup_decimal_eq_int_div_int())?;
 
         // Default compatibility rules
         for rule in default_rules() {
             reg.add_rule(rule);
         }
 
-        reg
+        Ok(reg)
     }
 }
 
@@ -801,8 +694,9 @@ impl Generator {
             let full_name = composed_names.join("+");
 
             match resolver::try_resolve(&recipe, &mut self.state, entropy) {
-                Ok(output) => {
+                Ok(mut output) => {
                     let dialect = self.state.dialect();
+                    crate::recase::vary_mysql_identifier_case(&mut output.query, dialect, entropy);
                     return Ok(QueryOutput::from_resolver(output, full_name, dialect));
                 }
                 Err(e) => {
@@ -972,9 +866,14 @@ impl Generator {
                 entropy,
                 recipe.name,
             ) {
-                Ok(output) => {
+                Ok(mut output) => {
                     if output.ddl.is_empty() {
                         let dialect = self.state.dialect();
+                        crate::recase::vary_mysql_identifier_case(
+                            &mut output.query,
+                            dialect,
+                            entropy,
+                        );
                         return Ok(QueryOutput::from_resolver(output, pattern_name, dialect));
                     }
                     // Resolution produced DDL -- pattern needs new tables/columns.
@@ -1016,6 +915,10 @@ impl Generator {
         base: &Pattern,
         excluded_tags: &[&'static str],
     ) -> Vec<&'a Pattern> {
+        if base.tags.contains(&"no-compose") {
+            return Vec::new();
+        }
+
         // Geometric distribution: keep flipping until we get tails.
         // p=0.8 gives ~20% bare, ~16% depth-2, ~13% depth-3, and ~33%
         // depth-5+. Higher targets naturally saturate when the registry
@@ -1041,15 +944,17 @@ impl Generator {
         // to avoid re-picking the same pattern.
         let mut tried_indices: Vec<usize> = Vec::new();
 
+        // Honor the run's excluded tags for partners too: an excluded pattern must never appear,
+        // as a base OR a composed partner. Standalone patterns never compose either way.
+        // (required_tags is intentionally NOT applied -- partners stay diverse; dialect is
+        // enforced via the `dialect` arg below.)
+        let mut excluded_tags = excluded_tags.to_vec();
+        excluded_tags.push("no-compose");
+        let filter = SelectionFilter {
+            excluded_tags,
+            ..Default::default()
+        };
         while partners.len() < target {
-            // Honor the run's excluded tags for partners too: an excluded
-            // pattern must never appear, as a base OR a composed partner.
-            // (required_tags is intentionally NOT applied -- partners stay
-            // diverse; dialect is enforced via the `dialect` arg below.)
-            let filter = SelectionFilter {
-                excluded_tags: excluded_tags.to_vec(),
-                ..Default::default()
-            };
             let candidate = self.registry.pick_random_excluding(
                 entropy,
                 &filter,
@@ -1117,6 +1022,14 @@ mod tests {
         assert!(!reg.is_empty());
     }
 
+    /// Every default pattern registers; a malformed one is an error the registry returns, not a
+    /// panic at its own registration.
+    #[test]
+    fn every_default_pattern_registers() {
+        let reg = ConstraintRegistry::try_default_registry().expect("well-formed patterns");
+        assert_eq!(reg.len(), ConstraintRegistry::default_registry().len());
+    }
+
     #[test]
     fn default_registry_has_patterns() {
         let reg = ConstraintRegistry::default_registry();
@@ -1135,6 +1048,295 @@ mod tests {
         let tags = reg.all_tags();
         assert!(tags.contains("expr_eval"), "expected expr_eval in {tags:?}");
         assert!(!tags.contains("definitely_not_a_real_tag"));
+    }
+
+    #[test]
+    fn no_compose_patterns_neither_base_nor_partner_a_composition() {
+        let mut standalone = crate::registry::basic::single_table();
+        standalone.tags.push("no-compose");
+        let mut rng = SmallRng::seed_from_u64(42);
+        let mut entropy = Entropy::new(&mut rng);
+
+        let mut registry = ConstraintRegistry::new();
+        registry.patterns.push(standalone.clone());
+        let generator =
+            Generator::new_with_registry(Dialect::PostgreSQL, GeneratorConfig::default(), registry);
+        let plain = crate::registry::basic::single_table();
+        for _ in 0..12 {
+            assert!(
+                generator
+                    .pick_composition_partners(&mut entropy, &plain, &[])
+                    .is_empty()
+            );
+        }
+
+        let mut registry = ConstraintRegistry::new();
+        registry.patterns.push(plain);
+        let generator =
+            Generator::new_with_registry(Dialect::PostgreSQL, GeneratorConfig::default(), registry);
+        for _ in 0..12 {
+            assert!(
+                generator
+                    .pick_composition_partners(&mut entropy, &standalone, &[])
+                    .is_empty()
+            );
+        }
+    }
+
+    fn resolve_pg_type_reproducer(name: &str) -> ResolverOutput {
+        let registry = ConstraintRegistry::default_registry();
+        let pattern = registry
+            .patterns
+            .iter()
+            .find(|p| p.name == name)
+            .expect(name);
+        let focused = SelectionFilter {
+            required_tags: vec!["type_reproducer"],
+            ..Default::default()
+        };
+        let nightly = SelectionFilter {
+            excluded_tags: vec!["values", "exclude-nightly"],
+            ..Default::default()
+        };
+        assert!(focused.matches(&pattern.tags, pattern.min_depth));
+        assert!(!nightly.matches(&pattern.tags, pattern.min_depth));
+        assert_eq!(
+            pattern.dialect_support,
+            crate::constraint::DialectSupport::PostgresOnly
+        );
+        let config = GeneratorConfig {
+            reuse_preference: 0.0,
+            ..Default::default()
+        };
+        let mut state = GenerationState::new(Dialect::PostgreSQL, config);
+        let mut rng = SmallRng::seed_from_u64(42);
+        resolver::resolve(
+            &pattern.constraints,
+            &pattern.vars,
+            &mut state,
+            &mut Entropy::new(&mut rng),
+        )
+        .expect("type reproducer should resolve")
+    }
+
+    #[test]
+    fn postgres_char_comparisons_seed_padding_and_overlong_binds() {
+        use crate::constraint::ExampleValue::Literal;
+        use readyset_sql::ast::SqlType;
+
+        for (name, expected_key_type) in [
+            ("pg_overlong_char_key", SqlType::Char(Some(3))),
+            ("pg_overlong_varchar_key", SqlType::VarChar(Some(3))),
+        ] {
+            let output = resolve_pg_type_reproducer(name);
+            assert_eq!(output.params.len(), 1);
+            assert_eq!(output.params[0].sql_type, expected_key_type);
+            assert!(
+                output
+                    .query
+                    .display(Dialect::PostgreSQL)
+                    .to_string()
+                    .contains(" = $1)")
+            );
+            let [bait, control] = output.examples.as_slice() else {
+                panic!("{name}: expected two probes");
+            };
+            assert_eq!(bait.row_overrides[0].value, Literal("abc"));
+            assert_eq!(bait.param_overrides[0].placeholder_index, 0);
+            assert_eq!(bait.param_overrides[0].value, Literal("abcd"));
+            assert_eq!(control.param_overrides[0].value, Literal("abc"));
+        }
+
+        let output = resolve_pg_type_reproducer("pg_char_text_compare");
+        let sql = output.query.display(Dialect::PostgreSQL).to_string();
+        assert!(sql.contains(" WHERE (") && sql.contains(" = "), "{sql}");
+        let values: Vec<_> = output
+            .examples
+            .iter()
+            .map(|e| e.row_overrides.iter().map(|r| &r.value).collect::<Vec<_>>())
+            .collect();
+        assert_eq!(
+            values,
+            [
+                vec![&Literal("ab"), &Literal("ab")],
+                vec![&Literal("ab"), &Literal("ab ")]
+            ]
+        );
+        let DdlStep::CreateTable { schema, .. } = &output.ddl[0] else {
+            panic!("missing seed table");
+        };
+        let columns = &output.examples[0].row_overrides;
+        assert_eq!(
+            schema.columns[&columns[0].column].sql_type,
+            SqlType::Char(Some(3))
+        );
+        assert_eq!(schema.columns[&columns[1].column].sql_type, SqlType::Text);
+    }
+
+    #[test]
+    fn postgres_extrema_reproducers_seed_a_winning_bigint_outside_int() {
+        use crate::constraint::ExampleValue::Literal;
+        use readyset_sql::ast::SqlType;
+
+        for (name, function, bigint) in [
+            ("pg_greatest_int_bigint", "GREATEST", "5000000000"),
+            ("pg_least_int_bigint", "LEAST", "-5000000000"),
+        ] {
+            let output = resolve_pg_type_reproducer(name);
+            let sql = output.query.display(Dialect::PostgreSQL).to_string();
+            assert!(sql.contains(&format!("{function}(")), "{sql}");
+            let DdlStep::CreateTable { schema, .. } = &output.ddl[0] else {
+                panic!("missing seed table");
+            };
+            let [int_seed, bigint_seed] = output.examples[0].row_overrides.as_slice() else {
+                panic!("expected both operands to be seeded");
+            };
+            assert_eq!(
+                schema.columns[&int_seed.column].sql_type,
+                SqlType::Int(None)
+            );
+            assert_eq!(int_seed.value, Literal("1"));
+            assert_eq!(
+                schema.columns[&bigint_seed.column].sql_type,
+                SqlType::BigInt(None)
+            );
+            assert_eq!(bigint_seed.value, Literal(bigint));
+        }
+
+        let filter = SelectionFilter {
+            required_tags: vec!["type_reproducer"],
+            excluded_tags: vec!["spatial"],
+            ..Default::default()
+        };
+        let expected: std::collections::BTreeSet<_> = [
+            "pg_char_varchar_join",
+            "pg_char_unbounded_varchar_join",
+            "pg_overlong_char_key",
+            "pg_overlong_varchar_key",
+            "pg_char_text_compare",
+            "pg_greatest_int_bigint",
+            "pg_least_int_bigint",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        let mut rng = SmallRng::seed_from_u64(42);
+        let mut entropy = Entropy::new(&mut rng);
+        let mut reached = std::collections::BTreeSet::new();
+        for _ in 0..64 {
+            let config = GeneratorConfig {
+                readyset_compatible: true,
+                ..Default::default()
+            };
+            let mut generator = Generator::new(Dialect::PostgreSQL, config);
+            let out = generator
+                .generate_with_ddl_filtered(&mut entropy, &filter)
+                .expect("focused draw");
+            assert!(!out.pattern_name.contains('+'), "{}", out.pattern_name);
+            reached.insert(out.pattern_name);
+        }
+        assert_eq!(reached, expected);
+    }
+
+    #[test]
+    fn postgres_char_varchar_joins_draw_both_widths_and_project_both_keys() {
+        use crate::constraint::{DialectSupport, ExampleValue};
+        use readyset_sql::ast::SqlType;
+
+        let dialect = Dialect::PostgreSQL;
+        let registry = ConstraintRegistry::default_registry();
+        let focused = SelectionFilter {
+            required_tags: vec!["type_reproducer", "join"],
+            ..Default::default()
+        };
+        let nightly = SelectionFilter {
+            excluded_tags: vec!["values", "exclude-nightly"],
+            ..Default::default()
+        };
+        for (name, width) in [
+            ("pg_char_varchar_join", Some(5)),
+            ("pg_char_unbounded_varchar_join", None),
+        ] {
+            let pattern = registry
+                .patterns
+                .iter()
+                .find(|p| p.name == name)
+                .expect(name);
+            assert_eq!(pattern.dialect_support, DialectSupport::PostgresOnly);
+            assert!(focused.matches(&pattern.tags, pattern.min_depth));
+            assert!(!nightly.matches(&pattern.tags, pattern.min_depth));
+            let config = GeneratorConfig {
+                reuse_preference: 0.0,
+                ..Default::default()
+            };
+            let mut state = GenerationState::new(dialect, config);
+            let mut rng = SmallRng::seed_from_u64(42);
+            let out = resolver::resolve(
+                &pattern.constraints,
+                &pattern.vars,
+                &mut state,
+                &mut Entropy::new(&mut rng),
+            )
+            .expect("join should resolve");
+            let sql = out.query.display(dialect).to_string();
+            let (projection, _) = sql.split_once(" FROM ").expect("projection");
+            let (_, on) = sql.split_once(" ON (").expect("join condition");
+            let (left, right) = on
+                .trim_end_matches(')')
+                .split_once(" = ")
+                .expect("equality keys");
+            assert!(
+                projection.contains(left) && projection.contains(right),
+                "{sql}"
+            );
+            for (ty, lit) in [
+                (SqlType::Char(Some(5)), "dd"),
+                (SqlType::VarChar(width), "dd "),
+            ] {
+                assert!(
+                    out.examples
+                        .iter()
+                        .flat_map(|e| &e.row_overrides)
+                        .any(|row| {
+                            row.value == ExampleValue::Literal(lit)
+                                && out.ddl.iter().any(|step| {
+                                    matches!(
+                                        step,
+                                        DdlStep::CreateTable { name, schema }
+                                            if *name == row.table
+                                                && schema.columns[&row.column].sql_type == ty
+                                    )
+                                })
+                        }),
+                    "{name}: missing seeded {ty:?} value {lit:?}, {:?}, {:?}",
+                    out.examples,
+                    out.ddl,
+                );
+            }
+        }
+
+        let mut rng = SmallRng::seed_from_u64(42);
+        let mut entropy = Entropy::new(&mut rng);
+        let mut names = std::collections::BTreeSet::new();
+        for _ in 0..12 {
+            let mut generator = Generator::new(dialect, GeneratorConfig::default());
+            let output = generator
+                .generate_with_ddl_filtered(&mut entropy, &focused)
+                .expect("focused draw");
+            names.insert(
+                output
+                    .pattern_name
+                    .split('+')
+                    .next()
+                    .expect("base pattern")
+                    .to_owned(),
+            );
+        }
+        assert!(
+            names.contains("pg_char_varchar_join")
+                && names.contains("pg_char_unbounded_varchar_join"),
+            "{names:?}"
+        );
     }
 
     #[test]
@@ -1301,6 +1503,28 @@ mod tests {
     // and the taxonomy doc in
     // aidoc/projects/sql-generator-rewrite/design/tag-taxonomy.md.
     #[test]
+    fn pick_random_pins_the_primary_to_the_named_patterns() {
+        let reg = ConstraintRegistry::default_registry();
+        let mut rng = SmallRng::seed_from_u64(7);
+        let mut entropy = Entropy::new(&mut rng);
+        let filter = SelectionFilter {
+            only_patterns: vec!["inner_join_using".to_owned(), "cross_join".to_owned()],
+            ..Default::default()
+        };
+        let mut seen = std::collections::BTreeSet::new();
+        for _ in 0..100 {
+            let p = reg
+                .pick_random(&mut entropy, &filter, Dialect::MySQL)
+                .expect("a pinned pattern is registered");
+            seen.insert(p.name);
+        }
+        assert_eq!(
+            seen,
+            ["inner_join_using", "cross_join"].into_iter().collect()
+        );
+    }
+
+    #[test]
     fn tag_universe_is_pinned() {
         let reg = ConstraintRegistry::default_registry();
         let got = reg.all_tags();
@@ -1341,6 +1565,7 @@ mod tests {
             "mixed_type",
             "multi_aggregate",
             "multi_join",
+            "no-compose",
             "normalize_topk",
             "not_in",
             "numeric",
@@ -1360,6 +1585,7 @@ mod tests {
             "string",
             "subquery",
             "topk",
+            "type_reproducer",
             "union",
             "using",
             "values",
@@ -1694,6 +1920,76 @@ mod tests {
                 assert!(attempted.is_empty());
             }
             other => panic!("expected NoCompatiblePattern, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn identifier_case_varies_only_in_mysql_queries_with_ddl() {
+        check_generated_identifier_case(Generator::generate_with_ddl);
+    }
+
+    #[test]
+    fn identifier_case_varies_only_in_mysql_queries_for_existing_schema() {
+        check_generated_identifier_case(Generator::generate_for_existing_schema);
+    }
+
+    fn check_generated_identifier_case(
+        generate: fn(&mut Generator, &mut Entropy<'_>) -> Result<QueryOutput, GenerateError>,
+    ) {
+        use readyset_sql::analysis::visit::{self, Visitor};
+        use readyset_sql::ast::{Column, SelectSpecification, TableExpr};
+        use std::convert::Infallible;
+
+        #[derive(Default)]
+        struct RecasedNames {
+            column: bool,
+            alias: bool,
+        }
+
+        impl<'ast> Visitor<'ast> for RecasedNames {
+            type Error = Infallible;
+
+            fn visit_column(&mut self, column: &'ast Column) -> Result<(), Self::Error> {
+                self.column |= column.name.bytes().any(|b| b.is_ascii_uppercase());
+                Ok(())
+            }
+
+            fn visit_table_expr(&mut self, table: &'ast TableExpr) -> Result<(), Self::Error> {
+                if let Some(alias) = &table.alias {
+                    self.alias |= alias.bytes().any(|b| b.is_ascii_uppercase());
+                }
+                visit::walk_table_expr(self, table)
+            }
+        }
+
+        for dialect in [Dialect::PostgreSQL, Dialect::MySQL] {
+            let mut generator = Generator::new(dialect, GeneratorConfig::default());
+            let mut rng = SmallRng::seed_from_u64(3);
+            let mut entropy = Entropy::new(&mut rng);
+            for _ in 0..32 {
+                generator
+                    .generate_with_ddl(&mut entropy)
+                    .expect("seed schema");
+            }
+            let mut names = RecasedNames::default();
+            let mut generated = 0;
+            for output in (0..96).filter_map(|_| generate(&mut generator, &mut entropy).ok()) {
+                generated += 1;
+                match &output.query {
+                    SelectSpecification::Simple(stmt) => names.visit_select_statement(stmt),
+                    SelectSpecification::Compound(stmt) => {
+                        names.visit_compound_select_statement(stmt)
+                    }
+                }
+                .expect("infallible visitor");
+            }
+            assert!(generated > 0, "{dialect:?} generated no queries");
+            let expected = dialect == Dialect::MySQL;
+            assert_eq!(
+                (names.column, names.alias),
+                (expected, expected),
+                "{dialect:?} column and table alias case variation"
+            );
         }
     }
 
@@ -2219,7 +2515,8 @@ mod tests {
         // Minimal Rng implementation to simulate an external source.
         struct CounterRng(u64);
         impl TryRng for CounterRng {
-            type Error = std::convert::Infallible;
+            type Error = !;
+
             fn try_next_u32(&mut self) -> Result<u32, Self::Error> {
                 Ok(self.try_next_u64()? as u32)
             }

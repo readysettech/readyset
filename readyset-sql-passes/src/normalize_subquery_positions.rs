@@ -45,13 +45,12 @@
 //! (Stage 3 of the extended-subquery-decorrelation project).
 
 use std::collections::HashSet;
-use std::convert::Infallible;
 use std::mem;
 
 use crate::derived_tables_rewrite::promote_null_rejecting_outer_joins_where;
 use crate::rewrite_utils::{
     alias_for_expr, as_sub_query_with_alias, collect_local_from_items, conjoin_all_dedup,
-    contains_nested_select, contains_select, deep_columns_visitor_mut_in_set,
+    contains_select, deep_columns_visitor_mut_in_set,
     denormalize_having_and_group_by_for_statement, expect_field_as_expr,
     expect_only_subquery_from_with_alias_mut, fix_duplicate_aliases, for_each_window_function,
     is_aggregation_or_grouped, move_subquery_predicates_from_inner_join_on_to_where,
@@ -95,10 +94,6 @@ pub(crate) trait NormalizeSubqueryPositions: Sized {
 
 impl NormalizeSubqueryPositions for SelectStatement {
     fn normalize_subquery_positions(&mut self) -> ReadySetResult<HashSet<SqlIdentifier>> {
-        // This pass only moves subqueries and normalizes HAVING against the select list.
-        if self.having.is_none() && !contains_nested_select(self) {
-            return Ok(HashSet::new());
-        }
         // Precondition: `expand_stars` must have run.  The wrap projects
         // fields through `expect_field_as_expr`, which panics on
         // `FieldDefinitionExpr::All`.  Enforced in release too, so
@@ -127,7 +122,8 @@ fn contains_star_projection(stmt: &SelectStatement) -> bool {
         found: bool,
     }
     impl<'ast> Visitor<'ast> for StarCheck {
-        type Error = Infallible;
+        type Error = !;
+
         fn visit_field_definition_expr(
             &mut self,
             fde: &'ast FieldDefinitionExpr,
@@ -142,7 +138,7 @@ fn contains_star_projection(stmt: &SelectStatement) -> bool {
         }
     }
     let mut check = StarCheck { found: false };
-    let _ = check.visit_select_statement(stmt);
+    check.visit_select_statement(stmt);
     check.found
 }
 
@@ -376,7 +372,8 @@ fn collect_subquery_aliases(stmt: &SelectStatement, out: &mut HashSet<SqlIdentif
         out: &'a mut HashSet<SqlIdentifier>,
     }
     impl<'ast, 'a> Visitor<'ast> for Collector<'a> {
-        type Error = Infallible;
+        type Error = !;
+
         fn visit_table_expr(&mut self, te: &'ast TableExpr) -> Result<(), Self::Error> {
             if let Some((_, alias)) = as_sub_query_with_alias(te) {
                 self.out.insert(alias);
@@ -384,7 +381,7 @@ fn collect_subquery_aliases(stmt: &SelectStatement, out: &mut HashSet<SqlIdentif
             visit::walk_table_expr(self, te)
         }
     }
-    let _ = Collector { out }.visit_select_statement(stmt);
+    Collector { out }.visit_select_statement(stmt);
 }
 
 /// Trigger predicate: does the statement's ORDER BY contain a subquery?

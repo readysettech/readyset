@@ -5,7 +5,7 @@
 //! - Whether the query is RLS-aware (touches an RLS-active relation directly or transitively
 //!   through a view).
 //! - Whether the active policies fit the supported grammar.
-//! - Which [`SessionInputType`]s need to be folded into the shallow-cache key so per-session
+//! - Which [`SessionInput`]s need to be folded into the shallow-cache key so per-session
 //!   partitioning is correct.
 //!
 //! Out-of-grammar cases produce [`Cacheability::Refuse`] with a typed [`RefuseReason`] that flows
@@ -20,7 +20,7 @@ pub mod allowlist;
 pub mod grammar;
 
 use crate::policy_registry::PolicyRegistry;
-use crate::types::SessionInputType;
+use crate::types::SessionInput;
 
 /// Verdict for whether a cache may be created for a given user query.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -40,14 +40,40 @@ pub struct CacheSessionDeps {
     /// transitively through views).
     pub rls_active_for_tables: SmallVec<[Oid; 2]>,
     /// Session inputs the cache must hash into the lookup key. For `auth.jwt() ->> 'sub'` this
-    /// contains `JwtClaim(["sub"])`, not the whole-blob `JwtClaim([])`.
-    pub session_rls_inputs: Arc<[SessionInputType]>,
+    /// contains an input of kind `JwtClaim(["sub"])`, not the whole-blob `JwtClaim([])`.
+    pub session_rls_inputs: Arc<[SessionInput]>,
     /// Generation observed when this descriptor was produced; lets callers detect a stale analyzer
     /// result before installing the cache (a generation bump between Analyze and Install
     /// invalidates the dependency set).
     pub snapshot_generation: u64,
     /// Final verdict.
     pub cacheability: Cacheability,
+    /// Every relation the analysis reached: the query's relations, each view at every level, and
+    /// every base table whether or not it is RLS-active. Caches register against all of them so a
+    /// change anywhere beneath invalidates them.
+    pub visited_relations: SmallVec<[Oid; 4]>,
+    /// Every function the analysis reached. Caches register against all of them so a change anywhere
+    /// beneath invalidates them.
+    pub visited_functions: SmallVec<[Oid; 4]>,
+}
+
+impl CacheSessionDeps {
+    /// Whether `other` reaches the same verdict, the same relations, and the same session inputs,
+    /// ignoring the generation each was produced under. Two analyses of one query that agree here
+    /// cache the same rows under the same partitioning.
+    pub fn same_dependencies(&self, other: &Self) -> bool {
+        fn sorted<T: Ord + Clone>(items: &[T]) -> Vec<T> {
+            let mut items = items.to_vec();
+            items.sort_unstable();
+            items.dedup();
+            items
+        }
+        self.cacheability == other.cacheability
+            && sorted(&self.session_rls_inputs) == sorted(&other.session_rls_inputs)
+            && sorted(&self.rls_active_for_tables) == sorted(&other.rls_active_for_tables)
+            && sorted(&self.visited_relations) == sorted(&other.visited_relations)
+            && sorted(&self.visited_functions) == sorted(&other.visited_functions)
+    }
 }
 
 /// Reason a cache was refused. Surfaces in `EXPLAIN CACHE SUPPORT`: each variant has a stable
@@ -63,10 +89,15 @@ pub enum RefuseReason {
     PolicyTooDynamic(String),
     #[error("table oid={0} is partitioned; expand to partitions (Phase 3)")]
     PartitionedTable(Oid),
-    #[error("view oid={0} lacks security_invoker = true")]
-    ViewWithoutSecurityInvoker(Oid),
-    #[error("query calls SECURITY DEFINER function {0}")]
-    SecurityDefinerFunction(String),
+    #[error(
+        "RLS-active table oid={0} is read as the owner of a view without security_invoker or of a \
+         SECURITY DEFINER function, not as the caller"
+    )]
+    RlsTableInOwnerContext(Oid),
+    #[error("query calls volatile function {0}")]
+    VolatileFunction(String),
+    #[error("query calls stable function {0}")]
+    StableFunction(String),
 }
 
 impl RefuseReason {
@@ -78,8 +109,9 @@ impl RefuseReason {
             Self::NonStableFunctionInPolicy(_) => "non_stable_function_in_policy",
             Self::PolicyTooDynamic(_) => "policy_too_dynamic",
             Self::PartitionedTable(_) => "partitioned_table",
-            Self::ViewWithoutSecurityInvoker(_) => "view_without_security_invoker",
-            Self::SecurityDefinerFunction(_) => "security_definer_function",
+            Self::RlsTableInOwnerContext(_) => "rls_table_in_owner_context",
+            Self::VolatileFunction(_) => "volatile_function",
+            Self::StableFunction(_) => "stable_function",
         }
     }
 
@@ -90,8 +122,9 @@ impl RefuseReason {
             Self::PolicyReadsOtherTable(oid) => format!("table_oid={oid}"),
             Self::NonStableFunctionInPolicy(name) => format!("function={name}"),
             Self::PartitionedTable(oid) => format!("table_oid={oid}"),
-            Self::ViewWithoutSecurityInvoker(oid) => format!("view_oid={oid}"),
-            Self::SecurityDefinerFunction(name) => format!("function={name}"),
+            Self::RlsTableInOwnerContext(oid) => format!("table_oid={oid}"),
+            Self::VolatileFunction(name) => format!("function={name}"),
+            Self::StableFunction(name) => format!("function={name}"),
             Self::PolicyTooDynamic(detail) => format!("detail={detail}"),
         };
         format!("rls_uncacheable[code={}, {}]", self.code(), detail)
@@ -121,8 +154,9 @@ mod tests {
             RefuseReason::NonStableFunctionInPolicy("f".into()).code(),
             RefuseReason::PolicyTooDynamic(String::new()).code(),
             RefuseReason::PartitionedTable(2).code(),
-            RefuseReason::ViewWithoutSecurityInvoker(3).code(),
-            RefuseReason::SecurityDefinerFunction("g".into()).code(),
+            RefuseReason::RlsTableInOwnerContext(3).code(),
+            RefuseReason::VolatileFunction("h".into()).code(),
+            RefuseReason::StableFunction("i".into()).code(),
         ];
         let mut sorted = codes.to_vec();
         sorted.sort_unstable();

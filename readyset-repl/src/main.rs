@@ -3,13 +3,13 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, anyhow, bail};
 use clap::Parser;
 use console::style;
-use database_utils::tls::ServerCertVerification;
 use database_utils::{
     DatabaseConnection, DatabaseStatement, DatabaseType, DatabaseURL, QueryableConnection,
 };
 use postgres_types::Type;
 use prettytable::{Cell, Row, Table};
 use readyset_data::DfValue;
+use readyset_tls::ServerCertVerification;
 use rustyline::Editor;
 use rustyline::error::ReadlineError;
 use rustyline::validate::{ValidationContext, ValidationResult, Validator};

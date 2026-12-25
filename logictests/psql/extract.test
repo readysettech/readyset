@@ -10,7 +10,8 @@ INSERT INTO extract_test (id, dt, ts, tz) values
 (1, '0001-01-01', '2000-12-16 12:21:13', '2001-02-16 20:38:40.12-08'),
 (2, '0001-12-31', '2001-02-16 20:38:40', '2001-02-16 20:38:40+05:30'),
 (3, '2006-01-01', '2006-01-01 12:00:00', '2011-05-15 20:40:40.15-02:45'),
-(4, '2022-11-13', '1997-12-16 12:21:13', '2024-02-16 20:38:40.12+03:30')
+(4, '2022-11-13', '1997-12-16 12:21:13', '2024-02-16 20:38:40.12+03:30'),
+(5, 'infinity', '-infinity', 'infinity')
 
 query I nosort
 SELECT EXTRACT(CENTURY FROM  ts) from extract_test where id = 1
@@ -347,4 +348,105 @@ SELECT EXTRACT(YEAR from ts) from extract_test where id = 4
 ----
 1997
 
+# Units that grow without bound follow the sign of an infinite input; the rest are NULL.
+
+query R nosort
+SELECT EXTRACT(YEAR FROM dt) from extract_test where id = 5
+----
+Infinity
+
+query R nosort
+SELECT EXTRACT(YEAR FROM ts) from extract_test where id = 5
+----
+-Infinity
+
+query R nosort
+SELECT EXTRACT(YEAR FROM tz) from extract_test where id = 5
+----
+Infinity
+
+query R nosort
+SELECT EXTRACT(EPOCH FROM dt) from extract_test where id = 5
+----
+Infinity
+
+query R nosort
+SELECT EXTRACT(EPOCH FROM ts) from extract_test where id = 5
+----
+-Infinity
+
+query R nosort
+SELECT EXTRACT(EPOCH FROM tz) from extract_test where id = 5
+----
+Infinity
+
+query R nosort
+SELECT EXTRACT(CENTURY FROM dt) from extract_test where id = 5
+----
+Infinity
+
+query R nosort
+SELECT EXTRACT(CENTURY FROM ts) from extract_test where id = 5
+----
+-Infinity
+
+query R nosort
+SELECT EXTRACT(CENTURY FROM tz) from extract_test where id = 5
+----
+Infinity
+
+query I nosort
+SELECT EXTRACT(MONTH FROM dt) from extract_test where id = 5
+----
+NULL
+
+query I nosort
+SELECT EXTRACT(MONTH FROM ts) from extract_test where id = 5
+----
+NULL
+
+query I nosort
+SELECT EXTRACT(MONTH FROM tz) from extract_test where id = 5
+----
+NULL
+
+query I nosort
+SELECT EXTRACT(DAY FROM dt) from extract_test where id = 5
+----
+NULL
+
+query I nosort
+SELECT EXTRACT(DAY FROM ts) from extract_test where id = 5
+----
+NULL
+
+query I nosort
+SELECT EXTRACT(DAY FROM tz) from extract_test where id = 5
+----
+NULL
+
+query I nosort
+SELECT EXTRACT(HOUR FROM ts) from extract_test where id = 5
+----
+NULL
+
+query I nosort
+SELECT EXTRACT(HOUR FROM tz) from extract_test where id = 5
+----
+NULL
+
+query I nosort
+SELECT EXTRACT(DOW FROM dt) from extract_test where id = 5
+----
+NULL
+
+query I nosort
+SELECT EXTRACT(DOW FROM ts) from extract_test where id = 5
+----
+NULL
+
+query I nosort
+SELECT EXTRACT(DOW FROM tz) from extract_test where id = 5
+----
+NULL
 

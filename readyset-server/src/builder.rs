@@ -6,10 +6,7 @@ use std::time::{self, Duration};
 
 use database_utils::{ReplicationServerId, UpstreamConfig, UpstreamServers};
 use dataflow::PersistenceParameters;
-use readyset_client::consensus::{
-    Authority, LocalAuthority, LocalAuthorityStore, NodeTypeSchedulingRestriction,
-    WorkerSchedulingConfig,
-};
+use readyset_client::consensus::{Authority, LocalAuthority, LocalAuthorityStore};
 use readyset_sql_parsing::ParsingPreset;
 use readyset_telemetry_reporter::TelemetrySender;
 use readyset_util::shutdown::{self, ShutdownSender};
@@ -26,7 +23,6 @@ pub struct Builder {
     listen_addr: IpAddr,
     external_addr: SocketAddr,
     leader_eligible: bool,
-    domain_scheduling_config: WorkerSchedulingConfig,
     /// The parsing preset to use for SQL parsing. Public so we can use it when setting up replication
     /// separately in tests.
     pub parsing_preset: ParsingPreset,
@@ -34,7 +30,7 @@ pub struct Builder {
     pub telemetry: TelemetrySender,
     wait_for_failpoint: bool,
     unquery: bool,
-    dialect: Option<readyset_sql::Dialect>,
+    dialect: Option<readyset_data::Dialect>,
 }
 
 impl Default for Builder {
@@ -47,7 +43,6 @@ impl Default for Builder {
             memory_limit: None,
             memory_check_frequency: None,
             leader_eligible: true,
-            domain_scheduling_config: Default::default(),
             parsing_preset: ParsingPreset::for_prod(),
             telemetry: TelemetrySender::new_no_op(),
             wait_for_failpoint: false,
@@ -217,14 +212,6 @@ impl Builder {
         self.config.background_recovery_interval = background_recovery_interval;
     }
 
-    /// Set the value of [`DomainConfig::aggressively_update_state_sizes`][0]. See the documentation
-    /// of that field for more information
-    ///
-    /// [0]: readyset_dataflow::Config::aggressively_update_state_sizes.
-    pub fn set_aggressively_update_state_sizes(&mut self, value: bool) {
-        self.config.domain_config.aggressively_update_state_sizes = value;
-    }
-
     /// Sets the URL for the database to fallback to
     pub fn set_upstream_db_url(&mut self, url: &str) {
         self.config.replicator_config.upstream_db_url = url
@@ -251,6 +238,12 @@ impl Builder {
         self.config.replicator_config.replication_heartbeat = enabled;
     }
 
+    /// Set how long the replicator waits for more commits to apply in one batch.
+    pub fn set_group_commit_wait(&mut self, wait: Duration) {
+        self.config.replicator_config.group_commit_wait_us =
+            wait.as_micros().try_into().unwrap_or(u64::MAX);
+    }
+
     /// Set the replication lag polling interval in seconds.
     pub fn set_replication_lag_interval(&mut self, seconds: u16) {
         self.config.replicator_config.replication_lag_interval = seconds;
@@ -262,6 +255,11 @@ impl Builder {
     /// When set, only matching tables are replicated; all others are marked non-replicated.
     pub fn set_replication_tables(&mut self, tables: Option<String>) {
         self.config.replicator_config.replication_tables = tables;
+    }
+
+    /// Set the catalogs to replicate in addition to the URL's catalog.
+    pub fn set_replication_catalogs(&mut self, catalogs: Vec<String>) {
+        self.config.replicator_config.replication_catalogs = catalogs;
     }
 
     /// Require GTID-based replication for MySQL.
@@ -279,22 +277,6 @@ impl Builder {
         self.config
             .replicator_config
             .disable_upstream_ssl_verification = value;
-    }
-
-    /// Configures this ReadySet server to accept only domains that contain reader nodes.
-    ///
-    /// Overwrites any previous call to [`no_readers`]
-    pub fn as_reader_only(&mut self) {
-        self.domain_scheduling_config.reader_nodes =
-            NodeTypeSchedulingRestriction::OnlyWithNodeType;
-    }
-
-    /// Configures this ReadySet server to never run domains that contain reader nodes
-    ///
-    /// Overwrites any previous call to [`as_reader_only`]
-    pub fn no_readers(&mut self) {
-        self.domain_scheduling_config.reader_nodes =
-            NodeTypeSchedulingRestriction::NeverWithNodeType;
     }
 
     /// Configures this ReadySet server to be unable to become the leader
@@ -375,8 +357,8 @@ impl Builder {
         self.parsing_preset = value;
     }
 
-    pub fn set_dialect(&mut self, dialect: readyset_sql::Dialect) {
-        self.dialect = Some(dialect);
+    pub fn set_dialect(&mut self, dialect: impl Into<readyset_data::Dialect>) {
+        self.dialect = Some(dialect.into());
     }
 
     /// Start a server instance and return a handle to it. This method also returns a
@@ -391,7 +373,6 @@ impl Builder {
             ref config,
             memory_limit,
             memory_check_frequency,
-            domain_scheduling_config,
             parsing_preset,
             leader_eligible,
             telemetry,
@@ -409,7 +390,6 @@ impl Builder {
             config,
             memory_limit,
             memory_check_frequency,
-            domain_scheduling_config,
             parsing_preset,
             leader_eligible,
             telemetry,
@@ -434,7 +414,6 @@ impl Builder {
             ref config,
             memory_limit,
             memory_check_frequency,
-            domain_scheduling_config,
             parsing_preset,
             leader_eligible,
             telemetry,
@@ -453,7 +432,6 @@ impl Builder {
             config,
             memory_limit,
             memory_check_frequency,
-            domain_scheduling_config,
             parsing_preset,
             leader_eligible,
             readers,

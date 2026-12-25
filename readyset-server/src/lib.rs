@@ -463,7 +463,6 @@ impl Default for Config {
         Self {
             materialization_config: Default::default(),
             domain_config: DomainConfig {
-                aggressively_update_state_sizes: false,
                 view_request_timeout: Duration::from_millis(5000),
                 // This RPC timeout must be long enough to handle compaction RPCs and extremely
                 // high concurrency during snapshotting. We set this to the migration timeout for

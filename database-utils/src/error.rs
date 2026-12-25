@@ -14,7 +14,7 @@ pub enum DatabaseError {
     MySQL(#[from] mysql::Error),
 
     #[error(transparent)]
-    NativeTls(#[from] native_tls::Error),
+    Tls(#[from] rustls::Error),
 
     #[error(transparent)]
     DeadpoolPool(#[from] deadpool_postgres::PoolError),
@@ -137,7 +137,7 @@ impl DatabaseError {
             Self::DeadpoolPool(deadpool_postgres::PoolError::Backend(e)) => {
                 UpstreamFailure::from_postgres(e)
             }
-            Self::NativeTls(_)
+            Self::Tls(_)
             | Self::DeadpoolPool(_)
             | Self::UpstreamConnectionNone
             | Self::UpstreamQueryTimeout
@@ -186,11 +186,6 @@ pub enum DatabaseURLParseError {
         "Invalid database URL format; database URLs must start with either mysql:// or postgresql://"
     )]
     InvalidFormat,
-
-    #[error(
-        "Invalid database URL format; Readyset requires that Postgres database URLs contain a database name"
-    )]
-    MissingPostgresDbName,
 
     #[error(
         "Invalid database URL format: {}; Make sure any special characters are percent-encoded. See https://docs.readyset.io/reference/cli/readyset#--upstream-db-url for more details.",

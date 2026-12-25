@@ -1,4 +1,5 @@
 use std::fmt;
+use std::str::FromStr;
 
 use itertools::Itertools;
 use proptest::option;
@@ -240,6 +241,16 @@ impl TryFromDialect<sqlparser::ast::Expr> for PostgresParameterValueInner {
             sqlparser::ast::Expr::Identifier(ident) => {
                 Ok(Self::Identifier(ident.into_dialect(dialect)))
             }
+            sqlparser::ast::Expr::UnaryOp {
+                op: sqlparser::ast::UnaryOperator::Minus,
+                expr,
+            } => match Literal::try_from(*expr)? {
+                Literal::Integer(i) => Ok(Self::Literal(Literal::Integer(-i))),
+                Literal::Number(n) => Ok(Self::Literal(Literal::Number(format!("-{n}")))),
+                literal => {
+                    unsupported!("unsupported negative Postgres parameter value {literal:?}")
+                }
+            },
             _ => unsupported!("unsupported Postgres parameter value {value:?}"),
         }
     }
@@ -321,10 +332,10 @@ pub enum VariableScope {
     Session,
 }
 
-impl TryFrom<&str> for VariableScope {
-    type Error = AstConversionError;
+impl FromStr for VariableScope {
+    type Err = AstConversionError;
 
-    fn try_from(value: &str) -> Result<Self, Self::Error> {
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
         Ok(if value.eq_ignore_ascii_case("@@LOCAL") {
             Self::Local
         } else if value.eq_ignore_ascii_case("@@GLOBAL") {
@@ -344,9 +355,7 @@ impl TryFrom<sqlparser::ast::ObjectNamePart> for VariableScope {
 
     fn try_from(value: sqlparser::ast::ObjectNamePart) -> Result<Self, Self::Error> {
         match value {
-            sqlparser::ast::ObjectNamePart::Identifier(ident) => {
-                VariableScope::try_from(ident.value.as_str())
-            }
+            sqlparser::ast::ObjectNamePart::Identifier(ident) => ident.value.parse(),
             sqlparser::ast::ObjectNamePart::Function(_) => {
                 unsupported!("identifier constructor in variable scope")
             }
@@ -379,6 +388,9 @@ pub struct Variable {
     pub scope: VariableScope,
     pub name: SqlIdentifier,
 }
+
+/// The qualifier of Readyset's own MySQL variables.
+const READYSET_QUALIFIER: &str = "readyset";
 
 fn split_variable(value: String) -> (Option<VariableScope>, SqlIdentifier) {
     let lowered = value[..(10.min(value.len()))].to_lowercase();
@@ -438,10 +450,30 @@ impl TryFromDialect<Vec<sqlparser::ast::Ident>> for Variable {
             .ok_or_else(|| failed_err!("Empty variable name"))?
             .value
             .to_lowercase();
+        // Readyset's own settings, such as `readyset.wait_on_write_ms`, are dotted names under
+        // the `readyset` qualifier, which Readyset handles without the upstream.
+        if value
+            .last()
+            .is_some_and(|qualifier| qualifier.value.eq_ignore_ascii_case(READYSET_QUALIFIER))
+        {
+            value.pop();
+            let scope = match value.pop() {
+                Some(scope) => scope.value.parse()?,
+                None => VariableScope::Local,
+            };
+            return if value.is_empty() {
+                Ok(Self {
+                    scope,
+                    name: format!("{READYSET_QUALIFIER}.{name}").into(),
+                })
+            } else {
+                failed!("Invalid variable name remainder {value:?} (name: {name:?})")
+            };
+        }
         if value.is_empty() {
             Ok(name.try_into_dialect(dialect)?)
         } else if value.len() == 1 {
-            let scope = value.pop().unwrap().value.as_str().try_into()?;
+            let scope = value.pop().unwrap().value.parse()?;
             Ok(Self {
                 scope,
                 name: name.into(),

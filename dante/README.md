@@ -287,6 +287,9 @@ add new tags freely. Common conventions in the current tree:
 - **Example:** `example` whenever the pattern carries
   `Constraint::Example` cells.
 
+Tag a pattern `no-compose` to keep it standalone: it is never the base of a
+composition and never a composition partner.
+
 Browse current tags:
 
 ```bash
@@ -425,9 +428,12 @@ GLUTTON_DANTE_SELECTION=general \
 cargo run --manifest-path crates/Cargo.toml -p glutton -- fuzz
 ```
 
-The retired standalone harness's per-tag, single-pattern, seeded CLI is not
-ported. Keep a precise pattern regression in this crate, then use Glutton's
-`general` or `hoisting` campaign profile for whole-system exercise.
+Keep a precise pattern regression in this crate, then use Glutton's
+`general` or `hoisting` campaign profile for whole-system exercise. On a
+PostgreSQL deployment, set `GLUTTON_DANTE_SELECTION=type-reproducers` to draw
+the type patterns without composition partners. Omit `exclude-nightly` from
+`GLUTTON_DANTE_EXCLUDED_TAGS` for this run. Local `general` runs can also draw
+the standalone patterns. The nightly campaigns use `exclude-nightly` to skip them.
 
 ## Best practices
 

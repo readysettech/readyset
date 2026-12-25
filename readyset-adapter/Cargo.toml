@@ -30,7 +30,7 @@ papaya = { workspace = true }
 parking_lot = { workspace = true }
 quanta = { workspace = true }
 rand = { workspace = true }
-rmcp = { version = "2.2", features = ["server", "transport-streamable-http-server", "macros"] }
+rmcp = { version = "3.9", features = ["server", "transport-streamable-http-server", "macros"] }
 schemars = "1"
 serde = { workspace = true }
 serde_json = { workspace = true }
@@ -48,6 +48,7 @@ vec1 = { workspace = true }
 xxhash-rust = { workspace = true }
 
 database-utils = { path = "../database-utils" }
+readyset-tls = { path = "../readyset-tls" }
 dataflow-expression = { path = "../dataflow-expression" }
 failpoint-macros = { path = "../failpoint-macros" }
 health-reporter = { path = "../health-reporter" }
@@ -74,6 +75,7 @@ readyset-telemetry-reporter = { path = "../readyset-telemetry-reporter" }
 readyset-tracing = { path = "../readyset-tracing" }
 readyset-util = { path = "../readyset-util" }
 readyset-version = { path = "../readyset-version" }
+replication-offset = { path = "../replication-offset" }
 schema-catalog = { path = "../schema-catalog" }
 
 [dev-dependencies]
@@ -81,6 +83,7 @@ criterion = { workspace = true }
 proptest = { workspace = true }
 rand = { workspace = true }
 test-strategy = { workspace = true }
+test-utils = { path = "../test-utils" }
 
 [lib]
 path = "src/lib.rs"

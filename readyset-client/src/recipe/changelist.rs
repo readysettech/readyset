@@ -68,6 +68,9 @@ pub struct ChangeList {
     /// The schema search path to use to resolve table references within the changelist
     pub schema_search_path: Vec<SqlIdentifier>,
 
+    /// The catalog that the caches in this changelist resolve their relations in
+    pub catalog: Option<SqlIdentifier>,
+
     /// The SQL dialect to use for all types and expressions in queries added by this ChangeList
     pub dialect: Dialect,
 }
@@ -158,6 +161,7 @@ impl ChangeList {
         Self {
             changes: vec![],
             schema_search_path: vec![],
+            catalog: None,
             dialect,
         }
     }
@@ -268,6 +272,7 @@ impl ChangeList {
         Ok(ChangeList {
             changes,
             schema_search_path: vec![],
+            catalog: None,
             dialect,
         })
     }
@@ -285,6 +290,7 @@ impl ChangeList {
         Self {
             changes: changes.into_changes(),
             schema_search_path: vec![],
+            catalog: None,
             dialect,
         }
     }
@@ -300,6 +306,11 @@ impl ChangeList {
             schema_search_path,
             ..self
         }
+    }
+
+    /// Construct a new `ChangeList` from `self`, but with the given catalog
+    pub fn with_catalog(self, catalog: Option<SqlIdentifier>) -> Self {
+        Self { catalog, ..self }
     }
 
     /// Construct a new `ChangeList` from `self`, but with the given schema generation
@@ -601,10 +612,13 @@ impl Change {
                 let name = name
                     .or_else(|| ddl_req.cache_name.clone())
                     .unwrap_or_else(|| {
-                        QueryId::from(&ViewCreateRequest::new(
-                            statement.as_ref().clone(),
-                            ddl_req.schema_search_path.clone(),
-                        ))
+                        QueryId::from(
+                            &ViewCreateRequest::new(
+                                statement.as_ref().clone(),
+                                ddl_req.schema_search_path.clone(),
+                            )
+                            .with_catalog(ddl_req.catalog.clone()),
+                        )
                         .into()
                     });
 
@@ -743,21 +757,20 @@ mod tests {
             let ddl_req = CacheDDLRequest {
                 unparsed_stmt: unparsed_stmt.into(),
                 schema_search_path: vec!["public".into()],
+                catalog: None,
                 dialect: Dialect::DEFAULT_POSTGRESQL,
                 cache_name: cache_name.map(Relation::from),
             };
             let mut catalog = SchemaCatalog::default();
             catalog.view_schemas.insert(
-                Relation {
-                    schema: Some("public".into()),
-                    name: "t".into(),
-                },
+                Relation::new(Some("public".into()), "t".into()),
                 vec!["x".into(), "y".into()],
             );
             let rewrite_context = RewriteContext::new(
                 ddl_req.dialect,
                 Arc::new(catalog),
                 ddl_req.schema_search_path.clone(),
+                None,
             );
             let change = Change::from_cache_ddl_request(
                 &ddl_req,

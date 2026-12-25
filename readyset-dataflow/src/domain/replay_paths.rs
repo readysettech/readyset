@@ -9,7 +9,7 @@ use readyset_client::internal::LocalNodeIndex;
 use serde::{Deserialize, Serialize};
 use vec1::Vec1;
 
-use super::{RemappedKeys, TriggerEndpoint};
+use super::{RemappedKeys, ReplayConstants, TriggerEndpoint};
 use crate::NodeMap;
 use crate::prelude::*;
 
@@ -31,19 +31,23 @@ pub struct ReplayPath {
     pub(super) path: Vec1<ReplayPathSegment>,
     pub(super) notify_done: bool,
     pub(super) trigger: TriggerEndpoint,
+    /// The constants the source puts in front of each key, if it is a base table followed by a
+    /// filter node with constants
+    pub(super) constants: Option<ReplayConstants>,
 }
 
 impl fmt::Display for ReplayPath {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "ReplayPath {{ source: {:?}, destination_index: {:?}, target_index: {:?}, path: {:?}, notify_done: {:?}, trigger: {:?} }}",
+            "ReplayPath {{ source: {:?}, destination_index: {:?}, target_index: {:?}, path: {:?}, notify_done: {:?}, trigger: {:?}, constants: {:?} }}",
             self.source,
             self.destination_index,
             self.target_index,
             self.path,
             self.notify_done,
-            self.trigger
+            self.trigger,
+            self.constants.as_ref().map(ToString::to_string)
         )
     }
 }
@@ -88,6 +92,7 @@ impl From<ReplayPathWithContext> for readyset_client::replay_path::ReplayPathInf
             trigger_type: ctx.path.trigger.to_string(),
             trigger_index: ctx.path.trigger.trigger_index(),
             trigger_source_options: ctx.path.trigger.trigger_source_options(),
+            constants: ctx.path.constants.as_ref().map(ToString::to_string),
         }
     }
 }
@@ -119,6 +124,7 @@ pub(super) struct ReplayPathSpec {
     pub(super) path: Vec1<ReplayPathSegment>,
     pub(super) notify_done: bool,
     pub(super) trigger: TriggerEndpoint,
+    pub(super) constants: Option<ReplayConstants>,
 }
 
 /// Information about the source of some generated columns in a node
@@ -221,36 +227,61 @@ impl ReplayPaths {
             .flat_map(move |(tag, path)| {
                 match &path.trigger {
                     TriggerEndpoint::Local(key) | TriggerEndpoint::Start(key) => {
-                        let maybe_downstream_keys =
-                            path.target_index.as_ref().and_then(|_target_index| {
-                                if let Some(destination_index) = &path.destination_index {
-                                    let result = remapped_keys.remove(
-                                        path.last_segment().node, // The node with generated columns (join)
-                                        &destination_index.columns,
-                                        node,           // The source node we're evicting from
-                                        &index.columns, // The columns we're evicting from in the source
-                                        keys,           // The keys being evicted
+                        let downstream_keys = {
+                            // The generated columns belong to the same node that holds the source
+                            // columns (e.g. Paginate). The replay path's source is keyed on the
+                            // generated columns, so the keys must be remapped first.
+                            if key != index && self.columns_are_generated(node, &key.columns) {
+                                let result = remapped_keys.remove(
+                                    node,
+                                    &key.columns,
+                                    node,
+                                    &index.columns,
+                                    keys,
+                                );
+                                if result.is_some() {
+                                    tracing::trace!(
+                                        ?tag,
+                                        ?node,
+                                        ?index,
+                                        target_node = ?path.last_segment().node,
+                                        num_remapped = result.as_ref().map(|v| v.len()),
+                                        "found remapped keys for eviction from the same node holding the source columns"
                                     );
-                                    if result.is_some() {
-                                        tracing::trace!(
-                                            ?tag,
-                                            ?node,
-                                            ?index,
-                                            destination_index = ?destination_index,
-                                            target_node = ?path.last_segment().node,
-                                            num_remapped = result.as_ref().map(|v| v.len()),
-                                            "found remapped keys for eviction"
-                                        );
-                                    }
-                                    result
-                                } else {
-                                    None
                                 }
-                            });
+                                result
+                            } else if let Some(destination_index) = &path.destination_index
+                                && self.columns_are_generated(
+                                    path.last_segment().node,
+                                    &destination_index.columns,
+                                )
+                            {
+                                let result = remapped_keys.remove(
+                                    path.last_segment().node, // The node with generated columns (join)
+                                    &destination_index.columns,
+                                    node,           // The source node we're evicting from
+                                    &index.columns, // The columns we're evicting from in the source
+                                    keys,           // The keys being evicted
+                                );
+                                if result.is_some() {
+                                    tracing::trace!(
+                                        ?tag,
+                                        ?node,
+                                        ?index,
+                                        destination_index = ?destination_index,
+                                        target_node = ?path.last_segment().node,
+                                        num_remapped = result.as_ref().map(|v| v.len()),
+                                        "found remapped keys for eviction"
+                                    );
+                                }
+                                result
+                            } else {
+                                None
+                            }
+                        };
 
-                        if let Some(downstream) = maybe_downstream_keys {
-                            // CRITICAL: Use the ORIGINAL path (which points to the join node),
-                            // but with the REMAPPED keys!
+                        if let Some(downstream) = downstream_keys {
+                            // CRITICAL: Use the ORIGINAL path (which either ends at a straddled join, or starts with the evicted Paginate node), but with the REMAPPED keys!
                             Either::Left(iter::once((*tag, path, Cow::Owned(downstream))))
                         } else if key == index {
                             // TODO: what if the key is the same, but with the columns in another
@@ -298,6 +329,14 @@ impl ReplayPaths {
             .is_some_and(|by_cols| by_cols.contains_key(columns))
     }
 
+    /// Whether a replay path fills `index` in `node`, that is, ends at that index.
+    pub(super) fn fills(&self, node: LocalNodeIndex, index: &Index) -> bool {
+        self.by_tag.values().any(|rp| {
+            let destination = rp.last_segment();
+            destination.node == node && destination.partial_index.as_ref() == Some(index)
+        })
+    }
+
     /// Return a list of all replay paths that pass through `from` into `node`, represented as the
     /// tag for the replay path, and the set of columns in the `node` which that replay path fills
     pub(super) fn paths_through(&self, node: &Node, from: NodeIndex) -> Vec<(Tag, Vec<usize>)> {
@@ -310,23 +349,21 @@ impl ReplayPaths {
                     .find(|segment| segment.node == node.local_addr())
                     .and_then(|segment| segment.partial_index.as_ref())
                     .and_then(|index| {
-                        // we need to find the *input* column that produces that output.
+                        // we need to find the *input* columns that produce that output.
                         //
-                        // if one of the columns for this replay path's keys does not
-                        // resolve into the ancestor we got the update from, we don't need
-                        // to issue an eviction for that path. this is because we *missed*
-                        // on the join column in the other side, so we *know* it can't have
-                        // forwarded anything related to the write we're now handling.
-                        index
-                            .columns
-                            .iter()
-                            .map(|&k| {
-                                node.parent_columns(k)
-                                    .into_iter()
-                                    .find(|&(ni, _)| ni == from)
-                                    .and_then(|k| k.1)
-                            })
-                            .collect::<Option<Vec<_>>>()
+                        // the key resolves as a whole, as it did when the path was planned, so
+                        // a join column goes with the rest of the key to the parent the path's
+                        // replays go through. if that parent is not the ancestor we got the
+                        // update from, we don't need to issue an eviction for that path: its
+                        // replays never went through that side, so the miss there cannot have
+                        // dropped anything the path's downstream keys hold.
+                        match node.column_source(&index.columns) {
+                            ColumnSource::ExactCopy(ColumnRef {
+                                node: parent,
+                                columns,
+                            }) if parent == from => Some(columns),
+                            _ => None,
+                        }
                     })
                     .map(move |k| (tag, k))
             })
@@ -342,6 +379,7 @@ impl ReplayPaths {
             path,
             notify_done,
             trigger,
+            constants,
         } = path;
 
         let target_index = if let TriggerEndpoint::End { .. } | TriggerEndpoint::Local(..) = trigger
@@ -390,6 +428,7 @@ impl ReplayPaths {
                 path,
                 notify_done,
                 trigger,
+                constants,
             },
         );
 
@@ -436,6 +475,65 @@ impl<'a> IntoIterator for &'a ReplayPaths {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ops;
+    use crate::ops::Side;
+    use crate::ops::join::{Join, JoinType};
+
+    /// A replay path that fills `columns` of `node` and ends there.
+    fn path_filling(tag: u32, node: LocalNodeIndex, columns: Vec<usize>) -> ReplayPathSpec {
+        ReplayPathSpec {
+            tag: Tag::new(tag),
+            source: Some(LocalNodeIndex::make(0)),
+            source_index: Some(Index::hash_map(columns.clone())),
+            path: vec1![ReplayPathSegment {
+                node,
+                force_tag_to: None,
+                partial_index: Some(Index::hash_map(columns.clone())),
+                is_target: true
+            }],
+            notify_done: false,
+            trigger: TriggerEndpoint::Local(Index::hash_map(columns)),
+            constants: None,
+        }
+    }
+
+    /// A key resolves into the parent its replays go to, so only writes and evictions from that
+    /// parent reach it. The join emits its join column from the left.
+    #[test]
+    fn paths_through_a_join_resolve_a_key_into_the_parent_its_replays_go_to() {
+        let mut g = ops::test::MockGraph::new();
+        let l = g.add_base("left", &["l0", "l1"]);
+        let r = g.add_base("right", &["r0", "r1", "r2"]);
+        let join = Join::new(
+            l.as_global(),
+            r.as_global(),
+            JoinType::Inner,
+            vec![(1, 2)],
+            vec![(Side::Left, 1), (Side::Right, 1)],
+            false,
+            None,
+        );
+        g.set_op("join", &["j0", "j1"], join, false);
+        let node = g.node();
+        let mut paths = ReplayPaths::default();
+        // The join column beside a column only the right has: replays go to the right.
+        paths
+            .insert(path_filling(1, node.local_addr(), vec![1, 0]))
+            .unwrap();
+        // The join column alone: replays go to the left, which emits it.
+        paths
+            .insert(path_filling(2, node.local_addr(), vec![0]))
+            .unwrap();
+
+        assert_eq!(
+            paths.paths_through(&node, r.as_global()),
+            vec![(Tag::new(1), vec![1, 2])]
+        );
+        assert_eq!(
+            paths.paths_through(&node, l.as_global()),
+            vec![(Tag::new(2), vec![1])]
+        );
+    }
 
     #[test]
     fn insert_then_resolve_single_path() {
@@ -453,6 +551,7 @@ mod tests {
                 }],
                 notify_done: false,
                 trigger: TriggerEndpoint::Local(Index::hash_map(vec![0])),
+                constants: None,
             })
             .unwrap();
 
@@ -481,6 +580,7 @@ mod tests {
                 }],
                 notify_done: false,
                 trigger: TriggerEndpoint::Local(Index::hash_map(vec![0])),
+                constants: None,
             })
             .unwrap();
 

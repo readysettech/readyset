@@ -8,7 +8,7 @@ autotests = false
 
 [[test]]
 name = "tests"
-path = "tests.rs"
+path = "tests/main.rs"
 
 [build-dependencies]
 test-discovery = { path = "../test-discovery" }
@@ -26,9 +26,8 @@ futures = { workspace = true }
 itertools = { workspace = true }
 lazy_static = { workspace = true }
 metrics = { workspace = true }
-native-tls = { workspace = true }
-postgres-native-tls = { workspace = true }
 postgres-types = { workspace = true, features = ["derive"] }
+rustls = { workspace = true }
 serde_json = { workspace = true, features = ["arbitrary_precision"] }
 tempfile = { workspace = true }
 thiserror = { workspace = true }
@@ -40,11 +39,13 @@ tokio-postgres = { workspace = true, features = [
     "with-serde_json-1",
     "with-bit-vec-0_9",
 ] }
+tokio-postgres-rustls = { workspace = true }
 tracing = { workspace = true, features = ["release_max_level_debug"] }
 tracing-futures = { workspace = true }
 uuid = { workspace = true }
 
 database-utils = { path = "../database-utils" }
+readyset-tls = { path = "../readyset-tls" }
 metric = { path = "../metric" }
 psql-srv = { path = "../psql-srv" }
 readyset-adapter = { path = "../readyset-adapter" }
@@ -60,11 +61,13 @@ readyset-shallow = { path = "../readyset-shallow" }
 readyset-sql = { path = "../readyset-sql" }
 readyset-sql-passes = { path = "../readyset-sql-passes" }
 readyset-util = { path = "../readyset-util" }
+replication-offset = { path = "../replication-offset" }
 
 [dev-dependencies]
 chrono = { workspace = true }
 criterion = { workspace = true, features = ["async_tokio"] }
 geo-types = { workspace = true }
+pg_interval = { workspace = true }
 pretty_assertions = { workspace = true }
 proptest = { workspace = true }
 regex = { workspace = true }

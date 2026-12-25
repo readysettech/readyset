@@ -6,6 +6,7 @@
 //! routing and session decisions but never enters here -- it has no handle to keep.
 
 use std::collections::HashMap;
+use std::mem;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -22,9 +23,10 @@ use readyset_errors::ReadySetError::{self, PreparedStatementMissing};
 use readyset_errors::{ReadySetResult, internal, internal_err, unsupported, unsupported_err};
 use readyset_sql::DialectDisplay;
 use readyset_sql::ast::{
-    CacheType, DiscardObject, DiscardStatement, LimitClause, ReadysetHintDirective,
-    SelectStatement, SetStatement, SqlIdentifier, SqlQuery, TrxCachePolicy,
+    CacheType, DiscardObject, LimitClause, ReadysetHintDirective, SelectStatement, SetStatement,
+    SqlIdentifier, SqlQuery, TrxCachePolicy,
 };
+use readyset_sql_passes::ResolveSchemasContext;
 use readyset_sql_passes::adapter_rewrites::{self, DfQueryParameters, ShallowQueryParameters};
 use readyset_util::SizeOf;
 use readyset_util::redacted::Sensitive;
@@ -33,11 +35,15 @@ use slab::Slab;
 use tracing::{debug, error, warn};
 
 use super::noria_connector::{self, ExecuteSelectContext, NoriaConnector, PreparedSelectTypes};
-use super::routing::{ProxyState, SelectRouter, has_topk_literal_limit, record_skip_cache};
+use super::routing::{
+    ProxyState, ReadKind, SelectRouter, has_topk_literal_limit, record_skip_cache,
+    rewrite_for_cache,
+};
+use super::set_handler::PendingSetState;
 use super::{
-    Backend, MigrationMode, PrepareResult, PrepareResultInner, QueryInfo, QueryResult, StatementId,
-    acl_decline_reason, convert_or_parse_query, log_query, no_upstream_err, parse_query,
-    parse_shallow_query, shallow_warnings,
+    Backend, BackendSettings, BackendState, MigrationMode, PrepareResult, PrepareResultInner,
+    QueryInfo, QueryResult, StatementId, acl_decline_reason, convert_or_parse_query, log_query,
+    no_upstream_err, parse_query, parse_shallow_query, shallow_warnings,
 };
 use crate::query_handler::UpstreamSetRewrite;
 use crate::query_status_cache::{
@@ -67,16 +73,23 @@ enum PrepareMeta {
     ShallowSelect(PrepareShallowSelectMeta),
     /// A transaction boundary (Start, Commit, Rollback)
     Transaction { stmt: SqlQuery },
-    /// A set command
-    Set { stmt: SetStatement },
-    /// A `DISCARD` / `RESET ALL` full-session reset
-    Discard { stmt: DiscardStatement },
+    /// A set command, with what to send upstream and the changes it makes to Readyset's copy of the
+    /// session state
+    Set {
+        stmt: SetStatement,
+        upstream_rewrite: UpstreamSetRewrite,
+        set_state: PendingSetState,
+    },
+    /// A `DISCARD` or `RESET ALL` resets the session's state.
+    Discard { stmt: SqlQuery },
 }
 
 #[derive(Debug)]
 struct PrepareSelectMeta {
     stmt: SelectStatement,
     view_request: ViewCreateRequest,
+    /// The parameters a read of `view_request` takes, when Readyset may serve the statement.
+    params: Option<DfQueryParameters>,
     inline_literal_shapes: Vec<PreparedShape>,
     inline_literal_caches_generation: u64,
     query_id: Option<QueryId>,
@@ -114,16 +127,20 @@ where
     prep: PrepareResult<DB>,
     /// The current ReadySet migration state
     migration_state: MigrationState,
-    /// The transaction cache policy for the cached query, captured at prepare time. See
-    /// [`TrxCachePolicy`].
-    /// This is imperfect, but leans on performance over correctness. It requires a user to
-    /// re-prepare queries if they decide to change the policy.
+    /// The transaction cache policy for the cached query. See [`TrxCachePolicy`].
+    /// A deep statement reads it again from the query status cache on each execute. A shallow
+    /// statement keeps the policy from prepare time.
     trx_cache_policy: TrxCachePolicy,
     /// Holds information about if executes have been succeeding, or failing, along with a state
     /// transition timestamp. None if prepared statement has never been executed.
     execution_info: Option<ExecutionInfo>,
     /// If query was successfully parsed, will store the parsed query
     parsed_query: Option<Arc<SqlQuery>>,
+    /// Whether Readyset could not parse the statement, which may then be a write
+    unparsed: bool,
+    /// For a `SET`, the changes each execute makes to Readyset's copy of the session state once
+    /// upstream accepts it
+    set_state: Option<PendingSetState>,
     /// If was able to hash the query, will store the generated hash
     query_id: Option<QueryId>,
     /// If statement was successfully rewritten, will store all information necessary to install
@@ -417,8 +434,7 @@ where
         event: &mut QueryExecutionEvent,
     ) -> Result<PrepareResultInner<DB>, DB::Error> {
         Self::check_routing(&self.connectors, &mut self.state).await?;
-        let rewrite_context =
-            Self::rewrite_context(&self.connectors, &self.settings, &self.state, None).await?;
+        let rewrite_context = Self::rewrite_context(&self.connectors, &self.state, None).await?;
         let up_prep: OptionFuture<_> = self
             .connectors
             .upstream
@@ -426,12 +442,17 @@ where
             .map(|u| u.prepare(query, data, statement_type))
             .into();
         let noria_prep: OptionFuture<_> = select_meta
-            .should_do_noria
-            .then_some(self.connectors.noria.prepare_select(
-                select_meta.stmt.clone(),
-                select_meta.must_migrate,
-                &rewrite_context,
-            ))
+            .params
+            .clone()
+            .filter(|_| select_meta.should_do_noria)
+            .map(|params| {
+                self.connectors.noria.prepare_select(
+                    select_meta.view_request.statement.clone(),
+                    params,
+                    select_meta.must_migrate,
+                    &rewrite_context,
+                )
+            })
             .into();
 
         let (upstream_res, noria_res) = future::join(up_prep, noria_prep).await;
@@ -560,28 +581,17 @@ where
         }
     }
 
-    /// Ensure we are allowed to handle the SET statement.
+    /// Prepare a SET statement that [`Self::handle_set`] allowed.
     async fn prepare_set(
         &mut self,
         stmt: &SetStatement,
+        upstream_set_rewrite: &UpstreamSetRewrite,
         query: &str,
         data: DB::PrepareData<'_>,
         statement_type: PreparedStatementType,
-        event: &mut QueryExecutionEvent,
     ) -> Result<PrepareResultInner<DB>, DB::Error> {
         Self::check_routing(&self.connectors, &mut self.state).await?;
 
-        // if `handle_set()` returns an error, we aren't supposed to process
-        // the SET anyway, so propagating the error is expected.
-        // Then we need to determine if we're actually going to proxy to the upstream.
-        let (upstream_set_rewrite, pending_set_state) = Self::handle_set(
-            &mut self.connectors,
-            &self.settings,
-            &mut self.state,
-            query,
-            stmt,
-            event,
-        )?;
         // A SET must always reach the upstream connection to take effect there,
         // matching the simple-protocol path which proxies SET regardless of
         // proxy state. `should_proxy()` governs ordinary reads, not session-
@@ -604,32 +614,19 @@ where
                 })
             }
         };
-        // Mirror session state only if the upstream accepted the statement.
-        pending_set_state.apply(&mut self.connectors.noria);
 
         Ok(res)
     }
 
-    /// Prepare a `DISCARD` / `RESET ALL`: mirror the full-session reset into the
-    /// `SessionContext` (matching the simple-protocol pre-dispatch path) and
-    /// proxy the statement upstream so it takes effect on that connection. The
-    /// extended path otherwise routed `DISCARD` through `prepare_fallback`, which
-    /// proxies upstream but never resets the mirror, leaving stale role/GUC
-    /// state behind a reset session.
+    /// Prepare a `DISCARD` / `RESET ALL` on the upstream. Executing `DISCARD ALL` or `RESET ALL`
+    /// resets the `SessionContext` once upstream accepts it.
     async fn prepare_discard(
         &mut self,
-        stmt: &DiscardStatement,
         query: &str,
         data: DB::PrepareData<'_>,
         statement_type: PreparedStatementType,
     ) -> Result<PrepareResultInner<DB>, DB::Error> {
         Self::check_routing(&self.connectors, &mut self.state).await?;
-
-        if stmt.object_type == DiscardObject::All
-            && let Some(session) = self.connectors.session.as_ref()
-        {
-            session.discard_all();
-        }
 
         let Some(upstream) = self.connectors.upstream.as_mut() else {
             return Err(unsupported_err!("DISCARD not supported without an upstream").into());
@@ -644,8 +641,7 @@ where
         stmt: SelectStatement,
         is_skip_cache: bool,
     ) -> ReadySetResult<PrepareMeta> {
-        let rewrite_context =
-            Self::rewrite_context(&self.connectors, &self.settings, &self.state, None).await?;
+        let rewrite_context = Self::rewrite_context(&self.connectors, &self.state, None).await?;
         let mut rewritten = stmt.clone();
         let rewrite_params = self.connectors.noria.rewrite_params();
         let equivalent = match adapter_rewrites::rewrite_equivalent_deep(
@@ -668,10 +664,15 @@ where
         }
 
         let search_path = rewrite_context.search_path();
+        let mut view_request = ViewCreateRequest::new(
+            rewritten.clone(),
+            self.connectors.noria.schema_search_path().to_owned(),
+        )
+        .with_catalog(rewrite_context.catalog().cloned());
         let params = match adapter_rewrites::rewrite_for_readyset(
             &mut rewritten,
             rewrite_params,
-            equivalent,
+            equivalent.clone(),
         ) {
             Ok(params) => params,
             Err(e) => {
@@ -693,13 +694,13 @@ where
                 let mut stripped = rewritten.clone();
                 stripped.limit_clause = LimitClause::default();
                 PreparedShape {
-                    shape: QueryId::from_select(&stripped, search_path),
+                    shape: QueryId::from_select(&stripped, search_path, rewrite_context.catalog()),
                     params: params.clone().paginating_in_adapter(),
                     caches: Vec::new(),
                 }
             });
         let own = PreparedShape {
-            shape: QueryId::from_select(&rewritten, search_path),
+            shape: QueryId::from_select(&rewritten, search_path, rewrite_context.catalog()),
             params,
             caches: Vec::new(),
         };
@@ -716,14 +717,23 @@ where
                 .query_status_cache
                 .inline_literal_caches_under(&shape.shape);
         }
-        let view_request = ViewCreateRequest::new(
-            rewritten,
-            self.connectors.noria.schema_search_path().to_owned(),
-        );
-        let status = self
-            .state
-            .query_status_cache
-            .query_status(&view_request, rewrite_context.schema_generation());
+        let (status, params) = match rewrite_for_cache(
+            &mut view_request,
+            rewrite_params,
+            equivalent,
+            self.state.query_status_cache,
+            rewrite_context.schema_generation(),
+            ReadKind::Prepared,
+        ) {
+            Ok(form) => form,
+            Err(e) => {
+                warn!(
+                    statement = %Sensitive(&stmt.display(self.settings.dialect)),
+                    "This statement could not be rewritten for Readyset"
+                );
+                return Ok(PrepareMeta::FailedToRewrite(e));
+            }
+        };
         if self.state.proxy_state.is_proxy_always()
             && !matches!(status.trx_cache_policy, TrxCachePolicy::Always)
         {
@@ -735,6 +745,7 @@ where
             Ok(PrepareMeta::Select(PrepareSelectMeta {
                 stmt,
                 view_request,
+                params: Some(params),
                 inline_literal_shapes,
                 inline_literal_caches_generation,
                 query_id: Some(query_id),
@@ -816,10 +827,12 @@ where
                 let view_request = ViewCreateRequest::new(
                     stmt.clone(),
                     self.connectors.noria.schema_search_path().to_owned(),
-                );
+                )
+                .with_catalog(self.connectors.noria.upstream_database().cloned());
                 PrepareMeta::Select(PrepareSelectMeta {
                     stmt,
                     view_request,
+                    params: None,
                     inline_literal_shapes: Vec::new(),
                     inline_literal_caches_generation: 0,
                     query_id: query_shallow.as_ref().map(QueryId::from),
@@ -840,8 +853,22 @@ where
                 | query @ SqlQuery::Commit(_)
                 | query @ SqlQuery::Rollback(_),
             ) => PrepareMeta::Transaction { stmt: query },
-            Ok(SqlQuery::Set(s)) => PrepareMeta::Set { stmt: s },
-            Ok(SqlQuery::Discard(d)) => PrepareMeta::Discard { stmt: d },
+            Ok(SqlQuery::Set(stmt)) => {
+                let (upstream_rewrite, set_state) = Self::handle_set(
+                    &self.connectors,
+                    &self.settings,
+                    &mut self.state,
+                    query,
+                    &stmt,
+                    event,
+                )?;
+                PrepareMeta::Set {
+                    stmt,
+                    upstream_rewrite,
+                    set_state,
+                }
+            }
+            Ok(stmt @ (SqlQuery::Discard(_) | SqlQuery::ResetAll)) => PrepareMeta::Discard { stmt },
             Ok(pq) => {
                 debug!(
                     statement = %pq.display(self.settings.dialect),
@@ -853,13 +880,8 @@ where
                 ))
             }
             Err(_) => {
-                let mode = if self.state.proxy_state == ProxyState::Never {
-                    PrepareMeta::FailedToParse
-                } else {
-                    PrepareMeta::Proxy
-                };
-                debug!(query = %Sensitive(&query), plan = ?mode, "Readyset failed to parse query");
-                mode
+                debug!(query = %Sensitive(&query), "Readyset failed to parse query");
+                PrepareMeta::FailedToParse
             }
         };
         Ok((meta, is_skip_cache))
@@ -893,14 +915,15 @@ where
                 self.prepare_write(query, stmt, data, statement_type, event)
                     .await
             }
-            PrepareMeta::Set { stmt } => {
-                self.prepare_set(stmt, query, data, statement_type, event)
+            PrepareMeta::Set {
+                stmt,
+                upstream_rewrite,
+                ..
+            } => {
+                self.prepare_set(stmt, upstream_rewrite, query, data, statement_type)
                     .await
             }
-            PrepareMeta::Discard { stmt } => {
-                self.prepare_discard(stmt, query, data, statement_type)
-                    .await
-            }
+            PrepareMeta::Discard { .. } => self.prepare_discard(query, data, statement_type).await,
             PrepareMeta::Proxy
             | PrepareMeta::FailedToParse
             | PrepareMeta::FailedToRewrite(_)
@@ -943,13 +966,18 @@ where
         is_skip_cache: bool,
         prepare_proxy_reason: Option<&'static str>,
     ) -> PreparedStatement<DB> {
+        let unparsed = matches!(prepare_meta, PrepareMeta::FailedToParse);
         match prepare_meta {
-            PrepareMeta::Write { stmt } | PrepareMeta::Transaction { stmt } => PreparedStatement {
+            PrepareMeta::Write { stmt }
+            | PrepareMeta::Transaction { stmt }
+            | PrepareMeta::Discard { stmt } => PreparedStatement {
                 query_id: None,
                 prep: PrepareResult::new(statement_id, prep),
                 migration_state: MigrationState::Successful(CacheType::Deep),
                 execution_info: None,
                 parsed_query: Some(Arc::new(stmt)),
+                unparsed,
+                set_state: None,
                 view_request: None,
                 shallow: None,
                 trx_cache_policy: TrxCachePolicy::Never,
@@ -959,27 +987,16 @@ where
                 inline_literal_caches_generation: 0,
                 prepare_proxy_reason,
             },
-            PrepareMeta::Set { stmt } => PreparedStatement {
+            PrepareMeta::Set {
+                stmt, set_state, ..
+            } => PreparedStatement {
                 query_id: None,
                 prep: PrepareResult::new(statement_id, prep),
                 migration_state: MigrationState::Successful(CacheType::Deep),
                 execution_info: None,
                 parsed_query: Some(Arc::new(SqlQuery::Set(stmt))),
-                view_request: None,
-                shallow: None,
-                trx_cache_policy: TrxCachePolicy::Never,
-                params: None,
-                is_skip_cache,
-                inline_literal_shapes: Vec::new(),
-                inline_literal_caches_generation: 0,
-                prepare_proxy_reason,
-            },
-            PrepareMeta::Discard { stmt } => PreparedStatement {
-                query_id: None,
-                prep: PrepareResult::new(statement_id, prep),
-                migration_state: MigrationState::Successful(CacheType::Deep),
-                execution_info: None,
-                parsed_query: Some(Arc::new(SqlQuery::Discard(stmt))),
+                unparsed,
+                set_state: Some(set_state),
                 view_request: None,
                 shallow: None,
                 trx_cache_policy: TrxCachePolicy::Never,
@@ -1004,6 +1021,8 @@ where
                 migration_state,
                 execution_info: None,
                 parsed_query: Some(Arc::new(SqlQuery::Select(stmt))),
+                unparsed,
+                set_state: None,
                 view_request: Some(view_request),
                 shallow: None,
                 trx_cache_policy,
@@ -1024,6 +1043,8 @@ where
                 migration_state: MigrationState::Successful(CacheType::Shallow),
                 execution_info: None,
                 parsed_query: None,
+                unparsed,
+                set_state: None,
                 view_request: None,
                 shallow: Some(stmt),
                 trx_cache_policy,
@@ -1042,6 +1063,8 @@ where
                 migration_state: MigrationState::Successful(CacheType::Deep),
                 execution_info: None,
                 parsed_query: None,
+                unparsed,
+                set_state: None,
                 view_request: None,
                 shallow: None,
                 trx_cache_policy: TrxCachePolicy::Never,
@@ -1128,6 +1151,7 @@ where
         statement_type: PreparedStatementType,
     ) -> Result<&PrepareResult<DB>, DB::Error> {
         Self::check_routing(&self.connectors, &mut self.state).await?;
+        Self::reread_settings(&mut self.connectors, &self.settings, &mut self.state).await;
 
         let mut query_shallow = None;
         let mut event = QueryExecutionEvent::new(EventType::Prepare);
@@ -1138,6 +1162,11 @@ where
         Self::update_shallow_support(&self.state, &query_shallow, result.as_ref().err());
 
         let statement_id = result?;
+        // Statement ids are reused once closed, so this holds at most one entry per open
+        // statement.
+        if let Some(texts) = &mut self.state.statement_texts {
+            texts.insert(statement_id, query.to_owned());
+        }
         let prepared_statement = self
             .state
             .prepared
@@ -1148,6 +1177,7 @@ where
             // We only use the full query in verbose mode, so avoid cloning if we don't need to
             if let Some(parsed) = &prepared_statement.parsed_query {
                 event.query = Some(parsed.clone());
+                event.catalog = self.connectors.noria.upstream_database().cloned();
             }
         }
 
@@ -1232,6 +1262,7 @@ where
         exec_meta: &'a DB::ExecMeta,
         ex_info: Option<&mut ExecutionInfo>,
         event: &mut QueryExecutionEvent,
+        view_destroyed: &mut bool,
     ) -> Result<QueryResult<'a, DB>, DB::Error> {
         let noria_res = Self::execute_noria(noria, noria_prep, params, event).await;
         match noria_res {
@@ -1242,6 +1273,7 @@ where
                 Ok(noria_ok)
             }
             Err(noria_err) => {
+                *view_destroyed = noria_err.caused_by_view_destroyed();
                 if let Some(info) = ex_info {
                     if noria_err.is_networking_related() {
                         info.execute_network_failure();
@@ -1296,6 +1328,7 @@ where
     /// If the query is not in the `MigrationState::Pending` or `MigrationState::Inlined` state
     async fn update_noria_prepare(
         noria: &mut NoriaConnector,
+        query_status_cache: &QueryStatusCache,
         cached_entry: &mut PreparedStatement<DB>,
         rewrite_context: &RewriteContext,
     ) -> ReadySetResult<()> {
@@ -1315,8 +1348,30 @@ where
 
         let noria_prep = match &**parsed_statement {
             SqlQuery::Select(stmt) => {
+                // The cache may serve either form of a statement spelling its LIMIT out, so the
+                // form is picked again.
+                let mut statement = stmt.clone();
+                let rewrite_params = noria.rewrite_params();
+                let equivalent = adapter_rewrites::rewrite_equivalent_deep(
+                    &mut statement,
+                    rewrite_params,
+                    rewrite_context,
+                )?;
+                let mut view_request =
+                    ViewCreateRequest::new(statement, rewrite_context.search_path().to_vec())
+                        .with_catalog(rewrite_context.catalog().cloned());
+                let (_, params) = rewrite_for_cache(
+                    &mut view_request,
+                    rewrite_params,
+                    equivalent,
+                    query_status_cache,
+                    rewrite_context.schema_generation(),
+                    ReadKind::Prepared,
+                )?;
+                let statement = view_request.statement.clone();
+                cached_entry.view_request = Some(view_request);
                 noria
-                    .prepare_select(stmt.clone(), false, rewrite_context)
+                    .prepare_select(statement, params, false, rewrite_context)
                     .await?
             }
             _ => internal!("Only SELECT statements can be pending migration"),
@@ -1355,13 +1410,26 @@ where
         exec_meta: &'a DB::ExecMeta,
     ) -> Result<(QueryResult<'a, DB>, ProxyState), DB::Error> {
         Self::check_routing(&self.connectors, &mut self.state).await?;
+        Self::reread_settings(&mut self.connectors, &self.settings, &mut self.state).await;
+        let wait_on_write = Self::statement_wait_on_write(&mut self.state);
+        Self::track_committed_writes(&mut self.connectors, wait_on_write).await;
         self.state.last_query = None;
         self.state.pending_proxy_reason = None;
+        if self
+            .state
+            .prepared
+            .get(id)
+            .is_some_and(|s| s.set_state.is_some())
+        {
+            return self.execute_set(id, params, exec_meta).await;
+        }
         let schema_search_path = self.connectors.noria.schema_search_path().to_vec();
         // Taken before the statement is borrowed, since that borrow spans the dispatch below and
         // the template is only applied afterwards. `None` for everything but the recognised
         // session-mutating shapes.
         let session_mutation = self.state.prepared.session_mutation(id).cloned();
+        self.state
+            .rls_coordinator(self.connectors.noria.upstream_database());
         let recording = self.event_recording();
         let cached_statement = self
             .state
@@ -1373,6 +1441,7 @@ where
         event.recording = recording;
         if event.recording {
             event.query.clone_from(&cached_statement.parsed_query);
+            event.catalog = self.connectors.noria.upstream_database().cloned();
         }
         event.query_id = cached_statement.query_id;
 
@@ -1385,6 +1454,8 @@ where
             .is_some_and(SqlQuery::is_write)
         {
             self.state.write_tracker.mark_write();
+        } else if cached_statement.unparsed {
+            self.state.write_tracker.mark_possible_write();
         }
 
         let session_vars = Arc::clone(self.connectors.noria.session_vars());
@@ -1425,14 +1496,43 @@ where
                 .unwrap_or(schema_search_path);
 
             let rewrite_context = RewriteContext::new(
-                self.settings.dialect.into(),
+                noria.dialect(),
                 self.state.schema_handle.get_catalog_retrying().await?,
                 search_path,
-            );
+                noria.upstream_database().cloned(),
+            )
+            .with_url_database(self.state.url_database.clone());
 
-            if matches!(new_migration_state, Some(MigrationState::Successful(_))) {
+            // A cache created with `LIMIT ?` serves a statement keeping its literal LIMIT too. It is
+            // filed under the form without the LIMIT, so the LIMIT comes off for the lookup and goes
+            // back after.
+            let query_status_cache = self.state.query_status_cache;
+            let stripped_form_served = |form: &mut ViewCreateRequest| {
+                if !has_topk_literal_limit(&form.statement) {
+                    return false;
+                }
+                let limit = mem::take(&mut form.statement.limit_clause);
+                let served = matches!(
+                    query_status_cache.try_query_migration_state(&*form).1,
+                    Some(MigrationState::Successful(_))
+                );
+                form.statement.limit_clause = limit;
+                served
+            };
+            if matches!(new_migration_state, Some(MigrationState::Successful(_)))
+                || cached_statement
+                    .view_request
+                    .as_mut()
+                    .is_some_and(stripped_form_served)
+            {
                 // Attempt to prepare on ReadySet
-                let _ = Self::update_noria_prepare(noria, cached_statement, &rewrite_context).await;
+                let _ = Self::update_noria_prepare(
+                    noria,
+                    self.state.query_status_cache,
+                    cached_statement,
+                    &rewrite_context,
+                )
+                .await;
             } else if let Some(MigrationState::Inlined(new_state)) = new_migration_state
                 && let MigrationState::Inlined(ref old_state) = cached_statement.migration_state
             {
@@ -1459,9 +1559,14 @@ where
                     if updated_view_cache
                         && matches!(cached_statement.prep.inner, PrepareResultInner::Upstream(_))
                     {
-                        if Self::update_noria_prepare(noria, cached_statement, &rewrite_context)
-                            .await
-                            .is_ok()
+                        if Self::update_noria_prepare(
+                            noria,
+                            self.state.query_status_cache,
+                            cached_statement,
+                            &rewrite_context,
+                        )
+                        .await
+                        .is_ok()
                         {
                             cached_statement.migration_state = MigrationState::Inlined(new_state);
                         }
@@ -1474,7 +1579,7 @@ where
 
         // The values this execute carries choose the cache keeping its literals inline, so it is
         // matched here; the statement's own plan stands for an execute matching none.
-        let inline = cached_statement
+        let mut inline = cached_statement
             .inline_literal_hit(self.state.query_status_cache, params)
             .filter(|(hit, ..)| {
                 // The session's rules for bypassing a cache apply to this one as to any other.
@@ -1493,11 +1598,18 @@ where
             });
 
         // A pending shallow statement has no cache to read until a later execute finds one.
-        let should_fallback = if cached_statement.migration_state.is_pending()
+        let mut should_fallback = if cached_statement.migration_state.is_pending()
             && cached_statement.shallow.is_some()
         {
             true
         } else {
+            // The policy of a cache can be loaded or changed after the prepare.
+            if cached_statement.shallow.is_none()
+                && let Some(id) = cached_statement.query_id
+                && let Some(policy) = self.state.query_status_cache.trx_cache_policy(&id)
+            {
+                cached_statement.trx_cache_policy = policy;
+            }
             let policy = cached_statement.trx_cache_policy;
             // Per-execute ACL gate: a statement prepared before a revocation sees the new
             // verdict here. Checked ahead of the ALWAYS pin, which it overrides.
@@ -1518,13 +1630,15 @@ where
             if let Some(reason) = acl_reason {
                 self.state.pending_proxy_reason = Some(reason);
                 true
-            } else if matches!(policy, TrxCachePolicy::Always) {
-                false
             } else {
-                let is_recovering = cached_statement.in_fallback_recovery(
-                    self.settings.query_max_failure_duration,
-                    self.settings.fallback_recovery_duration,
-                );
+                // ALWAYS pins the cache through fallback recovery and unsupported executes.
+                let pinned = matches!(policy, TrxCachePolicy::Always);
+                let is_recovering = !pinned
+                    && cached_statement.in_fallback_recovery(
+                        self.settings.query_max_failure_duration,
+                        self.settings.fallback_recovery_duration,
+                    );
+                let is_unsupported = !pinned && cached_statement.is_unsupported_execute();
                 let has_cache = matches!(
                     &cached_statement.prep.inner,
                     PrepareResultInner::Noria(_)
@@ -1538,8 +1652,7 @@ where
                         "deep"
                     };
                 // A bypassed cache is only worth reporting when the policy is why we fell back.
-                let record_skip =
-                    has_cache && !is_recovering && !cached_statement.is_unsupported_execute();
+                let record_skip = has_cache && !is_recovering && !is_unsupported;
                 let skip_reason = SelectRouter::cache_skip_reason(
                     self.state.proxy_state,
                     &mut self.state.write_tracker,
@@ -1560,10 +1673,33 @@ where
                     self.state.pending_proxy_reason = Some(reason);
                 }
 
-                cached_statement.is_unsupported_execute() || is_recovering || skip_reason.is_some()
+                is_unsupported || is_recovering || skip_reason.is_some()
             }
         };
 
+        let reads_deep_cache = match &cached_statement.prep.inner {
+            PrepareResultInner::Upstream(_) => inline.is_some(),
+            PrepareResultInner::NoriaAndUpstream(..) => !should_fallback,
+            // Only a session with an upstream writes.
+            PrepareResultInner::Noria(_) | PrepareResultInner::Shallow(_) => false,
+        };
+        let query_id = || match &inline {
+            Some((hit, ..)) => hit.query_id.to_string(),
+            None => (cached_statement.query_id.as_ref())
+                .map(|id| id.to_string())
+                .unwrap_or_default(),
+        };
+        if reads_deep_cache
+            && let Some(reason) = (self.state.write_tracker)
+                .wait_for_read_fence(self.state.write_acks.get(), query_id)
+                .await
+        {
+            self.state.pending_proxy_reason = Some(reason);
+            inline = None;
+            should_fallback = true;
+        }
+
+        let mut view_destroyed = false;
         let result = match &cached_statement.prep.inner {
             PrepareResultInner::Noria(prep) => match inline {
                 Some((hit, limit, offset)) => {
@@ -1662,6 +1798,7 @@ where
                         exec_meta,
                         cached_statement.execution_info.as_mut(),
                         &mut event,
+                        &mut view_destroyed,
                     )
                     .await
                 }
@@ -1683,7 +1820,7 @@ where
                 Self::execute_shallow(
                     Self::upstream_mut(upstream)?,
                     &self.state.shallow,
-                    self.state.rls_coordinator.as_ref(),
+                    self.state.rls_coordinator.get(),
                     self.connectors.session.as_ref(),
                     prep,
                     params,
@@ -1699,6 +1836,14 @@ where
                 .await
             }
         };
+
+        // The view the statement was bound to is gone, and its name may now belong to another
+        // query. Dropping the binding sends the next execute through the pending path, which
+        // resolves the query again.
+        if view_destroyed {
+            cached_statement.migration_state = MigrationState::Pending;
+            cached_statement.prep.make_upstream_only();
+        }
 
         // Mirror a session-mutating prepared statement (PostgREST's set_config
         // batch today; future SET LOCAL / SET ROLE shapes tomorrow) into the
@@ -1716,36 +1861,47 @@ where
             && let Some(template) = session_mutation.as_ref()
         {
             session_mutation::apply(template, params, session, registry);
+            self.state
+                .transaction_settings
+                .record_set_config(self.state.proxy_state, template);
         }
 
-        // Mirror a prepared `SET [LOCAL] SESSION AUTHORIZATION` once upstream
-        // has applied it, matching `query_adhoc_non_select` on the simple
-        // path. Without this the extended protocol changes the upstream
-        // identity while the mirror keeps the old one, and later scoped
-        // lookups would key against a stale partition.
         if result.is_ok()
             && let Some(session) = self.connectors.session.as_ref()
-            && let Some(SqlQuery::Set(SetStatement::SessionAuthorization(auth))) =
-                cached_statement.parsed_query.as_deref()
+            && let Some(SqlQuery::Discard(d)) = cached_statement.parsed_query.as_deref()
+            && d.object_type == DiscardObject::All
         {
-            Self::mirror_session_authorization(session, self.state.policy_registry.as_ref(), auth);
+            session.discard_all();
         }
 
-        // Mirror a prepared `SET [LOCAL] ROLE` once upstream has applied it, matching the simple
-        // path. Role membership is an authorization boundary, so a `SET ROLE` upstream rejects must
-        // not advance the mirror; gating on `result.is_ok()` (the execute outcome) enforces that.
         if result.is_ok()
             && let Some(session) = self.connectors.session.as_ref()
-            && let Some(SqlQuery::Set(set)) = cached_statement.parsed_query.as_deref()
+            && let Some(SqlQuery::ResetAll) = cached_statement.parsed_query.as_deref()
         {
-            Self::mirror_set_role(session, self.state.policy_registry.as_ref(), set);
+            self.state
+                .transaction_settings
+                .record_reset_all(self.state.proxy_state, session);
+            session.reset_all();
+        }
+
+        if result.is_ok()
+            && let Some(q) = cached_statement.parsed_query.as_deref()
+            && (matches!(q, SqlQuery::ResetAll)
+                || matches!(q, SqlQuery::Discard(d) if d.object_type == DiscardObject::All))
+        {
+            self.state
+                .transaction_settings
+                .record_reset::<Handler>(self.state.proxy_state);
         }
 
         if let Some(q) = &cached_statement.parsed_query {
             Self::update_transaction_boundaries(
                 &mut self.state.proxy_state,
                 &mut self.state.write_tracker,
+                &mut self.state.transaction_settings,
+                self.connectors.session.as_ref(),
                 q.as_ref(),
+                &result,
             );
         }
 
@@ -1768,12 +1924,102 @@ where
             }
         };
 
-        let staged = self
+        let prepare_proxy_reason = cached_statement.prepare_proxy_reason;
+        Self::finish_execute(
+            &mut self.state,
+            &self.settings,
+            event,
+            &result,
+            prepare_proxy_reason,
+        );
+
+        Self::hold_committed_write(&mut self.state, wait_on_write, &result).await;
+        let proxy_state = self.state.proxy_state;
+        result.map(|r| (r, proxy_state))
+    }
+
+    /// Execute a prepared `SET`, and apply its changes to Readyset's copy of the session state
+    /// once upstream accepts it.
+    async fn execute_set<'a>(
+        &'a mut self,
+        id: StatementId,
+        params: &[DfValue],
+        exec_meta: &'a DB::ExecMeta,
+    ) -> Result<(QueryResult<'a, DB>, ProxyState), DB::Error> {
+        let mut event = QueryExecutionEvent::new(EventType::Execute);
+        event.recording = self.event_recording();
+        let cached_statement = self
             .state
-            .pending_proxy_reason
-            .take()
-            .or(cached_statement.prepare_proxy_reason);
-        self.state.last_query = if self.state.query_log_sender.is_some() {
+            .prepared
+            .get(id)
+            .ok_or(PreparedStatementMissing { statement_id: id })?;
+        if event.recording {
+            event.query.clone_from(&cached_statement.parsed_query);
+            event.catalog = self.connectors.noria.upstream_database().cloned();
+        }
+
+        let result = match &cached_statement.prep.inner {
+            PrepareResultInner::Upstream(prep) => {
+                Self::execute_upstream(
+                    Self::upstream_mut(&mut self.connectors.upstream)?,
+                    prep,
+                    params,
+                    exec_meta,
+                    None,
+                    &mut event,
+                    false,
+                    None,
+                )
+                .await
+            }
+            _ => {
+                event.destination = Some(QueryDestination::Readyset(None));
+                Ok(QueryResult::Noria(noria_connector::QueryResult::Empty))
+            }
+        };
+
+        let parsed_query = cached_statement.parsed_query.clone();
+        let set_state = cached_statement.set_state.clone();
+        let prepare_proxy_reason = cached_statement.prepare_proxy_reason;
+        if result.is_ok()
+            && let Some(set_state) = set_state
+            && let Some(SqlQuery::Set(set)) = parsed_query.as_deref()
+        {
+            Self::apply_set(
+                set_state,
+                &mut self.connectors.noria,
+                self.connectors.session.as_deref(),
+                &self.settings,
+                &mut self.state,
+                set,
+            );
+            self.state
+                .transaction_settings
+                .record::<Handler>(self.state.proxy_state, set);
+        }
+
+        Self::finish_execute(
+            &mut self.state,
+            &self.settings,
+            event,
+            &result,
+            prepare_proxy_reason,
+        );
+
+        let proxy_state = self.state.proxy_state;
+        result.map(|r| (r, proxy_state))
+    }
+
+    /// Record a finished execute as the session's last statement, and log it.
+    fn finish_execute(
+        state: &mut BackendState<DB>,
+        settings: &BackendSettings,
+        mut event: QueryExecutionEvent,
+        result: &Result<QueryResult<'_, DB>, DB::Error>,
+        prepare_proxy_reason: Option<&'static str>,
+    ) {
+        let staged = state.pending_proxy_reason.take().or(prepare_proxy_reason);
+        state.last_query = if state.query_log_sender.is_some() {
             QueryInfo::from_event(&event)
         } else {
             // The event's next stop, `log_query`, only reads the timings: destination and
@@ -1781,16 +2027,13 @@ where
             QueryInfo::take_from_event(&mut event)
         }
         .map(|i| i.or_reason(staged));
-        self.state.last_warnings = shallow_warnings(&result);
+        state.last_warnings = shallow_warnings(result);
         log_query(
-            self.state.query_log_sender.as_ref(),
+            state.query_log_sender.as_ref(),
             event,
-            self.settings.slowlog,
-            self.settings.dialect,
+            settings.slowlog,
+            settings.dialect,
         );
-
-        let proxy_state = self.state.proxy_state;
-        result.map(|r| (r, proxy_state))
     }
 
     pub async fn remove_statement(&mut self, deallocate_id: DeallocateId) -> Result<(), DB::Error> {

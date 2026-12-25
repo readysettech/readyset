@@ -6,7 +6,10 @@ use postgres_types::Kind;
 use ps::PsqlValue;
 use ps::util::type_is_oid;
 use psql_srv as ps;
-use readyset_data::{Array, DfValue, parse_box, parse_path, parse_point};
+use readyset_data::{
+    Array, DfValue, map_timestamp, map_timestamp_to_date, parse_box, parse_interval, parse_path,
+    parse_point,
+};
 use readyset_decimal::Decimal;
 use tokio_postgres::types::Type;
 use tracing::{error, trace};
@@ -77,15 +80,17 @@ impl TryFrom<TypedDfValue<'_>> for PsqlValue {
             (ty, DfValue::TinyText(t)) if ty.name() == "citext" => {
                 Ok(PsqlValue::Text(t.as_str().into()))
             }
-            (&Type::TIMESTAMP, DfValue::TimestampTz(v)) => {
-                Ok(PsqlValue::Timestamp(v.to_chrono().naive_local()))
-            }
+            (&Type::TIMESTAMP, DfValue::TimestampTz(v)) => Ok(PsqlValue::Timestamp(map_timestamp(
+                v.to_chrono_or_infinity(),
+                |dt| dt.naive_local(),
+            ))),
             (&Type::TIMESTAMPTZ, DfValue::TimestampTz(v)) => {
-                Ok(PsqlValue::TimestampTz(v.to_chrono()))
+                Ok(PsqlValue::TimestampTz(v.to_chrono_or_infinity()))
             }
-            (&Type::DATE, DfValue::TimestampTz(v)) => {
-                Ok(PsqlValue::Date(v.to_chrono().naive_local().date()))
-            }
+            (&Type::DATE, DfValue::TimestampTz(v)) => Ok(PsqlValue::Date(map_timestamp_to_date(
+                v.to_chrono_or_infinity(),
+                |dt| dt.naive_local().date(),
+            ))),
             (&Type::TIME, DfValue::Time(t)) => Ok(PsqlValue::Time((t).into())),
             (&Type::BOOL, DfValue::UnsignedInt(v)) => Ok(PsqlValue::Bool(v != 0)),
             (&Type::BOOL, DfValue::Int(v)) => Ok(PsqlValue::Bool(v != 0)),
@@ -154,6 +159,17 @@ impl TryFrom<TypedDfValue<'_>> for PsqlValue {
                         })?,
                 ))
             }
+            (&Type::INTERVAL, ref i @ (DfValue::Text(_) | DfValue::TinyText(_))) => {
+                Ok(PsqlValue::Interval(
+                    <&str>::try_from(i)
+                        .map_err(|e| ps::Error::InternalError(e.to_string()))
+                        .and_then(|s| {
+                            parse_interval(s).map_err(|e| ps::Error::ParseError(e.to_string()))
+                        })?,
+                ))
+            }
+            (&Type::TS_VECTOR, DfValue::Text(v)) => Ok(PsqlValue::TsVector(v)),
+            (&Type::TS_VECTOR, DfValue::TinyText(t)) => Ok(PsqlValue::TsVector(t.as_str().into())),
             (&Type::BIT, DfValue::BitVector(ref b)) => Ok(PsqlValue::Bit(b.as_ref().clone())),
             (&Type::VARBIT, DfValue::BitVector(ref b)) => Ok(PsqlValue::VarBit(b.as_ref().clone())),
             (t, DfValue::Array(ref arr)) => match t.kind() {

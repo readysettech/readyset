@@ -11,7 +11,6 @@ use std::borrow::Cow;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use database_utils::tls::ServerCertVerification;
 use database_utils::{UpstreamServers, validate_servers};
 use itertools::Itertools;
 use readyset_client::consensus::mcp_tokens::McpTokenStore;
@@ -31,7 +30,6 @@ use readyset_client_metrics::{
 use readyset_data::{DfType, DfValue};
 use readyset_errors::{ReadySetError, ReadySetResult, internal, internal_err, unsupported};
 use readyset_metrics::metrics_handle;
-use readyset_rls::InvalidationSink;
 use readyset_server::STORAGE_RESET_MARKER;
 use readyset_shallow::CacheInfo;
 use readyset_sql::ast::{
@@ -40,8 +38,8 @@ use readyset_sql::ast::{
     CreateMcpTokenStatement, DropAllCachesStatement, DropMcpTokenStatement, DropUserStatement,
     ExplainStatement, FlushCacheStatement, McpTokenExpiresChange,
     McpTokenScope as ParserMcpTokenScope, ModifyUserAction, ModifyUserStatement,
-    ProxiedQueriesOptions, Relation, ShallowCacheAllowlistChange, ShallowCacheAllowlistKind,
-    ShowStatement, SqlQuery, TrxCachePolicy,
+    ProxiedQueriesOptions, Relation, SetReplicationPositionStatement, ShallowCacheAllowlistChange,
+    ShallowCacheAllowlistKind, ShowStatement, SqlIdentifier, SqlQuery, TrxCachePolicy,
 };
 use readyset_sql::{Dialect, DialectDisplay};
 use readyset_sql_passes::DetectBucketFunctions;
@@ -315,12 +313,21 @@ where
         // a table the registry has not yet observed, so we refuse the
         // cache rather than fall through to a `Plain` backing. With
         // RLS disabled every cache is created Plain.
-        // The relations and RLS analysis to register with the coordinator
-        // after the cache is created. `None` means RLS is disabled (no
-        // registry); the cache is plain and not coordinator-tracked.
-        let mut rls_registration: Option<(Vec<readyset_rls::Oid>, readyset_rls::CacheSessionDeps)> =
-            None;
-        if let Some(registry) = &state.policy_registry {
+        // The query's relations, the relations to register with the
+        // coordinator, and the RLS analysis, for use after the cache is
+        // created. `None` means RLS is disabled (no registry); the cache is
+        // plain and not coordinator-tracked.
+        let mut rls_registration: Option<(
+            Vec<readyset_rls::Oid>,
+            Vec<readyset_rls::Oid>,
+            readyset_rls::CacheSessionDeps,
+        )> = None;
+        let rls_catalog = match &state.rls_catalogs {
+            Some(rls_catalogs) => Some(rls_catalogs.get(shallow.database.as_deref()).await?),
+            None => None,
+        };
+        if let Some(rls_catalog) = &rls_catalog {
+            let registry = &rls_catalog.registry();
             let referenced_relations = match crate::rls_relations::extract_referenced_relation_oids(
                 &shallow.query,
                 registry,
@@ -342,21 +349,20 @@ where
                 // rather than parsing the human-readable text.
                 return Err(ReadySetError::Internal(reason.structured_display()));
             }
-            // Track every query-referenced relation, not only the
+            // Track every relation the analyzer reached, not only the
             // currently RLS-active ones, so RLS-6 lifecycle catches a
             // Plain cache when relrowsecurity later flips true on a
-            // table the cache references. Also include the analyzer's
-            // expanded RLS tables: for a view query the referenced relation
-            // is the view, but invalidation must key on the underlying base
-            // tables the policies live on, or a base-table policy change
-            // would never invalidate the view's cache.
-            let mut relations: Vec<readyset_rls::Oid> = referenced_relations;
-            for &t in analysis.rls_active_for_tables.iter() {
+            // table the cache references. For a view query that includes
+            // every view beneath it and every base table, so a change to
+            // any of them (a redefined view, a policy, an RLS flag)
+            // reaches the cache.
+            let mut relations: Vec<readyset_rls::Oid> = referenced_relations.clone();
+            for &t in analysis.visited_relations.iter() {
                 if !relations.contains(&t) {
                     relations.push(t);
                 }
             }
-            rls_registration = Some((relations, analysis));
+            rls_registration = Some((referenced_relations, relations, analysis));
         }
 
         state
@@ -387,43 +393,56 @@ where
                 // registers relation-only so `on_rls_flag_enabled` can find
                 // it when its relation later turns RLS-active.
                 if matches!(res, Ok(()))
-                    && let Some(coordinator) = &state.rls_coordinator
-                    && let Some((relations, analysis)) = &rls_registration
+                    && let Some(rls_catalog) = &rls_catalog
+                    && let Some((referenced_relations, relations, analysis)) = &rls_registration
                 {
-                    if analysis.rls_active_for_tables.is_empty() {
-                        coordinator.register_relations(query_id, relations.clone());
+                    let coordinator = rls_catalog.coordinator();
+                    // Functions register in their own index, so a redefined function at any
+                    // depth reaches the cache.
+                    let functions = analysis.visited_functions.to_vec();
+                    if analysis.rls_active_for_tables.is_empty()
+                        && analysis.session_rls_inputs.is_empty()
+                    {
+                        coordinator.register_relations(query_id, relations.clone(), functions);
                     } else {
                         coordinator.register_scoped(
                             query_id,
                             analysis.session_rls_inputs.clone(),
                             relations.clone(),
+                            functions,
                         );
                     }
 
-                    // Close the analyze->register race: the analyzer captured
-                    // `analysis.snapshot_generation`, but a catalog poll reload
-                    // can bump the generation and run its invalidation pass
-                    // before this cache entered the reverse index, skipping it.
-                    // If the generation advanced, re-apply the missed pass over
-                    // every tracked relation now that the cache is registered,
-                    // mirroring the poller's dispatch: a policy change refreshes
-                    // a scoped descriptor, and a relation that turned RLS-active
-                    // drops a plain cache that would otherwise serve one tenant's
-                    // rows to all. Iterating only `rls_active_for_tables` would
-                    // miss the plain-cache case, whose set is empty.
-                    if let Some(registry) = &state.policy_registry
-                        && registry.generation() != analysis.snapshot_generation
+                    // Close the analyze->register race: a catalog poll can
+                    // bump the generation and run its invalidation pass before
+                    // this cache entered the reverse index, skipping it. If the
+                    // generation advanced, re-analyze once against the current
+                    // registry now that the cache is registered. A matching
+                    // result means nothing the cache depends on changed,
+                    // whatever else the poll touched. A different one means a
+                    // view beneath it was redefined or a relation's RLS state
+                    // changed: drop the cache, remove its DDL, and fail the
+                    // CREATE CACHE so the caller retries against the new state.
+                    let registry = rls_catalog.registry();
+                    if registry.generation() != analysis.snapshot_generation
+                        && !readyset_rls::analyze_cache(&registry, referenced_relations)
+                            .same_dependencies(analysis)
                     {
-                        for &relid in relations.iter() {
-                            coordinator.on_relation_changed(relid);
-                            let now_rls_active = registry
-                                .flags_for(relid)
-                                .map(|f| f.relrowsecurity)
-                                .unwrap_or(false);
-                            if now_rls_active {
-                                coordinator.on_rls_flag_enabled(relid);
-                            }
-                        }
+                        coordinator.drop_registered(&query_id);
+                        let err = Err(ReadySetError::Internal(
+                            "rls_uncacheable[code=dependencies_changed]".into(),
+                        ));
+                        remove_ddl_on_error(
+                            &err,
+                            &state.authority,
+                            Some(ddl_req),
+                            Some(name),
+                            "shallow",
+                            |auth, req| async move { auth.remove_shallow_cache_ddl_request(req).await },
+                            quiet,
+                        )
+                        .await;
+                        return err;
                     }
                 }
 
@@ -489,8 +508,7 @@ where
                 let mut registration = None;
 
                 // Rewrite for deep.
-                let rewrite_context =
-                    Self::rewrite_context(connectors, settings, state, None).await?;
+                let rewrite_context = Self::rewrite_context(connectors, state, None).await?;
                 let schema_generation = rewrite_context.schema_generation();
                 let deep = if settings.cache_mode.is_shallow() {
                     Err(ReadySetError::Unsupported("shallow-only mode".into()))
@@ -534,7 +552,8 @@ where
                             query,
                             connectors.noria.schema_search_path().to_owned(),
                             query_orig,
-                        ))
+                        )
+                        .with_database(connectors.noria.upstream_database().cloned()))
                     }
                     Err(e) => Err(ReadySetError::UnparseableQuery(e)),
                 };
@@ -861,8 +880,8 @@ where
                 .remove_all_shallow_cache_ddl_requests()
                 .await?;
             state.shallow.drop_all_caches();
-            if let Some(coordinator) = &state.rls_coordinator {
-                coordinator.clear();
+            if let Some(rls_catalogs) = &state.rls_catalogs {
+                rls_catalogs.clear();
             }
             state.acl.matrix().clear();
         }
@@ -1077,17 +1096,26 @@ where
         });
 
         let select_schema = if exec_counts.is_some() {
-            create_dummy_schema!("query_id", "name", "query", "properties", "count")
+            create_dummy_schema!(
+                "query_id",
+                "name",
+                "query",
+                "properties",
+                "count",
+                "database"
+            )
         } else {
-            create_dummy_schema!("query_id", "name", "query", "properties")
+            create_dummy_schema!("query_id", "name", "query", "properties", "database")
         };
 
+        let url_database = Self::url_database(state).await;
         let mut rows = vec![];
-        let mut push_row = |query_id, name, query, properties, count| {
+        let mut push_row = |query_id, name, query, properties, count, database: Option<&str>| {
+            let database = database.unwrap_or_default().into();
             let row = if let Some(count) = count {
-                vec![query_id, name, query, properties, count]
+                vec![query_id, name, query, properties, count, database]
             } else {
-                vec![query_id, name, query, properties]
+                vec![query_id, name, query, properties, database]
             };
             rows.push(row);
         };
@@ -1114,8 +1142,9 @@ where
                     .as_ref()
                     .map(|c| c.get(&query_id).to_string().into());
                 let query_id = query_id.into();
+                let database = view.catalog.as_deref().or(url_database.as_deref());
 
-                push_row(query_id, name, query, properties, count);
+                push_row(query_id, name, query, properties, count, database);
             }
         }
         if matches!(cache_type, Some(CacheType::Shallow) | None) {
@@ -1157,8 +1186,9 @@ where
                     .as_ref()
                     .map(|c| c.get(&query_id).to_string().into());
                 let query_id = query_id.into();
+                let database = request.database.as_deref().or(url_database.as_deref());
 
-                push_row(query_id, name, query, properties, count);
+                push_row(query_id, name, query, properties, count, database);
             }
         }
 
@@ -1276,8 +1306,17 @@ where
         let servers: UpstreamServers = url
             .parse()
             .map_err(|_| internal_err!("invalid upstream URL"))?;
-        if Dialect::from(servers.database_type()) != settings.dialect {
+        let dialect = Dialect::from(servers.database_type());
+        if dialect != settings.dialect {
             internal!("wrong database type for upstream");
+        }
+        if dialect == Dialect::PostgreSQL
+            && servers.db_name().is_none()
+            && !settings.cache_mode.is_shallow()
+        {
+            unsupported!(
+                "When not in shallow cache only mode, an upstream URL must specify a database"
+            );
         }
         let shared = state
             .upstream_config
@@ -1285,7 +1324,12 @@ where
             .ok_or_else(|| internal_err!("upstream config is not configured"))?;
         let config = shared.read().await.clone();
         let current = config.upstream_servers()?;
-        let verification = ServerCertVerification::from(&config).await?;
+        if let Some(current) = &current
+            && current.db_name().is_some() != servers.db_name().is_some()
+        {
+            unsupported!("Cannot add or remove database in upstream URL");
+        }
+        let verification = config.server_cert_verification().await?;
         let outcome = validate_servers(
             current.as_ref(),
             &servers,
@@ -1349,6 +1393,15 @@ where
             }
         }
         false
+    }
+
+    /// Return the database that connections to the upstream URL use.
+    async fn url_database(state: &BackendState<DB>) -> Option<String> {
+        let config = state.upstream_config.as_ref()?.read().await;
+        config
+            .preferred_upstream_url()?
+            .connection_db_name()
+            .map(str::to_owned)
     }
 
     /// Persist a mutated allowed-users map to the Authority and swap it into the in-memory handle.
@@ -1610,7 +1663,7 @@ where
         deep: &ReadySetResult<ViewCreateRequest>,
         shallow: &ReadySetResult<ShallowViewRequest>,
     ) -> Option<CacheDDLRequest> {
-        let (unparsed_stmt, schema_search_path) = match (&create.inner, deep, shallow) {
+        let (unparsed_stmt, schema_search_path, catalog) = match (&create.inner, deep, shallow) {
             (CacheInner::Id(..), Ok(deep), _) => (
                 create_cache_statement(
                     DB::SQL_DIALECT,
@@ -1621,6 +1674,7 @@ where
                     &deep.statement.display(DB::SQL_DIALECT).to_string(),
                 ),
                 deep.schema_search_path.clone(),
+                deep.catalog.clone(),
             ),
             (CacheInner::Id(..), _, Ok(shallow)) => (
                 create_cache_statement(
@@ -1632,16 +1686,19 @@ where
                     &shallow.query_orig.to_string(),
                 ),
                 shallow.schema_search_path.clone(),
+                shallow.database.clone(),
             ),
             _ => (
                 create.unparsed_create_cache_statement.clone()?,
                 connectors.noria.schema_search_path().to_owned(),
+                connectors.noria.upstream_database().cloned(),
             ),
         };
         Some(CacheDDLRequest {
             unparsed_stmt,
             schema_search_path,
-            dialect: DB::SQL_DIALECT.into(),
+            catalog,
+            dialect: connectors.noria.dialect(),
             cache_name: None,
         })
     }
@@ -1670,8 +1727,8 @@ where
             SqlQuery::Explain(ExplainStatement::Domains) => {
                 connectors.noria.explain_domains().await
             }
-            SqlQuery::Explain(ExplainStatement::Caches) => {
-                Self::explain_caches(connectors, state).await
+            SqlQuery::Explain(ExplainStatement::Caches { all }) => {
+                Self::explain_caches(connectors, state, *all).await
             }
             SqlQuery::Explain(ExplainStatement::Materializations { for_cache }) => {
                 connectors
@@ -1884,6 +1941,7 @@ where
                             let marker = CacheDDLRequest {
                                 unparsed_stmt: drop_cache.display_unquoted().to_string(),
                                 schema_search_path: vec![],
+                                catalog: None,
                                 dialect: settings.dialect.into(),
                                 cache_name: None,
                             };
@@ -1988,6 +2046,14 @@ where
                 let mut tables = stmt.tables.clone();
                 connectors.noria.add_filter_tables(&mut tables).await
             }
+            SqlQuery::AlterReadySet(AlterReadysetStatement::AddDatabases(stmt)) => {
+                let databases = &stmt.databases;
+                connectors.noria.add_replication_catalogs(databases).await
+            }
+            SqlQuery::AlterReadySet(AlterReadysetStatement::DropDatabases(stmt)) => {
+                let databases = &stmt.databases;
+                connectors.noria.drop_replication_catalogs(databases).await
+            }
             SqlQuery::AlterReadySet(AlterReadysetStatement::EnterMaintenanceMode) => {
                 connectors.noria.enter_maintenance_mode().await
             }
@@ -2038,27 +2104,38 @@ where
             SqlQuery::AlterReadySet(AlterReadysetStatement::ChangeUpstream(
                 ChangeUpstreamStatement { url },
             )) => Self::change_upstream(settings, state, &mut connectors.noria, url).await,
-            SqlQuery::AlterReadySet(AlterReadysetStatement::StopReplication) => {
-                connectors.noria.stop_replication().await
+            SqlQuery::AlterReadySet(AlterReadysetStatement::StopReplication { channel }) => {
+                connectors.noria.stop_replication(channel.clone()).await
             }
-            SqlQuery::AlterReadySet(AlterReadysetStatement::StartReplication) => {
-                connectors.noria.start_replication().await
+            SqlQuery::AlterReadySet(AlterReadysetStatement::StartReplication { channel }) => {
+                connectors.noria.start_replication(channel.clone()).await
             }
-            SqlQuery::AlterReadySet(AlterReadysetStatement::SetReplicationPosition(stmt)) => {
+            SqlQuery::AlterReadySet(AlterReadysetStatement::SetReplicationPosition(
+                SetReplicationPositionStatement { position, channel },
+            )) => {
                 connectors
                     .noria
-                    .set_replication_position(&stmt.position)
+                    .set_replication_position(position, channel.clone())
                     .await
             }
             SqlQuery::AlterReadySet(AlterReadysetStatement::ChangeCdc(ChangeCdcStatement {
                 url,
             })) => {
+                // The parse error may hold credentials.
+                let servers = url
+                    .parse::<UpstreamServers>()
+                    .map_err(|_| internal_err!("invalid CDC URL"))?;
+                if Dialect::from(servers.database_type()) == Dialect::PostgreSQL
+                    && servers.db_name().is_none()
+                    && !settings.cache_mode.is_shallow()
+                {
+                    unsupported!(
+                        "When not in shallow cache only mode, a CDC URL must specify a database"
+                    );
+                }
                 let result = connectors.noria.change_cdc_url(url).await?;
                 // The controller stored the new list; keep this adapter's copy in step.
                 if let Some(config) = &state.upstream_config {
-                    let servers = url.parse::<UpstreamServers>().map_err(|_| {
-                        internal_err!("the controller accepted an invalid CDC list")
-                    })?;
                     config.write().await.cdc_db_url = servers.into_vec();
                 }
                 Ok(result)
@@ -2115,21 +2192,24 @@ where
         res
     }
 
-    /// Gets a list of all `CREATE CACHE ...` statements
+    /// Gets a list of all `CREATE CACHE ...` statements, with each cache's database if `all`
     async fn explain_caches(
         connectors: &mut BackendConnectors<DB>,
         state: &BackendState<DB>,
+        all: bool,
     ) -> ReadySetResult<noria_connector::QueryResult<'static>> {
-        let mut results: Vec<Vec<DfValue>> = connectors
-            .noria
-            .verbose_views(None, None)
-            .await?
+        // Without ALL, list only the session's database's caches.
+        let database = connectors.noria.upstream_database().cloned();
+        let views = connectors.noria.verbose_views(None, None).await?;
+        let mut results: Vec<(Option<SqlIdentifier>, String)> = views
             .into_iter()
+            .filter(|view| all || view.catalog == database)
             .map(|view| {
                 let off = state.query_status_cache.keeps_literals_inline(&view.name);
+                let catalog = view.catalog.clone();
                 let mut create = CreateCacheStatement::from(view);
                 create.autoparam.off = off;
-                vec![DfValue::from(create.display(DB::SQL_DIALECT).to_string())]
+                (catalog, create.display(DB::SQL_DIALECT).to_string())
             })
             .collect();
         results.extend(
@@ -2137,7 +2217,9 @@ where
                 .shallow
                 .list_caches(None, None)
                 .into_iter()
+                .filter(|info| all || info.request.database == database)
                 .map(|info| {
+                    let database = info.request.database.clone();
                     let quote = |id| DB::SQL_DIALECT.quote_identifier(id).to_string();
                     let prefix = match (DB::SQL_DIALECT, &info.request.schema_search_path[..]) {
                         (_, []) => String::new(),
@@ -2150,17 +2232,33 @@ where
                     let create = CreateCacheStatement::from(info)
                         .display(DB::SQL_DIALECT)
                         .to_string();
-                    (prefix, create)
+                    (database, prefix, create)
                 })
                 .sorted()
-                .map(|(prefix, create)| vec![DfValue::from(format!("{prefix}{create}"))]),
+                .map(|(database, prefix, create)| (database, format!("{prefix}{create}"))),
         );
 
-        let select_schema = create_dummy_schema!("query");
+        let url_database = Self::url_database(state).await;
+        let rows = results
+            .into_iter()
+            .map(|(database, query)| {
+                let mut row = vec![DfValue::from(query)];
+                if all {
+                    let database = database.as_deref().or(url_database.as_deref());
+                    row.push(database.unwrap_or_default().into());
+                }
+                row
+            })
+            .collect();
+        let select_schema = if all {
+            create_dummy_schema!("query", "database")
+        } else {
+            create_dummy_schema!("query")
+        };
 
         Ok(noria_connector::QueryResult::from_owned(
             select_schema,
-            vec![Results::new(results)],
+            vec![Results::new(rows)],
         ))
     }
 }

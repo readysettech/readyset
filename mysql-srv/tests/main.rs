@@ -25,15 +25,19 @@ use mysql_srv::{
 };
 use readyset_adapter_types::DeallocateId;
 use readyset_data::encoding::{Encoding, SingleByteCharset};
+use readyset_tls::{ServerCertVerification, TlsAcceptor, get_tls_client_config};
 use readyset_util::redacted::RedactedString;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
 use tokio::net::{TcpListener, TcpStream};
-use tokio_native_tls::native_tls;
+use tokio_rustls::TlsConnector;
+use tokio_rustls::rustls::pki_types::ServerName;
 
 static DEFAULT_CHARACTER_SET: u16 = myc::constants::UTF8_GENERAL_CI;
 
 const TEST_USER: &str = "user";
 const TEST_PASSWORD: &str = "password";
+/// Above u32::MAX, to check the handshake carries only the low 32 bits.
+const TEST_CONNECTION_ID: u64 = (1 << 32) + 42;
 
 struct TestingShim<Q, P, E, I, CU, W> {
     columns: Vec<Column>,
@@ -190,6 +194,10 @@ where
 
     fn version(&self) -> String {
         "8.0.26-readyset\0".to_string()
+    }
+
+    fn connection_id(&self) -> u64 {
+        TEST_CONNECTION_ID
     }
 
     fn client_encoding(&self) -> Encoding {
@@ -360,6 +368,23 @@ async fn it_connects() {
         move |_, _, _| unreachable!(),
     )
     .test(|_| Box::pin(async move {}))
+    .await;
+}
+
+#[tokio::test]
+async fn handshake_sends_low_32_bits_of_connection_id() {
+    TestingShim::new(
+        move |_, _| unreachable!(),
+        move |_| unreachable!(),
+        move |_, _, _| unreachable!(),
+        move |_| unreachable!(),
+        move |_, _, _| unreachable!(),
+    )
+    .test(|conn| {
+        Box::pin(async move {
+            assert_eq!(conn.id(), TEST_CONNECTION_ID as u32);
+        })
+    })
     .await;
 }
 
@@ -2183,14 +2208,14 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for CoalesceNextWrite<S> {
 #[tokio::test]
 async fn tls_handshake_sent_with_ssl_request() {
     let _ = AuthKeys::initialize(None);
-    let identity = native_tls::Identity::from_pkcs12(
-        include_bytes!("../../psql-srv/tests/tls_certs/keyStore.p12"),
-        "password",
-    )
-    .expect("identity");
-    let acceptor = Arc::new(tokio_native_tls::TlsAcceptor::from(
-        native_tls::TlsAcceptor::new(identity).expect("acceptor"),
-    ));
+    let acceptor = Arc::new(
+        TlsAcceptor::from_pkcs12(
+            include_bytes!("../../psql-srv/tests/tls_certs/keyStore.p12"),
+            "password",
+            &[],
+        )
+        .expect("acceptor"),
+    );
 
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let port = listener.local_addr().expect("local_addr").port();
@@ -2244,15 +2269,13 @@ async fn tls_handshake_sent_with_ssl_request() {
         inner: stream,
     };
 
-    let connector = tokio_native_tls::TlsConnector::from(
-        native_tls::TlsConnector::builder()
-            .danger_accept_invalid_certs(true)
-            .build()
-            .expect("connector"),
-    );
+    let connector = TlsConnector::from(Arc::new(
+        get_tls_client_config(&ServerCertVerification::None).expect("client config"),
+    ));
+    let server_name = ServerName::try_from("localhost").expect("server name");
     tokio::time::timeout(
         Duration::from_secs(10),
-        connector.connect("localhost", stream),
+        connector.connect(server_name, stream),
     )
     .await
     .expect("TLS handshake timed out")

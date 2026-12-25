@@ -1,6 +1,6 @@
 [patch.crates-io]
 moka = { git = "https://github.com/readysettech/moka", branch = "cost-aware-lfu" }
-mysql_async = { git = "https://github.com/readysettech/mysql_async", branch = "rs-v0.37.0" }
+mysql_async = { git = "https://github.com/readysettech/mysql_async", branch = "rs-v0.37.0-1" }
 postgres = { git = "https://github.com/readysettech/rust-postgres.git", tag = "readyset-20260625" }
 postgres-protocol = { git = "https://github.com/readysettech/rust-postgres.git", tag = "readyset-20260625" }
 postgres-types = { git = "https://github.com/readysettech/rust-postgres.git", tag = "readyset-20260625" }
@@ -65,6 +65,7 @@ members = [
     "readyset-sql-parsing",
     "readyset-sql-passes",
     "readyset-telemetry-reporter",
+    "readyset-tls",
     "readyset-tools",
     "readyset-tracing",
     "readyset-util",
@@ -89,7 +90,7 @@ resolver = "2"
 
 # versions are overridden by [patch.crates-io] above
 moka = { version = "*", features = ["future"] }
-mysql_async = { version = "*", features = ["native-tls-tls"] }
+mysql_async = { version = "*", features = ["rustls-tls"] }
 mysql_common = "*"
 postgres = "*"
 postgres-protocol = "*"
@@ -103,7 +104,6 @@ tokio-postgres = "*"
 ahash = "0.8"
 antithesis_sdk = { git = "https://github.com/antithesishq/antithesis-sdk-rust", branch = "spot-artificer", default-features = false }
 anyhow = "1.0.82"
-atoi = "3.1.0"
 assert_approx_eq = "1.1.0"
 async-bincode = "0.7.2"
 async-stream = "0.3.5"
@@ -187,7 +187,6 @@ md5 = "0.8.0"
 metrics = "0.24.0"
 metrics-exporter-prometheus = { version = "0.18.1", default-features = false }
 metrics-util = "0.20.0"
-native-tls = "0.2.11"
 ndarray = "0.17.2"
 nom = "7.1.3"
 nom_locate = "4.2.0"
@@ -206,12 +205,13 @@ opentelemetry-semantic-conventions = "0.33.1"
 opentelemetry_sdk = "0.33.1"
 parking_lot = "0.12.1"
 papaya = "0.2.3"
-paste = "1.0.14"
+pastey = "0.2.3"
+p12-keystore = "0.2.0"
 pem = "3.0.5"
 petgraph = "0.6"
 pin-project = "1.1"
+pg_interval = "0.6.0"
 pprof = "0.15"
-postgres-native-tls = "0.5.0"
 prometheus-parse = "0.2.5"
 pratt = "0.4.0"
 pretty_assertions = "1.4.0"
@@ -228,7 +228,7 @@ rayon = "1.11"
 rand_distr = "0.6"
 rand_regex = "0.19.0"
 regex = "1.10.4"
-reqwest = { version = "0.13.1", default-features = false, features = ["native-tls", "http2", "charset", "system-proxy"] }
+reqwest = { version = "0.13.1", default-features = false, features = ["rustls", "http2", "charset", "system-proxy"] }
 ringbuf = "0.5.0"
 rlimit = "0.11.0"
 rmp-serde = "1.2.0"
@@ -237,6 +237,8 @@ rocksdb = { version = "0.24.0", default-features = false, features = [
     "jemalloc",
     "multi-threaded-cf",
 ] }
+rustls = "0.23.46"
+rustls-native-certs = "0.8.3"
 rusty-fork = "0.3.0"
 rustix = { version = "1", features = ["time"] }
 rustyline = "18.0"
@@ -258,7 +260,9 @@ slotmap = "1.0.7"
 smallvec = { version = "1.13.2", default-features = false }
 socket2 = "0.6"
 sqlformat = "0.5.0"
-sqlparser = { git = "https://github.com/apache/datafusion-sqlparser-rs", rev = "f1854e47e463bbe8cd2f7c08fb008b7ced268598" }
+# Fork branch tokenizer-perf-on-f1854e47: upstream f1854e47 plus our closed PR
+# apache/datafusion-sqlparser-rs#2729, until upstream's planned tokenizer rewrite lands.
+sqlparser = { git = "https://github.com/readysettech/datafusion-sqlparser-rs", rev = "3200b963de99017f1eeb5c8357e193139e76431c" }
 stacker = "0.1"
 strawpoll = "0.2.3"
 streaming-iterator = "0.1"
@@ -276,8 +280,9 @@ tikv-jemalloc-sys = "0.6"
 tikv-jemallocator = "0.6"
 timekeeper = { version = "0.3.2", default-features = false }
 tokio = { version = "1.44", features = ["full"] }
-tokio-native-tls = "0.3.1"
+tokio-postgres-rustls = "0.14.0"
 tokio-retry = "0.3"
+tokio-rustls = "0.26.6"
 tokio-stream = { version = "0.1.15", features = ["sync"] }
 tokio-test = { version = "0.4.4" }
 tokio-util = "0.7.12"
@@ -298,6 +303,7 @@ uuid = "1.23"
 vec1 = "1.12.0"
 vec_map = "0.8.2"
 walkdir = "2.5.0"
+x509-cert = { version = "0.2.5", default-features = false, features = ["std"] }
 xxhash-rust = { version = "0.8.10", features = ["xxh3"] }
 yore = "2.1.1"
 

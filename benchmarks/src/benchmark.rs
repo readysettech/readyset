@@ -19,8 +19,8 @@ use enum_dispatch::enum_dispatch;
 use hdrhistogram::Histogram;
 use serde::{Deserialize, Serialize};
 
-use database_utils::tls::ServerCertVerification;
 use database_utils::{DatabaseConnection, DatabaseType, DatabaseURL};
+use readyset_tls::ServerCertVerification;
 
 use crate::utils::generate::DataGenerator;
 use crate::workload_emulator::WorkloadEmulator;

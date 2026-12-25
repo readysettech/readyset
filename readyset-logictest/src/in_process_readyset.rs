@@ -50,8 +50,12 @@ async fn start_noria_server(
         builder.set_straddled_joins(true);
         builder.set_post_lookup(true);
         builder.set_topk(true);
+        // Scripts covering paginated shapes opt in, so that a literal LIMIT/OFFSET lowers to a
+        // Paginate node and the adapter autoparameterizes the offset. Left off elsewhere: it also
+        // makes the server refuse a parameterized LIMIT, which other scripts use.
+        builder.set_pagination(run_opts.enable_pagination);
         builder.set_parsing_preset(run_opts.parsing_preset);
-        builder.set_dialect(run_opts.database_type.into());
+        builder.set_dialect(readyset_sql::Dialect::from(run_opts.database_type));
 
         if run_opts.enable_reuse {
             builder.set_reuse(Some(ReuseConfigType::Finkelstein))
@@ -222,7 +226,6 @@ async fn setup_adapter(
                 MySqlIntermediary::run_on_tcp(
                     readyset_mysql::Backend {
                         noria: make_backend!(MySqlUpstream, MySqlQueryHandler, Dialect::MySQL,),
-                        enable_statement_logging: false,
                     },
                     s,
                     false,

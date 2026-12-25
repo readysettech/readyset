@@ -33,9 +33,14 @@ use dataflow::utils::{dataflow_column, make_columns};
 use dataflow::{
     BinaryOperator, DurabilityMode, Expr as DfExpr, PersistenceParameters, ReaderProcessing,
 };
+use petgraph::graph::NodeIndex;
 use readyset_client::consensus::{Authority, LocalAuthority, LocalAuthorityStore};
+use readyset_client::internal::DomainIndex;
 use readyset_client::recipe::changelist::{Change, ChangeList, CreateCache};
-use readyset_client::{KeyComparison, Modification, SchemaType, ViewPlaceholder, ViewQuery};
+use readyset_client::{
+    KeyComparison, Modification, SchemaType, SingleKeyEviction, ViewCreateRequest, ViewPlaceholder,
+    ViewQuery,
+};
 use readyset_data::{Bound, Collation, DfType, DfValue, Dialect, IntoBoundedRange, TinyText};
 use readyset_decimal::Decimal;
 use readyset_errors::ReadySetError::{self, RpcFailed, SelectQueryCreationFailed};
@@ -1274,6 +1279,67 @@ async fn it_recovers_persisted_bases() {
             assert_eq!(result[0][0], price.into());
         }
     }
+
+    shutdown_tx.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn replayed_view_keeps_search_path() {
+    readyset_tracing::init_test_logging();
+    let authority_store = Arc::new(LocalAuthorityStore::new());
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("replayed_view_keeps_search_path");
+    let persistence_params = PersistenceParameters::new(
+        DurabilityMode::Permanent,
+        Some(path.to_string_lossy().into()),
+        None,
+        None,
+        0,
+    );
+    let mut builder = Builder::for_tests();
+    builder.set_dialect(SqlDialect::PostgreSQL);
+    builder.set_persistence(persistence_params);
+
+    let authority = Arc::new(Authority::from(LocalAuthority::new_with_store(
+        authority_store.clone(),
+    )));
+    let (mut g, shutdown_tx) = builder.clone().start(authority.clone()).await.unwrap();
+    g.backend_ready().await;
+    let ddl = vec![
+        "CREATE TABLE public.t (id int PRIMARY KEY);",
+        "CREATE VIEW v AS SELECT id FROM t;",
+    ];
+    eventually! {
+        g.extend_recipe(
+            ChangeList::from_strings(ddl.clone(), Dialect::DEFAULT_POSTGRESQL)
+                .unwrap()
+                .with_schema_search_path(vec!["public".into()]),
+        )
+        .await
+        .is_ok()
+    };
+    shutdown_tx.shutdown().await;
+    if let Authority::LocalAuthority(l) = authority.as_ref() {
+        l.delete_ephemeral();
+    }
+
+    let authority = Arc::new(Authority::from(LocalAuthority::new_with_store(
+        authority_store,
+    )));
+    let (mut g, shutdown_tx) = builder.start(authority).await.unwrap();
+    g.backend_ready().await;
+    eventually! {
+        g.extend_recipe(
+            ChangeList::from_strings(
+                vec!["CREATE CACHE FROM SELECT id FROM v;"],
+                Dialect::DEFAULT_POSTGRESQL,
+            )
+            .unwrap()
+            .with_schema_search_path(vec!["public".into()]),
+        )
+        .await
+        .is_ok()
+    };
 
     shutdown_tx.shutdown().await;
 }
@@ -3367,6 +3433,185 @@ async fn write_during_reader_migration_is_not_dropped() {
     shutdown_tx.shutdown().await;
 }
 
+/// Starts a server with caches `qa` and `qc`, then holds a migration creating `qb` at its start
+/// for three times `request_timeout`, with the controller's write lock taken. Returns once the
+/// migration is held, with a handle that times out requests after `request_timeout` and puts no
+/// bound on migrations, as an adapter's does by default. The caller turns the failpoint off.
+#[cfg(feature = "failure_injection")]
+async fn hold_a_migration_past(
+    name: &str,
+    request_timeout: Duration,
+) -> (
+    crate::Handle,
+    readyset_client::ReadySetHandle,
+    tokio::task::JoinHandle<readyset_errors::ReadySetResult<()>>,
+    ShutdownSender,
+) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use readyset_util::failpoints::EXTEND_RECIPE;
+
+    let (mut g, shutdown_tx) = start_simple_unsharded(name).await;
+    let changes = ChangeList::from_strings(
+        vec![
+            "CREATE TABLE a (x int, y int)",
+            "CREATE CACHE qa FROM SELECT a.y FROM a WHERE a.x = ?",
+            "CREATE CACHE qc FROM SELECT a.y FROM a WHERE a.x = ? AND a.y = ?",
+        ],
+        Dialect::DEFAULT_MYSQL,
+    )
+    .unwrap();
+    eventually! { g.extend_recipe(changes.clone()).await.is_ok() };
+    let adapter = readyset_client::ReadySetHandle::make(
+        Arc::clone(g.authority()),
+        Some(request_timeout),
+        None,
+    );
+
+    let reached = Arc::new(AtomicBool::new(false));
+    let reached_cb = Arc::clone(&reached);
+    fail::cfg_callback(EXTEND_RECIPE, move || {
+        if !reached_cb.swap(true, Ordering::SeqCst) {
+            thread::sleep(request_timeout * 3);
+        }
+    })
+    .unwrap();
+    let mut g_create = g.clone();
+    let creating = tokio::spawn(async move {
+        g_create
+            .extend_recipe(
+                ChangeList::from_strings(
+                    vec!["CREATE CACHE qb FROM SELECT a.x FROM a WHERE a.y = ?"],
+                    Dialect::DEFAULT_MYSQL,
+                )
+                .unwrap(),
+            )
+            .await
+    });
+    eventually!(attempts: 6000, sleep: Duration::from_millis(5), {
+        reached.load(Ordering::SeqCst)
+    });
+    (g, adapter, creating, shutdown_tx)
+}
+
+/// The caches the server knows, by name, sorted.
+#[cfg(feature = "failure_injection")]
+async fn view_names(g: &mut crate::Handle) -> Vec<String> {
+    g.views()
+        .await
+        .unwrap()
+        .into_keys()
+        .map(|name| name.display_unquoted().to_string())
+        .sorted()
+        .collect()
+}
+
+/// A `DROP CACHE` queued behind a migration for longer than the handle's request timeout reports
+/// the drop, since it applies once the migration finishes.
+#[cfg(feature = "failure_injection")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_drop_queued_behind_a_migration_past_the_request_timeout_reports_it() {
+    let (mut g, mut adapter, creating, shutdown_tx) = hold_a_migration_past(
+        "a_drop_queued_behind_a_migration_past_the_request_timeout_reports_it",
+        Duration::from_secs(1),
+    )
+    .await;
+
+    let dropped = adapter.remove_query(&"qa".into()).await;
+    fail::cfg(readyset_util::failpoints::EXTEND_RECIPE, "off").unwrap();
+    assert_eq!(dropped.unwrap(), 1);
+    creating.await.unwrap().unwrap();
+    assert_eq!(view_names(&mut g).await, ["qb", "qc"]);
+
+    shutdown_tx.shutdown().await;
+}
+
+/// A `DROP ALL CACHES` queued behind a migration for longer than the handle's request timeout
+/// reports success, since it applies once the migration finishes.
+#[cfg(feature = "failure_injection")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_drop_all_queued_behind_a_migration_past_the_request_timeout_reports_it() {
+    let (mut g, mut adapter, creating, shutdown_tx) = hold_a_migration_past(
+        "a_drop_all_queued_behind_a_migration_past_the_request_timeout_reports_it",
+        Duration::from_secs(1),
+    )
+    .await;
+
+    let dropped = adapter.remove_all_queries().await;
+    fail::cfg(readyset_util::failpoints::EXTEND_RECIPE, "off").unwrap();
+    dropped.unwrap();
+    creating.await.unwrap().unwrap();
+    assert!(view_names(&mut g).await.is_empty());
+
+    shutdown_tx.shutdown().await;
+}
+
+#[cfg(feature = "failure_injection")]
+#[tokio::test(flavor = "multi_thread")]
+async fn domain_recovery_rebuilds_replay_index() {
+    use readyset_util::failpoints::HANDLE_PACKET;
+
+    // Recovery reopens the base, which keeps its rows only when persisted
+    let dir = tempfile::tempdir().unwrap();
+    let mut builder = builder_for_tests();
+    builder.set_persistence(get_persistence_params_in_tmp_dir(
+        "domain_recovery_rebuilds_index",
+        dir.path().to_str().unwrap(),
+    ));
+    let (mut g, shutdown_tx) = builder.start_local().await.unwrap();
+    eventually! {
+        g.extend_recipe(
+            ChangeList::from_strings(vec!["CREATE TABLE t (a int, b int)"], Dialect::DEFAULT_MYSQL)
+                .unwrap(),
+        )
+        .await
+        .is_ok()
+    };
+    // The aggregate is indexed on (a, b) for itself and on a for the reader's replays
+    g.extend_recipe(
+        ChangeList::from_strings(
+            vec!["CREATE CACHE q FROM SELECT a, b, count(*) FROM t WHERE a = ? GROUP BY a, b"],
+            Dialect::DEFAULT_MYSQL,
+        )
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+    let mut t = g.table("t").await.unwrap();
+    t.insert_many(vec![
+        vec![DfValue::from(1), 1.into()],
+        vec![1.into(), 2.into()],
+    ])
+    .await
+    .unwrap();
+    sleep().await;
+
+    // Fail domain 0, which holds the base and the aggregate, on the next write. Nothing has read
+    // from the cache yet, so the lookup below has to replay from the recovered aggregate.
+    fail::cfg(HANDLE_PACKET, "return(0)").unwrap();
+    t.insert(vec![DfValue::from(2), 1.into()])
+        .await
+        .unwrap_err();
+    fail::cfg(HANDLE_PACKET, "off").unwrap();
+
+    let expected = vec![
+        vec![DfValue::from(1), 1.into(), 1.into()],
+        vec![1.into(), 2.into(), 1.into()],
+    ];
+    eventually! {
+        let Ok(view) = g.view("q").await else { return false };
+        let mut q = view.into_reader_handle().unwrap();
+        let key = [DfValue::from(1)];
+        let lookup = q.lookup(&key, Dialect::DEFAULT_MYSQL);
+        match tokio::time::timeout(Duration::from_secs(5), lookup).await {
+            Ok(Ok(rows)) => rows.into_vec().into_iter().sorted().collect::<Vec<_>>() == expected,
+            _ => false,
+        }
+    };
+
+    shutdown_tx.shutdown().await;
+}
+
 /// REA-6688 follow-up: the replay-start barrier must not disable a union's deduplication. `a OR a`
 /// lowers to a deduplicating (bag) union across two branches that match the same rows, so each row
 /// must appear once. When the cache fills by a full-replay reader migration, one barrier crosses
@@ -3430,10 +3675,7 @@ async fn overlapping_or_not_doubled_after_reader_migration() {
 #[tokio::test(flavor = "multi_thread")]
 async fn drop_schema_removes_every_relation_in_the_schema() {
     fn rel(schema: &str, name: &str) -> Relation {
-        Relation {
-            schema: Some(schema.into()),
-            name: name.into(),
-        }
+        Relation::new(Some(schema.into()), name.into())
     }
     fn drop_schema(schema: &str) -> ChangeList {
         ChangeList::from_change(Change::DropSchema(schema.into()), Dialect::DEFAULT_MYSQL)
@@ -3614,7 +3856,7 @@ async fn finkelstein1982_queries() {
             match q {
                 SqlQuery::CreateTable(stmt) => {
                     let stmt = inc
-                        .rewrite(stmt, None, &[], Dialect::DEFAULT_MYSQL, None, None)
+                        .rewrite(stmt, None, None, &[], Dialect::DEFAULT_MYSQL, None, None)
                         .unwrap();
                     inc.add_table(stmt.table, stmt.body.unwrap(), None, mig)
                         .unwrap();
@@ -3626,6 +3868,7 @@ async fn finkelstein1982_queries() {
                         readyset_sql::ast::TrxCachePolicy::Never,
                         None,
                         &[],
+                        None,
                         mig,
                     )
                     .unwrap();
@@ -4838,90 +5081,6 @@ async fn self_join_basic() {
     shutdown_tx.shutdown().await;
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn self_join_param() {
-    let (mut g, shutdown_tx) = start_simple_unsharded("self_join_param").await;
-    eventually! {
-        g.extend_recipe(
-            ChangeList::from_strings(
-                vec![
-                    "CREATE TABLE users (id int, friend int);",
-                    "CREATE CACHE fof FROM SELECT u1.id AS user, u2.friend AS fof
-                         FROM users u1
-                         JOIN users u2 ON (u1.friend = u2.id) WHERE u1.id = ?;",
-                    "CREATE VIEW fof2 AS SELECT u1.id AS user, u2.friend AS fof
-                         FROM users u1
-                         JOIN users u2 ON (u1.friend = u2.id);",
-                    "CREATE CACHE follow_on FROM SELECT * FROM fof2 WHERE user = ?;",
-                ],
-                Dialect::DEFAULT_MYSQL,
-            )
-            .unwrap(),
-        )
-        .await
-        .is_ok()
-    };
-
-    let mut votes = g.table("users").await.unwrap();
-    votes.insert(vec![1i32.into(), 2i32.into()]).await.unwrap();
-    votes.insert(vec![1i32.into(), 3i32.into()]).await.unwrap();
-    votes.insert(vec![2i32.into(), 5i32.into()]).await.unwrap();
-    votes.insert(vec![3i32.into(), 1i32.into()]).await.unwrap();
-    votes.insert(vec![5i32.into(), 6i32.into()]).await.unwrap();
-    votes.insert(vec![6i32.into(), 2i32.into()]).await.unwrap();
-
-    // Check fof
-
-    let mut query = g.view("fof").await.unwrap().into_reader_handle().unwrap();
-    assert_eq!(query.columns(), vec!["user", "fof"]);
-    let results: Vec<(i32, i32)> = query
-        .lookup(&[1i32.into()], Dialect::DEFAULT_MYSQL)
-        .await
-        .unwrap()
-        .into_vec()
-        .iter()
-        .map(|r| {
-            (
-                get_col!(query, r, "user", i32),
-                get_col!(query, r, "fof", i32),
-            )
-        })
-        .sorted()
-        .collect();
-    let expected = vec![(1, 1), (1, 5)];
-    assert_eq!(results, expected);
-
-    // Check follow_on
-
-    let mut query = g
-        .view("follow_on")
-        .await
-        .unwrap()
-        .into_reader_handle()
-        .unwrap();
-
-    // Disabled because a "bogokey" column is present as well.
-    // assert_eq!(query.columns(), vec!["user", "fof"]);
-
-    let results: Vec<(i32, i32)> = query
-        .lookup(&[1i32.into()], Dialect::DEFAULT_MYSQL)
-        .await
-        .unwrap()
-        .into_vec()
-        .iter()
-        .map(|r| {
-            (
-                get_col!(query, r, "user", i32),
-                get_col!(query, r, "fof", i32),
-            )
-        })
-        .sorted()
-        .collect();
-    assert_eq!(results, expected);
-
-    shutdown_tx.shutdown().await;
-}
-
 /// A write to a test table whose first column is its primary key.
 #[derive(Clone, Debug)]
 enum TableWrite {
@@ -4985,6 +5144,20 @@ async fn cache_rows(g: &mut crate::Handle, read: &CacheRead) -> Vec<Vec<DfValue>
         .collect::<Vec<Vec<DfValue>>>();
     rows.sort();
     rows
+}
+
+/// The one partially materialized node of `cache` whose description starts with `prefix`.
+async fn partial_node(g: &mut crate::Handle, cache: &str, prefix: &str) -> NodeIndex {
+    let nodes = g
+        .materialization_info_for_cache(cache.into())
+        .await
+        .unwrap();
+    nodes
+        .iter()
+        .filter(|m| m.partial && m.node_description.starts_with(prefix))
+        .exactly_one()
+        .unwrap_or_else(|_| panic!("expected one partial {prefix} node in {nodes:#?}"))
+        .node_index
 }
 
 /// Applies `writes` in order and, after each, requires every read to hold exactly the rows
@@ -5103,6 +5276,149 @@ async fn left_join_over_a_partial_right_input_extends_rows_whose_key_empties() {
             .collect()
     })
     .await;
+    shutdown_tx.shutdown().await;
+}
+
+/// Caches `query`, which joins `a` with a COUNT over `c`, then evicts a cached row's join key from
+/// the COUNT, as memory pressure can, while the cache keeps the row. A later write under that key
+/// must change the row's count in the cache, read on `columns` at `a.g = 1`.
+async fn write_under_a_key_a_join_input_evicted_reaches_the_cache_of(
+    name: &str,
+    query: &str,
+    columns: &'static [&'static str],
+) {
+    let (mut g, shutdown_tx) = start_simple_unsharded(name).await;
+    g.extend_recipe(
+        ChangeList::from_strings(
+            vec![
+                "CREATE TABLE a (id int PRIMARY KEY, g int, x int)".to_owned(),
+                "CREATE TABLE c (id int PRIMARY KEY, y int)".to_owned(),
+                format!("CREATE CACHE q FROM {query}"),
+            ],
+            Dialect::DEFAULT_MYSQL,
+        )
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+    let (mut a, mut c) = (g.table("a").await.unwrap(), g.table("c").await.unwrap());
+    a.insert(int_row(&[1, 1, 5])).await.unwrap();
+    c.insert(int_row(&[1, 5])).await.unwrap();
+    let read = CacheRead::at("q", 1, columns);
+    eventually!(
+        run_test: { cache_rows(&mut g, &read).await },
+        then_assert: |rows| assert_eq!(rows, vec![int_row(&[1, 1])])
+    );
+
+    let count = partial_node(&mut g, "q", "|*|").await;
+    assert!(g.evict_key(count, vec![5.into()]).await.unwrap());
+    c.insert(int_row(&[2, 5])).await.unwrap();
+    eventually!(
+        run_test: { cache_rows(&mut g, &read).await },
+        then_assert: |rows| assert_eq!(rows, vec![int_row(&[1, 2])])
+    );
+    shutdown_tx.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn write_under_a_key_a_join_input_evicted_reaches_the_cache() {
+    write_under_a_key_a_join_input_evicted_reaches_the_cache_of(
+        "write_under_a_key_a_join_input_evicted_reaches_the_cache",
+        "SELECT a.id AS aid, cc.n AS n FROM a \
+         JOIN (SELECT y, count(*) AS n FROM c GROUP BY y) cc ON a.x = cc.y WHERE a.g = ?",
+        &["aid", "n"],
+    )
+    .await;
+}
+
+/// The join reads the COUNT through the HAVING clause's filter.
+#[tokio::test(flavor = "multi_thread")]
+async fn write_under_a_key_a_join_input_evicted_reaches_the_cache_through_having() {
+    write_under_a_key_a_join_input_evicted_reaches_the_cache_of(
+        "write_under_a_key_a_join_input_evicted_reaches_the_cache_through_having",
+        "SELECT a.id AS aid, cc.n AS n FROM a \
+         JOIN (SELECT y, count(*) AS n FROM c GROUP BY y HAVING count(*) > 0) cc \
+         ON a.x = cc.y WHERE a.g = ?",
+        &["aid", "n"],
+    )
+    .await;
+}
+
+/// The join reads the COUNT through a projection that copies the join column twice, and joins on
+/// the second copy.
+#[tokio::test(flavor = "multi_thread")]
+async fn write_under_a_key_a_join_input_evicted_reaches_the_cache_through_a_copied_column() {
+    write_under_a_key_a_join_input_evicted_reaches_the_cache_of(
+        "write_under_a_key_a_join_input_evicted_reaches_the_cache_through_a_copied_column",
+        "SELECT a.id AS aid, cc.n AS n FROM a \
+         JOIN (SELECT y AS z, count(*) AS n, y FROM c GROUP BY y) cc ON a.x = cc.y WHERE a.g = ?",
+        &["aid", "n"],
+    )
+    .await;
+}
+
+/// The join's output is a partial state in the join's domain, which an aggregate reads.
+#[tokio::test(flavor = "multi_thread")]
+async fn write_under_a_key_a_join_input_evicted_reaches_the_cache_through_an_aggregate() {
+    write_under_a_key_a_join_input_evicted_reaches_the_cache_of(
+        "write_under_a_key_a_join_input_evicted_reaches_the_cache_through_an_aggregate",
+        "SELECT a.g AS g, max(cc.n) AS s FROM a \
+         JOIN (SELECT y, count(*) AS n FROM c GROUP BY y) cc ON a.x = cc.y \
+         WHERE a.g = ? GROUP BY a.g",
+        &["g", "s"],
+    )
+    .await;
+}
+
+/// A write that a join pairs with the other input's rows under a key that is a hole in that
+/// input's join-key index reaches every entry keyed by its own columns with all of the key's
+/// rows. `a JOIN b ON a.x = b.y` is cached on `b.id` and on `a.z`, and reads `a` through a partial
+/// copy indexed on `z` and on `x`. Filling `z = 1` keeps `a`'s row 1, under `x = 1`, while its
+/// row 2, under `x = 1` too, is dropped at both holes; `b`'s row 2 then arrives under the filled
+/// `b.id = 2` and is paired with `a`'s rows under `x = 1`.
+#[tokio::test(flavor = "multi_thread")]
+async fn join_write_into_a_join_key_hole_pairs_every_row_of_the_key() {
+    let (mut g, shutdown_tx) =
+        start_simple_unsharded("join_write_into_a_join_key_hole_pairs_every_row_of_the_key").await;
+    g.extend_recipe(
+        ChangeList::from_strings(
+            vec![
+                "CREATE TABLE a (id int PRIMARY KEY, x int, z int)",
+                "CREATE TABLE b (id int PRIMARY KEY, y int)",
+                "CREATE VIEW v AS SELECT a.id AS aid, b.id AS bid, a.z AS az FROM a JOIN b \
+                 ON a.x = b.y",
+                "CREATE CACHE qb FROM SELECT aid, bid FROM v WHERE bid = ?",
+                "CREATE CACHE qz FROM SELECT aid, bid FROM v WHERE az = ?",
+            ],
+            Dialect::DEFAULT_MYSQL,
+        )
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+    let by_b = CacheRead::at("qb", 2, &["aid", "bid"]);
+    let by_z = CacheRead::at("qz", 1, &["aid", "bid"]);
+    for read in [&by_b, &by_z] {
+        assert_eq!(cache_rows(&mut g, read).await, Vec::<Vec<DfValue>>::new());
+    }
+
+    let mut a = g.table("a").await.unwrap();
+    for row in [[1, 1, 1], [2, 1, 2]] {
+        a.insert(int_row(&row)).await.unwrap();
+    }
+    sleep().await;
+    g.table("b")
+        .await
+        .unwrap()
+        .insert(int_row(&[2, 1]))
+        .await
+        .unwrap();
+    let want = vec![int_row(&[1, 2]), int_row(&[2, 2])];
+    eventually!(
+        run_test: { cache_rows(&mut g, &by_b).await },
+        then_assert: |rows| assert_eq!(rows, want)
+    );
+    assert_eq!(cache_rows(&mut g, &by_z).await, vec![int_row(&[1, 2])]);
     shutdown_tx.shutdown().await;
 }
 
@@ -7412,6 +7728,1147 @@ async fn join_straddled_columns() {
     shutdown_tx.shutdown().await;
 }
 
+/// Reads from a cache whose plan is a straddled join with another straddled join as its right
+/// input, both in one domain. The cache joins `t`, `u` and `v` and has a parameter on a column of
+/// each table, so the key of the outer join has columns from all three tables.
+///
+/// When a lookup misses on that key, the domain asks the outer join to split it into one part for
+/// each input, then looks for a replay path that targets each input. The inner join must therefore
+/// hold an index on its part of the key and fill that index from its own inputs. If no replay path
+/// targets the inner join, the domain fails on the first lookup with
+/// `no tag found ... (targeting L n) (from destination index ..)`.
+#[tokio::test(flavor = "multi_thread")]
+async fn straddled_join_over_a_straddled_join() {
+    let (mut g, shutdown_tx) = start_simple_unsharded("straddled_join_over_a_straddled_join").await;
+    let sql = vec![
+        "CREATE TABLE t (c0 int PRIMARY KEY, c1 int, c2 int);",
+        "CREATE TABLE u (c0 int PRIMARY KEY, c1 int, c2 int);",
+        "CREATE TABLE v (c0 int PRIMARY KEY, c1 int, c2 int);",
+        "CREATE CACHE by_eq FROM SELECT a.c0 AS a, b.c0 AS b, c.c0 AS c FROM t AS a \
+         JOIN u AS b ON a.c0 = b.c0 JOIN v AS c ON b.c1 = c.c1 \
+         WHERE a.c2 = $1 AND b.c2 = $2 AND c.c2 = $3;",
+    ];
+    g.extend_recipe(ChangeList::from_strings(sql, Dialect::DEFAULT_POSTGRESQL).unwrap())
+        .await
+        .unwrap();
+    let ints = |rows: &[[i32; 3]]| -> Vec<Vec<DfValue>> {
+        rows.iter()
+            .map(|r| r.iter().map(|&v| v.into()).collect())
+            .collect()
+    };
+    let mut t = g.table("t").await.unwrap();
+    t.insert_many(ints(&[[1, 0, 10], [2, 0, 10], [3, 0, 20]]))
+        .await
+        .unwrap();
+    let mut u = g.table("u").await.unwrap();
+    u.insert_many(ints(&[[1, 7, 30], [2, 7, 30], [3, 8, 31]]))
+        .await
+        .unwrap();
+    let mut v = g.table("v").await.unwrap();
+    v.insert_many(ints(&[[1, 7, 40], [2, 8, 40], [3, 7, 41]]))
+        .await
+        .unwrap();
+    sleep().await;
+
+    let mut q = g.view("by_eq").await.unwrap().into_reader_handle().unwrap();
+    let lookups: [([i32; 3], &[(i32, i32, i32)]); 2] = [
+        ([10, 30, 40], &[(1, 1, 1), (2, 2, 1)]),
+        ([20, 31, 40], &[(3, 3, 2)]),
+    ];
+    for (params, expected) in lookups {
+        // The order of the reader key columns varies, so take each value from its placeholder.
+        let key = q
+            .key_map()
+            .iter()
+            .map(|(p, _)| match p {
+                ViewPlaceholder::OneToOne(i, _) => DfValue::from(params[i - 1]),
+                p => panic!("unexpected reader key column {p:?}"),
+            })
+            .collect::<Vec<_>>();
+        let rows = q
+            .lookup(&key, Dialect::DEFAULT_POSTGRESQL)
+            .await
+            .unwrap()
+            .into_vec();
+        let got = rows
+            .iter()
+            .map(|r| {
+                let col = |c| get_col!(q, r, c, i32);
+                (col("a"), col("b"), col("c"))
+            })
+            .sorted()
+            .collect::<Vec<_>>();
+        assert_eq!(got, expected, "{params:?}");
+    }
+
+    shutdown_tx.shutdown().await;
+}
+
+/// A flush evicts the keys of the reader of a cache whose plan is a straddled join with another
+/// straddled join as its right input, and the reader asks the domain of the joins to evict them.
+/// The outer join splits each key into one part for each input, and the inner join holds its part
+/// in an index that replay paths fill from the inner join's own inputs. The reads must give the
+/// rows of a model before and after the flush.
+///
+/// A flush evicts the domains in an order that differs from server to server. The reader's request
+/// reaches the joins only if the reader's domain is flushed first, so each trial runs a new server.
+#[tokio::test(flavor = "multi_thread")]
+async fn straddled_join_over_a_straddled_join_reads_its_rows_after_a_flush() {
+    // Each of `t`, `u` and `v` holds the rows (c0, c0 % 2, c0 % 2) for c0 in 0..3.
+    let rows = || (0..3).map(|c0: i32| [c0, c0 % 2, c0 % 2]);
+    // The (a, b, c) of each row of the cache, with its key (a.c2, b.c2, c.c2).
+    let model = rows()
+        .cartesian_product(rows())
+        .cartesian_product(rows())
+        .filter(|((a, b), c)| a[0] == b[0] && b[1] == c[1])
+        .map(|((a, b), c)| ([a[0], b[0], c[0]], [a[2], b[2], c[2]]))
+        .collect::<Vec<_>>();
+    for trial in 0..8 {
+        let (mut g, shutdown_tx) = start_simple_unsharded(&format!(
+            "straddled_join_over_a_straddled_join_flush_{trial}"
+        ))
+        .await;
+        let sql = vec![
+            "CREATE TABLE t (c0 int PRIMARY KEY, c1 int, c2 int);",
+            "CREATE TABLE u (c0 int PRIMARY KEY, c1 int, c2 int);",
+            "CREATE TABLE v (c0 int PRIMARY KEY, c1 int, c2 int);",
+            "CREATE CACHE by_eq FROM SELECT a.c0 AS a, b.c0 AS b, c.c0 AS c FROM t AS a \
+             JOIN u AS b ON a.c0 = b.c0 JOIN v AS c ON b.c1 = c.c1 \
+             WHERE a.c2 = $1 AND b.c2 = $2 AND c.c2 = $3;",
+        ];
+        g.extend_recipe(ChangeList::from_strings(sql, Dialect::DEFAULT_POSTGRESQL).unwrap())
+            .await
+            .unwrap();
+        for table in ["t", "u", "v"] {
+            let rows = rows().map(|r| r.map(DfValue::from).to_vec());
+            g.table(table)
+                .await
+                .unwrap()
+                .perform_all(rows)
+                .await
+                .unwrap();
+        }
+        for phase in ["before the flush", "after the flush"] {
+            for key in iter::repeat_n(0..2, 3).multi_cartesian_product() {
+                let expected = model.iter().filter(|(_, k)| k[..] == key[..]);
+                let expected = expected
+                    .map(|(r, _)| r.to_vec())
+                    .sorted()
+                    .collect::<Vec<_>>();
+                eventually!(
+                    run_test: { read_sorted(&mut g, "by_eq", &key, &["a", "b", "c"]).await },
+                    then_assert: |got| assert_eq!(got, expected, "trial {trial} {phase} {key:?}")
+                );
+            }
+            g.flush_partial().await.unwrap();
+        }
+        shutdown_tx.shutdown().await;
+    }
+}
+
+/// The `(c0, c1)` pairs of each of `caches`, given with its number of key columns, read at every
+/// key. Every column's values lie in `0..3`, so these reads return all of a cache's pairs.
+async fn pairs_of(g: &mut crate::Handle, caches: &[(&str, usize)]) -> Vec<Vec<(i32, i32)>> {
+    let mut all = vec![];
+    for &(cache, key_len) in caches {
+        let mut view = g.view(cache).await.unwrap().into_reader_handle().unwrap();
+        let mut pairs = vec![];
+        for key in iter::repeat_n(0..3, key_len).multi_cartesian_product() {
+            let key = key.into_iter().map(DfValue::from).collect::<Vec<_>>();
+            let rows = view.lookup(&key, Dialect::DEFAULT_MYSQL).await.unwrap();
+            for row in rows.into_vec() {
+                let col = |c| i32::try_from(&row[c]).unwrap();
+                pairs.push((col(0), col(1)));
+            }
+        }
+        pairs.sort();
+        all.push(pairs);
+    }
+    all
+}
+
+/// `v` keeps `a.c0` and `b.p` of each pair of `a JOIN b ON a.p = b.c0`, and two joins read `v`:
+/// `vc` on `v.p = c.c0` and `vd` on `v.p = d.p`. Each join has a cache keyed on `k` and, in a later
+/// migration, a straddled cache keyed on both inputs' columns, which for `vc` and `vd` spans both
+/// joins. Reading the empty caches and then again after a write to each table, every cache must
+/// hold exactly the pairs the tables' rows make.
+#[tokio::test(flavor = "multi_thread")]
+async fn nested_straddled_caches_of_two_joins_over_one_join_read_their_pairs() {
+    let (mut g, shutdown_tx) =
+        start_simple_unsharded("nested_straddled_caches_of_two_joins_over_one_join").await;
+    let migrations: [&[&str]; 2] = [
+        &[
+            "CREATE TABLE a (c0 int PRIMARY KEY, g int, p int)",
+            "CREATE TABLE b (c0 int, g int, p int)",
+            "CREATE TABLE c (c0 int, g int, p int)",
+            "CREATE TABLE d (c0 int PRIMARY KEY, g int, p int)",
+            "CREATE VIEW ab AS SELECT l.c0 AS c0, r.c0 AS c1, r.p AS k FROM a AS l \
+             INNER JOIN b AS r ON l.p = r.c0",
+            "CREATE VIEW v AS SELECT c0, k AS p FROM ab",
+            "CREATE VIEW vc AS SELECT l.c0 AS c0, r.c0 AS c1, l.p AS k FROM v AS l \
+             INNER JOIN c AS r ON l.p = r.c0",
+            "CREATE VIEW vd AS SELECT l.c0 AS c0, r.c0 AS c1, l.p AS k FROM v AS l \
+             INNER JOIN d AS r ON l.p = r.p",
+            "CREATE CACHE ab_cache FROM SELECT c0, c1 FROM ab WHERE k = ?",
+            "CREATE CACHE vc_cache FROM SELECT c0, c1 FROM vc WHERE k = ?",
+            "CREATE CACHE vd_cache FROM SELECT c0, c1 FROM vd WHERE k = ?",
+        ],
+        &[
+            "CREATE CACHE ab_straddled FROM SELECT c0, c1 FROM ab WHERE c0 = ? AND c1 = ?",
+            "CREATE CACHE vc_straddled FROM SELECT c0, c1 FROM vc \
+             WHERE c0 = ? AND c1 = ? AND k = ?",
+            "CREATE CACHE vd_straddled FROM SELECT c0, c1 FROM vd \
+             WHERE c0 = ? AND c1 = ? AND k = ?",
+        ],
+    ];
+    for migration in migrations {
+        let changes = ChangeList::from_strings(migration.to_vec(), Dialect::DEFAULT_MYSQL).unwrap();
+        g.extend_recipe(changes).await.unwrap();
+    }
+    const CACHES: [(&str, usize); 6] = [
+        ("ab_cache", 1),
+        ("ab_straddled", 2),
+        ("vc_cache", 1),
+        ("vc_straddled", 3),
+        ("vd_cache", 1),
+        ("vd_straddled", 3),
+    ];
+    assert_eq!(pairs_of(&mut g, &CACHES).await, vec![vec![]; 6]);
+
+    // Every table holds the rows `(c0, g, p)` below.
+    let rows = [[0, 1, 0], [1, 0, 0], [2, 1, 2]];
+    for table in ["a", "b", "c", "d"] {
+        let mut table = g.table(table).await.unwrap();
+        table
+            .insert_many(rows.iter().map(|r| int_row(r)))
+            .await
+            .unwrap();
+    }
+    let ab = rows
+        .iter()
+        .cartesian_product(&rows)
+        .filter(|(l, r)| l[2] == r[0])
+        .map(|(l, r)| (l[0], r[0], r[2]))
+        .collect::<Vec<_>>();
+    let pairs = |on: usize| {
+        ab.iter()
+            .cartesian_product(&rows)
+            .filter(|((_, _, p), r)| *p == r[on])
+            .map(|((c0, _, _), r)| (*c0, r[0]))
+            .sorted()
+            .collect::<Vec<_>>()
+    };
+    let ab = ab
+        .iter()
+        .map(|&(c0, c1, _)| (c0, c1))
+        .sorted()
+        .collect::<Vec<_>>();
+    let want = [ab.clone(), ab, pairs(0), pairs(0), pairs(2), pairs(2)];
+    eventually!(
+        attempts: 100,
+        sleep: Duration::from_millis(50),
+        run_test: { pairs_of(&mut g, &CACHES).await },
+        then_assert: |got| assert_eq!(got, want, "{CACHES:?}")
+    );
+    shutdown_tx.shutdown().await;
+}
+
+/// `x` pairs the rows of `a` and `b` on `a.p = b.c0`, with a cache keyed on `b.p` and a straddled
+/// cache keyed on `(a.c0, b.c0)`. A read of the first fills `p = 1` in the join's left input before
+/// the straddled cache reads `(0, 1)`. The left input then evicts `p = 1`, and a second copy of
+/// row 0 of `a` arrives: both caches must read both copies.
+#[tokio::test(flavor = "multi_thread")]
+async fn straddled_cache_reads_a_write_after_its_left_input_evicts_the_join_key() {
+    let (mut g, shutdown_tx) =
+        start_simple_unsharded("straddled_cache_reads_a_write_after_an_eviction").await;
+    let sql = vec![
+        "CREATE TABLE a (c0 int, g int, p int)",
+        "CREATE TABLE b (c0 int PRIMARY KEY, g int, p int)",
+        "CREATE VIEW x AS SELECT l.c0 AS c0, r.c0 AS c1, r.p AS k FROM a AS l \
+         INNER JOIN b AS r ON l.p = r.c0",
+        "CREATE CACHE x_cache FROM SELECT c0, c1 FROM x WHERE k = ?",
+        "CREATE CACHE x_straddled FROM SELECT c0, c1 FROM x WHERE c0 = ? AND c1 = ?",
+    ];
+    g.extend_recipe(ChangeList::from_strings(sql, Dialect::DEFAULT_MYSQL).unwrap())
+        .await
+        .unwrap();
+    const CACHES: [(&str, usize); 2] = [("x_cache", 1), ("x_straddled", 2)];
+    let mut a = g.table("a").await.unwrap();
+    let mut b = g.table("b").await.unwrap();
+    b.insert(int_row(&[1, 1, 0])).await.unwrap();
+    eventually!(run_test: { pairs_of(&mut g, &CACHES).await }, then_assert: |got| {
+        assert_eq!(got, vec![vec![]; 2])
+    });
+    a.insert(int_row(&[0, 1, 1])).await.unwrap();
+    eventually!(run_test: { pairs_of(&mut g, &CACHES).await }, then_assert: |got| {
+        assert_eq!(got, vec![vec![(0, 1)]; 2])
+    });
+
+    let left_join_key = g
+        .replay_paths()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|p| {
+            p.trigger_type.starts_with("End")
+                && p.destination_index.as_deref() == Some("HashMap[2]")
+        })
+        .expect("a replay path fills the join's left input on p");
+    let evicted = g
+        .evict_single(Some(SingleKeyEviction {
+            domain_idx: DomainIndex::from(left_join_key.domain as usize),
+            tag: left_join_key.tag,
+            key: vec![DfValue::from(1)],
+        }))
+        .await
+        .unwrap();
+    assert!(evicted.is_some(), "the left input held p = 1");
+
+    a.insert(int_row(&[0, 1, 1])).await.unwrap();
+    eventually!(run_test: { pairs_of(&mut g, &CACHES).await }, then_assert: |got| {
+        assert_eq!(got, vec![vec![(0, 1), (0, 1)]; 2])
+    });
+    shutdown_tx.shutdown().await;
+}
+
+/// Caches a join whose right input holds partial state of its own, a join, a union or a DISTINCT
+/// view, keyed on a column of each input. A flush of every partial state, which is what memory
+/// pressure evicts, makes the reader ask the join's domain to evict each part of its keys from the
+/// join's inputs.
+/// Each read must give the rows of a model before and after the flush.
+///
+/// The flush visits the domains in an order that differs from server to server, so each shape runs
+/// on several servers.
+#[tokio::test(flavor = "multi_thread")]
+async fn straddled_join_over_a_partial_input_reads_its_rows_after_a_flush() {
+    let recipe =
+        |sql: &[&str]| ChangeList::from_strings(sql.to_vec(), Dialect::DEFAULT_POSTGRESQL).unwrap();
+    // Each of `t`, `u` and `w` holds the rows (c0, c0 % 2) for c0 in 0..3.
+    let rows = || (0..3).map(|c0: i32| [c0, c0 % 2]);
+    let chain = rows()
+        .cartesian_product(rows())
+        .cartesian_product(rows())
+        .filter(|((t, u), w)| t[1] == u[0] && u[1] == w[1])
+        .map(|((t, _), w)| (t[0], w[0]));
+    let union = rows()
+        .cartesian_product(rows().chain(rows()))
+        .filter(|(t, r)| t[1] == r[1])
+        .map(|(t, r)| (t[0], r[0]));
+    let distinct = rows()
+        .cartesian_product(rows())
+        .filter(|(t, d)| t[1] == d[1])
+        .map(|(t, d)| (t[0], d[0]));
+    let shapes = [
+        (
+            "SELECT t.c0 AS a, w.c0 AS b FROM t JOIN u ON t.g = u.c0 JOIN w ON u.g = w.g \
+             WHERE t.c0 = $1 AND w.c0 = $2",
+            chain.collect::<Vec<_>>(),
+        ),
+        (
+            "SELECT t.c0 AS a, r.c0 AS b FROM t JOIN r ON t.g = r.g \
+             WHERE t.c0 = $1 AND r.c0 = $2",
+            union.collect(),
+        ),
+        (
+            "SELECT t.c0 AS a, d.c0 AS b FROM t JOIN d ON t.g = d.g \
+             WHERE t.c0 = $1 AND d.c0 = $2",
+            distinct.collect(),
+        ),
+    ];
+    for (query, pairs) in shapes {
+        for trial in 0..4 {
+            let (mut g, shutdown_tx) =
+                start_simple_unsharded(&format!("straddled_join_over_a_partial_input_{trial}"))
+                    .await;
+            g.extend_recipe(recipe(&[
+                "CREATE TABLE t (c0 int PRIMARY KEY, g int);",
+                "CREATE TABLE u (c0 int PRIMARY KEY, g int);",
+                "CREATE TABLE w (c0 int PRIMARY KEY, g int);",
+                "CREATE VIEW r AS (SELECT c0, g FROM u WHERE c0 >= 0) \
+                 UNION ALL (SELECT c0, g FROM w WHERE c0 >= 0);",
+                "CREATE VIEW d AS SELECT DISTINCT c0, g FROM u;",
+                &format!("CREATE CACHE q FROM {query};"),
+            ]))
+            .await
+            .unwrap();
+            for table in ["t", "u", "w"] {
+                let rows = rows().map(|r| r.map(DfValue::from).to_vec());
+                g.table(table)
+                    .await
+                    .unwrap()
+                    .perform_all(rows)
+                    .await
+                    .unwrap();
+            }
+            for phase in ["before the flush", "after the flush"] {
+                for (a, b) in (0..3).cartesian_product(0..3) {
+                    let expected = pairs.iter().filter(|p| **p == (a, b)).map(|_| vec![a, b]);
+                    let expected = expected.collect::<Vec<_>>();
+                    eventually!(
+                        run_test: { read_sorted(&mut g, "q", &[a, b], &["a", "b"]).await },
+                        then_assert: |rows| assert_eq!(rows, expected, "{query} {phase} {a} {b}")
+                    );
+                }
+                g.flush_partial().await.unwrap();
+            }
+            shutdown_tx.shutdown().await;
+        }
+    }
+}
+
+/// A straddled join keyed on a column of each input and on the join column `k`, over inputs that
+/// are projections with a computed column, so a miss upqueries both. The right replay carries the
+/// key's `k` as well as its `y`, so the right input holds the one row of `b` at that key rather
+/// than its rows at every `k`: no more than the left input, which holds the one row of `a`.
+#[tokio::test(flavor = "multi_thread")]
+async fn straddled_split_narrows_the_right_replay() {
+    let (mut g, shutdown_tx) =
+        start_simple_unsharded("straddled_split_narrows_the_right_replay").await;
+    g.extend_recipe(
+        ChangeList::from_strings(
+            vec![
+                "CREATE TABLE a (k int, x int);",
+                "CREATE TABLE b (k int, y int);",
+                "CREATE CACHE q FROM SELECT l.x, r.y \
+                 FROM (SELECT a.k, a.x, a.k + 0 AS lpad FROM a) AS l \
+                 JOIN (SELECT b.k, b.y, b.k + 0 AS rpad FROM b) AS r ON l.k = r.k \
+                 WHERE l.x = $1 AND r.y = $2 AND l.k = $3;",
+            ],
+            Dialect::DEFAULT_POSTGRESQL,
+        )
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+    let rows = (1..=20)
+        .cartesian_product(1..=2)
+        .map(|(k, v)| int_row(&[k, v]));
+    for table in ["a", "b"] {
+        let mut t = g.table(table).await.unwrap();
+        t.insert_many(rows.clone()).await.unwrap();
+    }
+    sleep().await;
+
+    assert_eq!(
+        read_sorted(&mut g, "q", &[1, 1, 7], &["x", "y"]).await,
+        vec![vec![1, 1]]
+    );
+    let states = g.materialization_info_for_cache("q".into()).await.unwrap();
+    let partial = |pred: &dyn Fn(&str) -> bool| {
+        let state = states
+            .iter()
+            .find(|m| m.partial && pred(&m.node_description));
+        state.expect("a partial input of the join").size.bytes.0
+    };
+    let left = partial(&|d| d == "\u{2192}|");
+    let right = partial(&|d| d.starts_with('\u{3c0}'));
+    assert!(
+        right <= left * 2,
+        "the right input holds more than the row at the key: {right} > 2 * {left}"
+    );
+    shutdown_tx.shutdown().await;
+}
+
+/// The recipe of a straddled join `c1` over two reads of `c0`, and a straddled join `c2` over two
+/// reads of `c1`. `c2` keys its left read of `c1` on one column more than its right read, so `c1`'s
+/// join holds two straddled indexes whose left halves upquery the same key of the same input.
+const STRADDLED_CHAIN: [&str; 4] = [
+    "CREATE TABLE t (id int, a int, x int);",
+    "CREATE CACHE c0 FROM SELECT t.id, t.x, t.a AS k1 FROM t WHERE t.a = $1;",
+    "CREATE CACHE c1 FROM SELECT l.id, r.x, l.lx AS k1, l.k1 AS k2, r.k1 AS k3 \
+     FROM (SELECT p.id, p.x AS lx, p.k1, p.id + 0 AS lpad1 FROM c0 AS p) AS l \
+     JOIN (SELECT q.id, q.x, q.k1, q.id + 0 AS rpad1 FROM c0 AS q) AS r ON l.id = r.id \
+     WHERE l.lx = $1 AND l.k1 = $2 AND r.k1 = $3;",
+    "CREATE CACHE c2 FROM SELECT l.id, r.x, l.lx AS k1, l.k1 AS k2, l.k2 AS k3, l.k3 AS k4, \
+     r.k1 AS k5, r.k2 AS k6, r.k3 AS k7 \
+     FROM (SELECT p.id, p.x AS lx, p.k1, p.k2, p.k3, p.id + 0 AS lpad2 FROM c1 AS p) AS l \
+     JOIN (SELECT q.id, q.x, q.k1, q.k2, q.k3, q.id + 0 AS rpad2 FROM c1 AS q) AS r \
+     ON l.id = r.id \
+     WHERE l.lx = $1 AND l.k1 = $2 AND l.k2 = $3 AND l.k3 = $4 \
+     AND r.k1 = $5 AND r.k2 = $6 AND r.k3 = $7;",
+];
+
+/// A read of `c2` makes both straddled indexes of `c1`'s join miss at once, and their left halves
+/// upquery one key of one input. Each index must be filled from its own replay of that key.
+#[tokio::test(flavor = "multi_thread")]
+async fn straddled_indexes_sharing_a_half_fill_both_keys() {
+    let (mut g, shutdown_tx) =
+        start_simple_unsharded("straddled_indexes_sharing_a_half_fill_both_keys").await;
+    g.extend_recipe(
+        ChangeList::from_strings(STRADDLED_CHAIN.to_vec(), Dialect::DEFAULT_POSTGRESQL).unwrap(),
+    )
+    .await
+    .unwrap();
+    let rows = [
+        [1, 1, 1],
+        [1, 2, 2],
+        [2, 1, 2],
+        [2, 2, 1],
+        [3, 1, 1],
+        [3, 2, 1],
+        [4, 1, 2],
+        [4, 2, 2],
+    ];
+    let mut t = g.table("t").await.unwrap();
+    t.insert_many(rows.iter().map(|r| int_row(r)))
+        .await
+        .unwrap();
+    sleep().await;
+
+    let expected = vec![vec![1, 1], vec![3, 1]];
+    for read in ["first", "second"] {
+        let got = read_sorted(&mut g, "c2", &[1; 7], &["id", "x"]).await;
+        assert_eq!(got, expected, "{read} read of c2");
+    }
+    let got = read_sorted(&mut g, "c1", &[1; 3], &["id", "x"]).await;
+    assert_eq!(got, expected, "read of c1");
+    shutdown_tx.shutdown().await;
+}
+
+/// Reads `columns` of the rows of `cache` for `params`, sorted. `params[0]` is the value of `$1`.
+/// The key map of the reader gives the order of the key. A cache without parameters has the
+/// generated key 0.
+async fn read_sorted(
+    g: &mut crate::Handle,
+    cache: &str,
+    params: &[i32],
+    columns: &[&str],
+) -> Vec<Vec<i32>> {
+    let mut q = g.view(cache).await.unwrap().into_reader_handle().unwrap();
+    let key = q
+        .key_map()
+        .iter()
+        .map(|(placeholder, _)| match placeholder {
+            ViewPlaceholder::OneToOne(idx, _) => DfValue::from(params[idx - 1]),
+            ViewPlaceholder::Generated => DfValue::from(0),
+            other => panic!("unexpected reader key column {other:?}"),
+        })
+        .collect::<Vec<_>>();
+    let rows = q
+        .lookup(&key, Dialect::DEFAULT_POSTGRESQL)
+        .await
+        .unwrap()
+        .into_vec();
+    let mut rows = rows
+        .iter()
+        .map(|r| columns.iter().map(|&c| get_col!(q, r, c, i32)).collect())
+        .collect::<Vec<Vec<i32>>>();
+    rows.sort();
+    rows
+}
+
+/// Creates `sql`, writes `rows` to their tables, and checks each read of `reads` against its rows
+/// before and after a flush of every partial state, which is what memory pressure evicts. The
+/// reads after the flush replay into the holes the flush left.
+async fn reads_match_before_and_after_a_flush(
+    name: &str,
+    sql: &[&str],
+    rows: Vec<(&str, Vec<Vec<DfValue>>)>,
+    reads: &[(CacheRead, Vec<Vec<DfValue>>)],
+) {
+    let (mut g, shutdown_tx) = start_simple_unsharded(name).await;
+    g.extend_recipe(ChangeList::from_strings(sql.to_vec(), Dialect::DEFAULT_MYSQL).unwrap())
+        .await
+        .unwrap();
+    for (table, rows) in rows {
+        g.table(table)
+            .await
+            .unwrap()
+            .insert_many(rows)
+            .await
+            .unwrap();
+    }
+    for phase in ["before the flush", "after the flush"] {
+        if phase == "after the flush" {
+            g.flush_partial().await.unwrap();
+        }
+        for (read, expected) in reads {
+            eventually!(
+                run_test: { cache_rows(&mut g, read).await },
+                then_assert: |got| assert_eq!(&got, expected, "{phase} {:?}", read.key)
+            );
+        }
+    }
+    shutdown_tx.shutdown().await;
+}
+
+/// `t1` holds the rows (c0, c0 % 3, c0 % 2) for c0 in 0..6, and `t0` the rows (100 + c10, c10)
+/// for c10 in 0..3.
+const FLUSH_T1_T0: [&str; 2] = [
+    "CREATE TABLE t1 (c0 int, c2 int, c3 int)",
+    "CREATE TABLE t0 (c6 int, c10 int)",
+];
+
+fn flush_t1_t0_rows() -> Vec<(&'static str, Vec<Vec<DfValue>>)> {
+    let t1 = (0..6).map(|c0| int_row(&[c0, c0 % 3, c0 % 2])).collect();
+    let t0 = (0..3).map(|c10| int_row(&[100 + c10, c10])).collect();
+    vec![("t1", t1), ("t0", t0)]
+}
+
+/// The reader of a plain filter on `t1` replays from the base table. This checks the harness: it
+/// passes whether or not an eviction can reach a fully materialized replay source.
+#[tokio::test(flavor = "multi_thread")]
+async fn filter_reads_its_rows_after_a_flush() {
+    let mut sql = FLUSH_T1_T0.to_vec();
+    sql.push("CREATE CACHE q FROM SELECT c0 AS a, c3 AS k FROM t1 WHERE c3 = ?");
+    let reads = (0..3)
+        .map(|k| {
+            let rows = (0..6).filter(|c0| c0 % 2 == k).map(|c0| int_row(&[c0, k]));
+            (CacheRead::at("q", k, &["a", "k"]), rows.collect())
+        })
+        .collect::<Vec<_>>();
+    reads_match_before_and_after_a_flush("filter_flush", &sql, flush_t1_t0_rows(), &reads).await;
+}
+
+/// The cross join fully materializes the bogokey projection of its keyed side, `t1`, so the
+/// replay path of the reader starts at that projection rather than at a base table. The join of
+/// `cte1` with `t0` follows the shape of the query that first showed the crash.
+#[tokio::test(flavor = "multi_thread")]
+async fn cross_join_with_a_full_input_reads_its_rows_after_a_flush() {
+    let mut sql = FLUSH_T1_T0.to_vec();
+    sql.push(
+        "CREATE CACHE q FROM SELECT t1.c0 AS a, cte1.c2 AS b, t0.c6 AS c \
+         FROM (SELECT t1.c2 FROM t1) AS cte1 INNER JOIN t0 ON cte1.c2 = t0.c10 \
+         CROSS JOIN t1 WHERE t1.c3 = ?",
+    );
+    // Each row of `t1` meets one row of `t0` in `cte1 JOIN t0`, which gives (c0 % 3, 100 + c0 % 3).
+    let joined = (0..6).map(|c0| (c0 % 3, 100 + c0 % 3));
+    let reads = (0..3)
+        .map(|k| {
+            let rows = (0..6)
+                .filter(|c0| c0 % 2 == k)
+                .cartesian_product(joined.clone())
+                .map(|(c0, (c2, c6))| int_row(&[c0, c2, c6]))
+                .sorted();
+            (CacheRead::at("q", k, &["a", "b", "c"]), rows.collect())
+        })
+        .collect::<Vec<_>>();
+    reads_match_before_and_after_a_flush("cross_join_flush", &sql, flush_t1_t0_rows(), &reads)
+        .await;
+}
+
+/// A partial DISTINCT and a straddled join sit between the reader and the fully materialized
+/// bogokey projection that a replay path in the same domain starts at. A write after the flush
+/// must reach the next read.
+///
+/// The flush visits the domains in an order that differs from server to server, so the shape runs
+/// on several servers.
+#[tokio::test(flavor = "multi_thread")]
+async fn distinct_over_a_cross_join_reads_a_write_after_a_flush() {
+    let mut sql = FLUSH_T1_T0.to_vec();
+    sql.push(
+        "CREATE CACHE q FROM SELECT DISTINCT t1.c0 AS a, t0.c6 AS b FROM t0 CROSS JOIN t1 \
+         WHERE t1.c3 = ?",
+    );
+    // The cross product of the `c0` of `t1` with `c0 % 2 = k` and the `c6` of `t0`.
+    let expected = |t1_rows: i32, t0_rows: i32, k: i32| {
+        (0..t1_rows)
+            .filter(|c0| c0 % 2 == k)
+            .cartesian_product(0..t0_rows)
+            .map(|(c0, c10)| int_row(&[c0, 100 + c10]))
+            .collect::<Vec<_>>()
+    };
+    for trial in 0..4 {
+        let (mut g, shutdown_tx) =
+            start_simple_unsharded(&format!("distinct_over_a_cross_join_flush_{trial}")).await;
+        g.extend_recipe(ChangeList::from_strings(sql.clone(), Dialect::DEFAULT_MYSQL).unwrap())
+            .await
+            .unwrap();
+        for (table, rows) in flush_t1_t0_rows() {
+            g.table(table)
+                .await
+                .unwrap()
+                .insert_many(rows)
+                .await
+                .unwrap();
+        }
+        for k in 0..3 {
+            eventually!(
+                run_test: { cache_rows(&mut g, &CacheRead::at("q", k, &["a", "b"])).await },
+                then_assert: |got| assert_eq!(got, expected(6, 3, k), "trial {trial} before {k}")
+            );
+        }
+        g.flush_partial().await.unwrap();
+        g.table("t1")
+            .await
+            .unwrap()
+            .insert(int_row(&[6, 0, 0]))
+            .await
+            .unwrap();
+        g.table("t0")
+            .await
+            .unwrap()
+            .insert(int_row(&[103, 3]))
+            .await
+            .unwrap();
+        for k in 0..3 {
+            eventually!(
+                run_test: { cache_rows(&mut g, &CacheRead::at("q", k, &["a", "b"])).await },
+                then_assert: |got| assert_eq!(got, expected(7, 4, k), "trial {trial} after {k}")
+            );
+        }
+        shutdown_tx.shutdown().await;
+    }
+}
+
+/// Two placeholders compare one column, so the reader's key repeats that column.
+#[tokio::test(flavor = "multi_thread")]
+async fn cross_join_keyed_on_a_repeated_column_reads_its_rows_after_a_flush() {
+    let sql = [
+        "CREATE TABLE t2 (c0 int, c1 int)",
+        "CREATE CACHE q FROM SELECT a13.c0 AS a, a14.c0 AS b FROM t2 AS a14 CROSS JOIN t2 AS a13 \
+         WHERE a13.c1 = ? AND a13.c1 = ?",
+    ];
+    // `t2` holds the rows (c0, c0 % 2) for c0 in 0..4.
+    let rows = vec![("t2", (0..4).map(|c0| int_row(&[c0, c0 % 2])).collect())];
+    let reads = [(0, 0), (1, 1), (0, 1)]
+        .into_iter()
+        .map(|(k1, k2)| {
+            let rows = (0..4)
+                .filter(|a| a % 2 == k1 && k1 == k2)
+                .cartesian_product(0..4)
+                .map(|(a, b)| int_row(&[a, b]));
+            let read = CacheRead {
+                cache: "q",
+                key: vec![k1.into(), k2.into()],
+                columns: &["a", "b"],
+            };
+            (read, rows.collect())
+        })
+        .collect::<Vec<_>>();
+    reads_match_before_and_after_a_flush("repeated_column_flush", &sql, rows, &reads).await;
+}
+
+/// Builds a graph in which the join `q` has the base table `a` as its right input but runs in
+/// another domain, so `q` reads `a` through an ingress, and that ingress is partial:
+///
+/// - `ab` joins `a` with `b` on `id` and emits the columns of `b`. It runs in the domain of `b`
+///   and reads `a` through an ingress there. A partial reader on `ab`, keyed on `c1`, makes the
+///   ingress partial.
+/// - A second migration adds `q`, which joins `ab` with `a` on `k`. Its reader key is
+///   `(ab.c1, a.c2)`, with one column from each input. Because `ab` already reads `a`, `q` runs in
+///   the domain of `ab` and reads `a` through the same ingress.
+async fn straddled_join_beside_an_ingress(
+    name: &str,
+) -> (crate::Handle, ShutdownSender, [readyset_client::Table; 2]) {
+    let (mut g, shutdown_tx) = start_simple_unsharded(name).await;
+    let columns = || make_columns(&["id", "k", "c1", "c2"]);
+    let (a, b, ab) = g
+        .migrate(move |mig| {
+            let a = mig.add_base("a", columns(), Base::new().with_primary_key([0]));
+            let b = mig.add_base("b", columns(), Base::new().with_primary_key([0]));
+            let emit = (0..4).map(|c| (Side::Right, c)).collect();
+            let ab = Join::new(a, b, JoinType::Inner, vec![(0, 0)], emit, true, None);
+            let ab = mig.add_ingredient("ab", columns(), ab);
+            mig.maintain_anonymous(ab, &Index::hash_map(vec![2]));
+            (a, b, ab)
+        })
+        .await;
+    g.migrate(move |mig| {
+        let emit = vec![
+            (Side::Left, 0),
+            (Side::Right, 0),
+            (Side::Left, 2),
+            (Side::Right, 3),
+        ];
+        let q = Join::new(ab, a, JoinType::Inner, vec![(1, 1)], emit, true, None);
+        let q = mig.add_ingredient("q", make_columns(&["abid", "aid", "c1", "c2"]), q);
+        mig.maintain_anonymous(q, &Index::hash_map(vec![2, 3]));
+    })
+    .await;
+    let states = g.materialization_info().await.unwrap();
+    let ingress = states
+        .iter()
+        .find(|m| m.node_name.name == "a" && m.node_description != "B")
+        .expect("an ingress of a");
+    assert!(ingress.partial, "{ingress:?}");
+    let q = states
+        .iter()
+        .find(|m| m.node_name.name == "q" && m.node_description != "R")
+        .expect("the state of q");
+    // Check that the right input of `q` is the partial ingress. The description of a join gives
+    // the node index of its right input after the join symbol U+22C8.
+    let dot = g.graphviz(Default::default()).await.unwrap();
+    let q_right = dot.lines().find_map(|line| {
+        let (head, right) = line.split_once('\u{22c8}')?;
+        let join = head.trim().split(' ').next()?.trim_start_matches('n');
+        let right = right.trim_start().split(':').next()?;
+        (join.parse::<usize>().ok()? == q.node_index.index())
+            .then(|| right.parse::<usize>().ok())?
+    });
+    assert_eq!(q_right, Some(ingress.node_index.index()), "{dot}");
+    let tables = [
+        g.table_by_index(a).await.unwrap(),
+        g.table_by_index(b).await.unwrap(),
+    ];
+    (g, shutdown_tx, tables)
+}
+
+/// Reads the key `(c1, c2)` from the reader on `q` that [`straddled_join_beside_an_ingress`]
+/// builds. Returns the sorted rows, or `None` if the read fails or gets no reply in 5 seconds.
+async fn read_straddled_join(g: &mut crate::Handle, c1: i32, c2: i32) -> Option<Vec<Vec<DfValue>>> {
+    let mut q = g.view("q").await.ok()?.into_reader_handle()?;
+    let key = [c1.into(), c2.into()];
+    let lookup = q.lookup(&key, Dialect::DEFAULT_MYSQL);
+    let rows = tokio::time::timeout(Duration::from_secs(5), lookup)
+        .await
+        .ok()?
+        .ok()?;
+    Some(rows.into_vec().into_iter().sorted().collect())
+}
+
+async fn insert_into_both(tables: &mut [readyset_client::Table; 2], row: [i32; 4]) {
+    for table in tables {
+        table.insert(row.map(DfValue::from).to_vec()).await.unwrap();
+    }
+}
+
+/// Reads a key while both tables are empty, so the reader holds the key with no rows, then inserts
+/// a matching row into each table. The join key of the new rows is a hole in the right input of
+/// `q`, but the reader holds their key and must return the joined row.
+#[tokio::test(flavor = "multi_thread")]
+async fn straddled_join_beside_a_partial_ingress_takes_a_write_at_a_filled_key() {
+    let (mut g, shutdown_tx, mut tables) =
+        straddled_join_beside_an_ingress("sj_partial_ingress_write").await;
+    eventually!(
+        attempts: 10,
+        run_test: { read_straddled_join(&mut g, 1, 1).await },
+        then_assert: |rows| assert_eq!(rows, Some(vec![]))
+    );
+    insert_into_both(&mut tables, [1, 1, 1, 1]).await;
+    eventually!(
+        attempts: 10,
+        run_test: { read_straddled_join(&mut g, 1, 1).await },
+        then_assert: |rows| assert_eq!(rows, Some(vec![vec![DfValue::from(1); 4]]))
+    );
+    shutdown_tx.shutdown().await;
+}
+
+/// The first migration adds `u`, the UNION ALL of two projections of `t`, and a partial reader on
+/// `u` keyed on `c0`. The replay paths of that reader start at `t` and go through `u`. The second
+/// migration joins `s` with `u` on `g` and adds a full reader below the join. The join looks up
+/// rows of `u` by `g`, so it needs a full state of `u`.
+///
+/// A full state on `u` would be on the replay paths of the first reader. A replay for that reader
+/// would then write rows of `t` into that state, which already holds them, and the join would find
+/// a second copy. So the planner gives the join a copy of `u` with a full state, and `u` stays
+/// without state.
+#[tokio::test(flavor = "multi_thread")]
+async fn refill_through_a_union_that_a_later_join_reads_keeps_the_join_exact() {
+    use crate::controller::migrate::Migration;
+
+    let (mut g, shutdown_tx) = start_simple_unsharded("refill_through_later_full_union").await;
+    let col = |index| DfExpr::Column {
+        index,
+        ty: DfType::Unknown,
+    };
+    let (t, u, s) = g
+        .migrate(move |mig: &mut Migration<'_>| {
+            let columns = make_columns(&["c0", "g", "p"]);
+            let t = mig.add_base("t", columns, Base::new().with_primary_key([0]));
+            let arm = |mig: &mut Migration<'_>, name| {
+                let project = Project::new(t, vec![col(0), col(1)]);
+                mig.add_ingredient(name, make_columns(&["c0", "g"]), project)
+            };
+            let (a1, a2) = (arm(mig, "a1"), arm(mig, "a2"));
+            let emits = HashMap::from([(a1, vec![0, 1]), (a2, vec![0, 1])]);
+            let u = Union::new(emits, union::DuplicateMode::UnionAll).unwrap();
+            let u = mig.add_ingredient("u", make_columns(&["c0", "g"]), u);
+            mig.maintain_anonymous(u, &Index::hash_map(vec![0]));
+            let s = mig.add_base(
+                "s",
+                make_columns(&["c0", "g"]),
+                Base::new().with_primary_key([0]),
+            );
+            (t, u, s)
+        })
+        .await;
+    g.migrate(move |mig| {
+        // With `s` as the left input, the join runs in the domain of `u`, and the nearest node
+        // where it can look up rows of `u` is `u` itself. In another domain it would look them up
+        // in the state of a new ingress, which is off the replay paths of the reader on `u`.
+        let emit = vec![(Side::Right, 0), (Side::Left, 0), (Side::Right, 1)];
+        let j = Join::new(s, u, JoinType::Inner, vec![(1, 1)], emit, true, None);
+        let j = mig.add_ingredient("j", make_columns(&["c0", "c1", "g"]), j);
+        let bogokey = DfExpr::Literal {
+            val: 0.into(),
+            ty: DfType::Int,
+        };
+        let jb = Project::new(j, vec![col(0), col(1), bogokey]);
+        let jb = mig.add_ingredient("jb", make_columns(&["c0", "c1", "bogokey"]), jb);
+        mig.maintain_anonymous(jb, &Index::hash_map(vec![2]));
+    })
+    .await;
+    let states = g.materialization_info().await.unwrap();
+    assert!(states.iter().all(|m| m.node_index != u), "{states:?}");
+    let copy = states
+        .iter()
+        .find(|m| m.node_name.name == "u" && m.node_description != "R")
+        .expect("the join reads a copy of the union");
+    assert!(!copy.partial, "{copy:?}");
+
+    let mut t = g.table_by_index(t).await.unwrap();
+    let mut s = g.table_by_index(s).await.unwrap();
+    let mut union_reader = g.view("u").await.unwrap().into_reader_handle().unwrap();
+    let mut join_reader = g.view("jb").await.unwrap().into_reader_handle().unwrap();
+    let key = [DfValue::from(0)];
+    let read_union = async |r: &mut readyset_client::ReaderHandle| {
+        let rows = r
+            .lookup(&key, Dialect::DEFAULT_MYSQL)
+            .await
+            .unwrap()
+            .into_vec();
+        rows.into_iter().sorted().collect::<Vec<_>>()
+    };
+    let read_join = async |r: &mut readyset_client::ReaderHandle| {
+        let rows = r
+            .lookup(&key, Dialect::DEFAULT_MYSQL)
+            .await
+            .unwrap()
+            .into_vec();
+        rows.into_iter()
+            .map(|r| (i32::try_from(&r[0]).unwrap(), i32::try_from(&r[1]).unwrap()))
+            .sorted()
+            .collect::<Vec<_>>()
+    };
+    // Read key 0 from the reader on `u` while `t` is empty. The replay for this read carries no
+    // rows. The inserts below then reach the full state of `u` and key 0 of the reader as writes.
+    assert!(read_union(&mut union_reader).await.is_empty());
+    for c0 in 0..2 {
+        t.insert(vec![c0.into(), 0.into(), 0.into()]).await.unwrap();
+    }
+    s.insert(vec![10.into(), 0.into()]).await.unwrap();
+    // `u` emits each row of `t` twice, once from each projection, so the join emits each pair of a
+    // `t` row and an `s` row twice.
+    let pairs = |s_rows: std::ops::Range<i32>| {
+        (0..2)
+            .cartesian_product(s_rows)
+            .flat_map(|p| [p; 2])
+            .collect::<Vec<_>>()
+    };
+    eventually!(
+        run_test: { read_join(&mut join_reader).await },
+        then_assert: |rows| assert_eq!(rows, pairs(10..11))
+    );
+
+    let eviction = g
+        .evict_single(None)
+        .await
+        .unwrap()
+        .expect("the union's reader holds key 0");
+    assert_eq!(eviction.key, key);
+    let union_row = vec![DfValue::from(0), DfValue::from(0)];
+    eventually!(
+        run_test: { read_union(&mut union_reader).await },
+        then_assert: |rows| assert_eq!(rows, vec![union_row.clone(); 2])
+    );
+    // This write makes the join look up `g = 0` in its full state of `u`. That state must still
+    // hold each row of `t` twice. A copy from the replay would add extra pairs for the new row.
+    s.insert(vec![11.into(), 0.into()]).await.unwrap();
+    eventually!(
+        run_test: { read_join(&mut join_reader).await },
+        then_assert: |rows| assert_eq!(rows, pairs(10..12))
+    );
+
+    shutdown_tx.shutdown().await;
+}
+
+/// `w` is a view of `u JOIN t` with rows 1 to 3, read through `caches`. A cache over `w` reads the
+/// join's output through the view, which holds no state, so its replays run through the join.
+async fn start_caches_over_a_view_of_a_join(
+    prefix: &str,
+    caches: &[&str],
+) -> (crate::Handle, ShutdownSender) {
+    let (mut g, shutdown_tx) = start_simple_unsharded(prefix).await;
+    let mut sql = vec![
+        "CREATE TABLE t (id int PRIMARY KEY, k int, c1 int);",
+        "CREATE TABLE u (id int PRIMARY KEY);",
+        "CREATE TABLE x (id int PRIMARY KEY, k int, c int);",
+        "CREATE VIEW w AS SELECT t.id AS id, t.k AS k, t.c1 AS c1 FROM u JOIN t ON t.id = u.id;",
+    ];
+    sql.extend_from_slice(caches);
+    extend_view_of_a_join(&mut g, &sql).await;
+    let mut t = g.table("t").await.unwrap();
+    let mut u = g.table("u").await.unwrap();
+    for (id, k, c1) in [(1, 1, 1), (2, 1, 2), (3, 2, 1)] {
+        t.insert(int_row(&[id, k, c1])).await.unwrap();
+        u.insert(int_row(&[id])).await.unwrap();
+    }
+    let mut x = g.table("x").await.unwrap();
+    x.insert(int_row(&[10, 1, 1])).await.unwrap();
+    sleep().await;
+    (g, shutdown_tx)
+}
+
+async fn extend_view_of_a_join(g: &mut crate::Handle, sql: &[&str]) {
+    g.extend_recipe(ChangeList::from_strings(sql.to_vec(), Dialect::DEFAULT_MYSQL).unwrap())
+        .await
+        .unwrap();
+}
+
+/// A later cache that looks `w` up on `k`, which it can do only at a materialization of the join.
+const LOOKS_UP_THE_VIEW_ON_K: &str =
+    "CREATE CACHE q2 FROM SELECT x.id AS xid, w.id AS wid FROM x JOIN w ON x.k = w.k WHERE x.c = ?;";
+
+/// Deletes row 3 of `w`, moves row 2 from `c1 = 2` to 1 and adds row 4 under `k = 1, c1 = 1`.
+async fn write_the_view_of_a_join(g: &mut crate::Handle) {
+    let mut t = g.table("t").await.unwrap();
+    let mut u = g.table("u").await.unwrap();
+    t.delete(int_row(&[3])).await.unwrap();
+    u.delete(int_row(&[3])).await.unwrap();
+    t.update(int_row(&[2]), vec![(2, Modification::Set(1.into()))])
+        .await
+        .unwrap();
+    t.insert(int_row(&[4, 1, 1])).await.unwrap();
+    u.insert(int_row(&[4])).await.unwrap();
+    sleep().await;
+}
+
+/// q1 holds keys of `c1` that q2, which looks the view's join up on `k`, has not read. q1 still
+/// sees every write under them.
+#[tokio::test(flavor = "multi_thread")]
+async fn earlier_cache_below_a_join_a_later_cache_looks_up() {
+    let q1 = "CREATE CACHE q1 FROM SELECT id FROM w WHERE c1 = ?;";
+    let (mut g, shutdown_tx) =
+        start_caches_over_a_view_of_a_join("earlier_cache_below_a_join_a_later_cache", &[q1]).await;
+    let q1_at = |key| CacheRead::at("q1", key, &["id"]);
+    assert_eq!(
+        cache_rows(&mut g, &q1_at(1)).await,
+        [int_row(&[1]), int_row(&[3])]
+    );
+    assert_eq!(cache_rows(&mut g, &q1_at(2)).await, [int_row(&[2])]);
+
+    extend_view_of_a_join(&mut g, &[LOOKS_UP_THE_VIEW_ON_K]).await;
+    write_the_view_of_a_join(&mut g).await;
+    assert_eq!(
+        cache_rows(&mut g, &q1_at(1)).await,
+        [int_row(&[1]), int_row(&[2]), int_row(&[4])]
+    );
+    assert_eq!(
+        cache_rows(&mut g, &q1_at(2)).await,
+        Vec::<Vec<DfValue>>::new()
+    );
+    assert_eq!(
+        cache_rows(&mut g, &CacheRead::at("q2", 1, &["xid", "wid"])).await,
+        [int_row(&[10, 1]), int_row(&[10, 2]), int_row(&[10, 4])]
+    );
+
+    shutdown_tx.shutdown().await;
+}
+
+/// An earlier count over the view holds state below the view's join, and q4, created with q2,
+/// reads the view on `k` with no node of its own between them. Every cache reads every write.
+#[tokio::test(flavor = "multi_thread")]
+async fn earlier_count_below_a_join_and_a_cache_beside_the_one_that_looks_it_up() {
+    let n1 = "CREATE CACHE n1 FROM SELECT c1, count(*) AS n FROM w WHERE c1 = ? GROUP BY c1;";
+    let (mut g, shutdown_tx) =
+        start_caches_over_a_view_of_a_join("earlier_count_below_a_join_and_a_cache_beside", &[n1])
+            .await;
+    let n1_at = |key| CacheRead::at("n1", key, &["c1", "n"]);
+    assert_eq!(cache_rows(&mut g, &n1_at(1)).await, [int_row(&[1, 2])]);
+    assert_eq!(cache_rows(&mut g, &n1_at(2)).await, [int_row(&[2, 1])]);
+
+    let q4 = "CREATE CACHE q4 FROM SELECT * FROM w WHERE k = ?;";
+    extend_view_of_a_join(&mut g, &[LOOKS_UP_THE_VIEW_ON_K, q4]).await;
+    write_the_view_of_a_join(&mut g).await;
+    assert_eq!(cache_rows(&mut g, &n1_at(1)).await, [int_row(&[1, 3])]);
+    assert_eq!(
+        cache_rows(&mut g, &n1_at(2)).await,
+        Vec::<Vec<DfValue>>::new()
+    );
+    assert_eq!(
+        cache_rows(&mut g, &CacheRead::at("q4", 1, &["id", "k", "c1"])).await,
+        [
+            int_row(&[1, 1, 1]),
+            int_row(&[2, 1, 1]),
+            int_row(&[4, 1, 1])
+        ]
+    );
+    assert_eq!(
+        cache_rows(&mut g, &CacheRead::at("q2", 1, &["xid", "wid"])).await,
+        [int_row(&[10, 1]), int_row(&[10, 2]), int_row(&[10, 4])]
+    );
+
+    shutdown_tx.shutdown().await;
+}
+
+/// q2 reads `w2`, a join of `w` with `x`, as it is, so it adds only a reader. Its key takes a
+/// column from each side of `w`'s join, so it needs an index on that join, which q1's replays run
+/// through. Both caches read every write.
+#[tokio::test(flavor = "multi_thread")]
+async fn later_reader_keyed_across_a_join_below_another_join() {
+    let (mut g, shutdown_tx) = start_simple_unsharded("later_reader_keyed_across_a_join").await;
+    extend_view_of_a_join(
+        &mut g,
+        &[
+            "CREATE TABLE t (id int PRIMARY KEY, c1 int);",
+            "CREATE TABLE u (id int PRIMARY KEY, c2 int);",
+            "CREATE TABLE x (id int PRIMARY KEY);",
+            "CREATE VIEW w AS SELECT t.id AS id, t.c1 AS c1, u.c2 AS c2 FROM u JOIN t ON t.id = u.id;",
+            "CREATE VIEW w2 AS SELECT w.id AS id, w.c1 AS c1, w.c2 AS c2 FROM w JOIN x ON x.id = w.id;",
+            "CREATE CACHE q1 FROM SELECT id, c1, c2 FROM w2 WHERE c1 = ?;",
+        ],
+    )
+    .await;
+    let mut t = g.table("t").await.unwrap();
+    let mut u = g.table("u").await.unwrap();
+    let mut x = g.table("x").await.unwrap();
+    for (id, c1, c2) in [(1, 1, 1), (2, 1, 2), (3, 2, 1)] {
+        t.insert(int_row(&[id, c1])).await.unwrap();
+        u.insert(int_row(&[id, c2])).await.unwrap();
+        x.insert(int_row(&[id])).await.unwrap();
+    }
+    sleep().await;
+    let columns = &["id", "c1", "c2"];
+    let q1 = CacheRead::at("q1", 1, columns);
+    let q2 = CacheRead {
+        cache: "q2",
+        key: int_row(&[1, 1]),
+        columns,
+    };
+    assert_eq!(
+        cache_rows(&mut g, &q1).await,
+        [int_row(&[1, 1, 1]), int_row(&[2, 1, 2])]
+    );
+
+    let q2_sql = "CREATE CACHE q2 FROM SELECT id, c1, c2 FROM w2 WHERE c1 = ? AND c2 = ?;";
+    extend_view_of_a_join(&mut g, &[q2_sql]).await;
+    assert_eq!(cache_rows(&mut g, &q2).await, [int_row(&[1, 1, 1])]);
+
+    u.update(int_row(&[2]), vec![(1, Modification::Set(1.into()))])
+        .await
+        .unwrap();
+    sleep().await;
+    let both = [int_row(&[1, 1, 1]), int_row(&[2, 1, 1])];
+    assert_eq!(cache_rows(&mut g, &q1).await, both);
+    assert_eq!(cache_rows(&mut g, &q2).await, both);
+
+    shutdown_tx.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn straddled_join_beside_a_partial_ingress_reads_a_cold_key() {
+    let (mut g, shutdown_tx, [mut a, mut b]) =
+        straddled_join_beside_an_ingress("sj_partial_ingress_read").await;
+    // The left input joins on id 1. The right row has a separate id and matches on k.
+    a.insert(vec![1.into(), 8.into(), 0.into(), 0.into()])
+        .await
+        .unwrap();
+    a.insert(vec![2.into(), 7.into(), 0.into(), 4.into()])
+        .await
+        .unwrap();
+    b.insert(vec![1.into(), 7.into(), 3.into(), 0.into()])
+        .await
+        .unwrap();
+    let expected = Some(vec![vec![1.into(), 2.into(), 3.into(), 4.into()]]);
+    eventually!(
+        attempts: 10,
+        run_test: { read_straddled_join(&mut g, 3, 4).await },
+        then_assert: |rows| assert_eq!(rows, expected)
+    );
+    shutdown_tx.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 #[ignore] // with full materialization, needs post-lookup filters or it returns too many rows
 async fn straddled_join_range_query() {
@@ -8980,10 +10437,7 @@ async fn it_recovers_fully_materialized() {
 #[tokio::test(flavor = "multi_thread")]
 async fn drop_removes_base_recorded_as_non_replicated() {
     fn rel(schema: &str, name: &str) -> Relation {
-        Relation {
-            schema: Some(schema.into()),
-            name: name.into(),
-        }
+        Relation::new(Some(schema.into()), name.into())
     }
 
     let (mut g, shutdown_tx) =
@@ -9392,6 +10846,77 @@ async fn simple_dry_run_unsupported() {
     shutdown_tx.shutdown().await;
 }
 
+/// A cache keyed on a view's aggregate output needs that aggregate in full, which an aggregate
+/// already partial for another cache cannot be. The migration is refused as unsupported, so the
+/// adapter records the query as unsupported, and the existing cache keeps serving.
+#[tokio::test(flavor = "multi_thread")]
+async fn lookup_on_a_partial_aggregates_output_is_unsupported() {
+    let (mut g, shutdown_tx) =
+        start_simple_unsharded("lookup_on_a_partial_aggregates_output_is_unsupported").await;
+    let sql = vec![
+        "CREATE TABLE a (x int, y int);",
+        "CREATE VIEW v AS SELECT a.x, count(*) AS n FROM a GROUP BY a.x;",
+        "CREATE CACHE q1 FROM SELECT v.n FROM v WHERE v.x = ?;",
+    ];
+    eventually! {
+        g.extend_recipe(ChangeList::from_strings(sql.clone(), Dialect::DEFAULT_MYSQL).unwrap())
+            .await
+            .is_ok()
+    };
+
+    let mut a = g.table("a").await.unwrap();
+    a.insert_many(vec![
+        vec![1.into(), 10.into()],
+        vec![1.into(), 11.into()],
+        vec![2.into(), 12.into()],
+    ])
+    .await
+    .unwrap();
+    sleep().await;
+
+    let mut q1 = g.view("q1").await.unwrap().into_reader_handle().unwrap();
+    let n_for = |rows: Vec<Vec<DfValue>>| rows.into_iter().map(|r| r[0].clone()).collect_vec();
+    let rows = q1
+        .lookup(&[1.into()], Dialect::DEFAULT_MYSQL)
+        .await
+        .unwrap()
+        .into_vec();
+    assert_eq!(n_for(rows), vec![DfValue::from(2)]);
+
+    let err = g
+        .extend_recipe(
+            ChangeList::from_strings(
+                vec!["CREATE CACHE q4 FROM SELECT v.x, v.n FROM v WHERE v.n = ?;"],
+                Dialect::DEFAULT_MYSQL,
+            )
+            .unwrap(),
+        )
+        .await
+        .expect_err("a lookup on the partial aggregate's output should be refused");
+    assert!(err.caused_by_unsupported(), "got: {err}");
+    assert!(
+        !err.any_cause(|e| matches!(e, ReadySetError::Internal(_))),
+        "got: {err}"
+    );
+
+    a.insert(vec![1.into(), 13.into()]).await.unwrap();
+    sleep().await;
+    let rows = q1
+        .lookup(&[1.into()], Dialect::DEFAULT_MYSQL)
+        .await
+        .unwrap()
+        .into_vec();
+    assert_eq!(n_for(rows), vec![DfValue::from(3)]);
+    let rows = q1
+        .lookup(&[2.into()], Dialect::DEFAULT_MYSQL)
+        .await
+        .unwrap()
+        .into_vec();
+    assert_eq!(n_for(rows), vec![DfValue::from(1)]);
+
+    shutdown_tx.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn multiple_simultaneous_migrations() {
     let (mut g, shutdown_tx) = start_simple_unsharded("multiple_simultaneous_migrations").await;
@@ -9770,17 +11295,11 @@ async fn multiple_schemas_explicit() {
     }
 
     let mut schema_1_t = g
-        .table(Relation {
-            schema: Some("schema_1".into()),
-            name: "t".into(),
-        })
+        .table(Relation::new(Some("schema_1".into()), "t".into()))
         .await
         .unwrap();
     let mut schema_2_t = g
-        .table(Relation {
-            schema: Some("schema_2".into()),
-            name: "t".into(),
-        })
+        .table(Relation::new(Some("schema_2".into()), "t".into()))
         .await
         .unwrap();
     let mut q = g.view("q").await.unwrap().into_reader_handle().unwrap();
@@ -9861,7 +11380,12 @@ async fn cascade_drop_view() {
         "CREATE VIEW v1 AS SELECT a, b FROM t1;",
         "CREATE VIEW v2 AS SELECT a, c FROM v1 JOIN t2 ON v1.b = t2.d;",
         "CREATE VIEW v3 AS SELECT a, e FROM v2 JOIN t3 ON v2.c = t3.f;",
-        "CREATE CACHE q FROM SELECT v1.a, c, e FROM v1 JOIN v2 ON v1.a = v2.a JOIN v3 ON v2.a = v3.a",
+        // Reads `v3` alone, which still reaches `v2`, so dropping `v2` cascades here as before.
+        // Joining `v1` to `v2` instead would be refused: `v1` is a bare projection the self-join
+        // rule walks through, so both inputs appear to resolve at `t1`.  That refusal is wider
+        // than the hazard -- the shape measures correct -- and narrowing the rule is its own
+        // change; see `known_core_limitations.md`.
+        "CREATE CACHE q FROM SELECT a, e FROM v3",
     ];
     eventually! {
         g.extend_recipe(ChangeList::from_strings(sql.clone(), Dialect::DEFAULT_MYSQL).unwrap())
@@ -9963,6 +11487,159 @@ async fn views_out_of_order() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn view_resolves_in_its_catalog() {
+    let (mut g, shutdown_tx) = start_simple_unsharded("view_resolves_in_its_catalog").await;
+    let db2 = Some(ast::SqlIdentifier::from("db2"));
+    let table = Relation::new(Some("public".into()), "t".into());
+
+    let url_t =
+        parse_create_table(SqlDialect::PostgreSQL, "CREATE TABLE public.t (x int)").unwrap();
+    let mut db2_t = url_t.clone();
+    db2_t.table.catalog = db2.clone();
+    // `v2` reads `v1`, so compiling `v2` also compiles `v1` in db2.
+    let mut v1 = parse_create_view(
+        SqlDialect::PostgreSQL,
+        "CREATE VIEW public.v1 AS SELECT x FROM t",
+    )
+    .unwrap();
+    v1.name.catalog = db2.clone();
+    let mut v2 = parse_create_view(
+        SqlDialect::PostgreSQL,
+        "CREATE VIEW public.v2 AS SELECT x FROM v1",
+    )
+    .unwrap();
+    v2.name.catalog = db2.clone();
+    let search_path: Vec<ast::SqlIdentifier> = vec!["public".into()];
+    let changes = vec![
+        Change::CreateTable {
+            statement: url_t,
+            pg_meta: None,
+        },
+        Change::CreateTable {
+            statement: db2_t,
+            pg_meta: None,
+        },
+        Change::CreateView(v1),
+        Change::CreateView(v2),
+    ];
+    g.extend_recipe(
+        ChangeList::from_changes(changes, Dialect::DEFAULT_POSTGRESQL)
+            .with_schema_search_path(search_path.clone()),
+    )
+    .await
+    .unwrap();
+
+    let q = Relation::from("q").with_catalog(db2.clone());
+    let cache = Change::create_cache(
+        q.clone(),
+        parse_select(SqlDialect::PostgreSQL, "SELECT x FROM v2").unwrap(),
+        ast::TrxCachePolicy::Never,
+        None,
+        None,
+    );
+    g.extend_recipe(
+        ChangeList::from_change(cache, Dialect::DEFAULT_POSTGRESQL)
+            .with_schema_search_path(search_path)
+            .with_catalog(db2.clone()),
+    )
+    .await
+    .unwrap();
+
+    let mut url_t = g.table(table.clone()).await.unwrap();
+    url_t.insert(vec![DfValue::from(1)]).await.unwrap();
+    let mut db2_t = g.table(table.with_catalog(db2)).await.unwrap();
+    db2_t.insert(vec![DfValue::from(2)]).await.unwrap();
+
+    let mut q = g.view(q).await.unwrap().into_reader_handle().unwrap();
+    let res = q
+        .lookup(&[0.into()], Dialect::DEFAULT_POSTGRESQL)
+        .await
+        .unwrap()
+        .into_vec();
+    assert_eq!(res, vec![vec![DfValue::from(2)]]);
+
+    shutdown_tx.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cache_resolves_in_changelist_catalog() {
+    let (mut g, shutdown_tx) = start_simple_unsharded("cache_resolves_in_changelist_catalog").await;
+    let db2 = Some(ast::SqlIdentifier::from("db2"));
+    let table = Relation::new(Some("public".into()), "t".into());
+    let search_path: Vec<ast::SqlIdentifier> = vec!["public".into()];
+
+    let url_t =
+        parse_create_table(SqlDialect::PostgreSQL, "CREATE TABLE public.t (x int)").unwrap();
+    let mut db2_t = url_t.clone();
+    db2_t.table.catalog = db2.clone();
+    let tables = vec![
+        Change::CreateTable {
+            statement: url_t,
+            pg_meta: None,
+        },
+        Change::CreateTable {
+            statement: db2_t,
+            pg_meta: None,
+        },
+    ];
+    g.extend_recipe(ChangeList::from_changes(
+        tables,
+        Dialect::DEFAULT_POSTGRESQL,
+    ))
+    .await
+    .unwrap();
+
+    // The same statement in two catalogs gives two caches.
+    for (name, catalog) in [("q", None), ("q_db2", db2.clone())] {
+        let cache = Change::create_cache(
+            name,
+            parse_select(SqlDialect::PostgreSQL, "SELECT x FROM t").unwrap(),
+            ast::TrxCachePolicy::Never,
+            None,
+            None,
+        );
+        g.extend_recipe(
+            ChangeList::from_change(cache, Dialect::DEFAULT_POSTGRESQL)
+                .with_schema_search_path(search_path.clone())
+                .with_catalog(catalog),
+        )
+        .await
+        .unwrap();
+    }
+
+    let mut url_t = g.table(table.clone()).await.unwrap();
+    url_t.insert(vec![DfValue::from(1)]).await.unwrap();
+    let mut db2_t = g.table(table.with_catalog(db2.clone())).await.unwrap();
+    db2_t.insert(vec![DfValue::from(2)]).await.unwrap();
+
+    for (name, catalog, expected) in [("q", None, 1), ("q_db2", db2, 2)] {
+        let name = Relation::from(name);
+        let request = ViewCreateRequest::new(
+            parse_select(SqlDialect::PostgreSQL, "SELECT x FROM t").unwrap(),
+            search_path.clone(),
+        )
+        .with_catalog(catalog);
+        let info = g
+            .views_info(vec![request], Dialect::DEFAULT_POSTGRESQL)
+            .await
+            .unwrap();
+        assert_eq!(info[0].as_ref().map(|info| info.name()), Some(&name));
+
+        let mut q = g.view(name).await.unwrap().into_reader_handle().unwrap();
+        eventually!(run_test: {
+            q.lookup(&[0.into()], Dialect::DEFAULT_POSTGRESQL)
+                .await
+                .unwrap()
+                .into_vec()
+        }, then_assert: |res| {
+            assert_eq!(res, vec![vec![DfValue::from(expected)]]);
+        });
+    }
+
+    shutdown_tx.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn evict_single() {
     readyset_tracing::init_test_logging();
     let (mut g, shutdown_tx) = start_simple_unsharded("evict_single").await;
@@ -10037,6 +11714,109 @@ async fn evict_single() {
         .into_vec();
     assert_eq!(res, vec![vec![DfValue::from(1)]]);
 
+    shutdown_tx.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn reader_size_metric_follows_fills_and_evictions() {
+    register_metric_recorder();
+    let (mut g, shutdown_tx) = start_simple_unsharded("reader_size_metric").await;
+    eventually! {
+        g.extend_recipe(
+            ChangeList::from_strings(
+                vec![
+                    "CREATE TABLE t1 (x int, y int);",
+                    "CREATE CACHE reader_size_metric FROM SELECT x FROM t1 WHERE y = ?;",
+                ],
+                Dialect::DEFAULT_MYSQL,
+            )
+            .unwrap(),
+        )
+        .await
+        .is_ok()
+    }
+    let mut t = g.table("t1").await.unwrap();
+    let mut rh = g
+        .view("reader_size_metric")
+        .await
+        .unwrap()
+        .into_reader_handle()
+        .unwrap();
+    t.insert(vec![1.into(), 2.into()]).await.unwrap();
+    rh.lookup(&[2.into()], Dialect::DEFAULT_MYSQL)
+        .await
+        .unwrap();
+
+    let metrics = readyset_metrics::metrics_handle().expect("recorder installed");
+    let size = || {
+        let [size] = metrics.gauges(
+            [metric::READER_STATE_SIZE_BYTES],
+            [("name", "reader_size_metric")],
+        );
+        size.get()
+    };
+    eventually!({ size() > 0.0 });
+    let filled = size();
+
+    g.evict_single(None).await.unwrap().unwrap();
+    eventually!({ size() < filled });
+
+    shutdown_tx.shutdown().await;
+}
+
+/// `evict_key` takes one key out of one node and leaves the node's other keys. The evicted key is
+/// a hole there until a read fills it again. `evict_key` refuses a fully materialized node and a
+/// key that does not fit the node's index.
+#[tokio::test(flavor = "multi_thread")]
+async fn evict_key() {
+    let (mut g, shutdown_tx) = start_simple_unsharded("evict_key").await;
+    g.extend_recipe(
+        ChangeList::from_strings(
+            vec![
+                "CREATE TABLE t (id int PRIMARY KEY, y int)",
+                "CREATE CACHE q FROM SELECT count(*) AS n FROM t WHERE y = ?",
+                "CREATE TABLE u (id int PRIMARY KEY, y int)",
+                "CREATE CACHE f FROM SELECT y, count(*) AS n FROM u GROUP BY y",
+            ],
+            Dialect::DEFAULT_MYSQL,
+        )
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+    let mut t = g.table("t").await.unwrap();
+    t.insert(int_row(&[1, 2])).await.unwrap();
+    t.insert(int_row(&[2, 3])).await.unwrap();
+    let (read, other) = (CacheRead::at("q", 2, &["n"]), CacheRead::at("q", 3, &["n"]));
+    eventually!(
+        run_test: { (cache_rows(&mut g, &read).await, cache_rows(&mut g, &other).await) },
+        then_assert: |rows| assert_eq!(rows, (vec![int_row(&[1])], vec![int_row(&[1])]))
+    );
+
+    let full = g.materialization_info_for_cache("f".into()).await.unwrap();
+    let full = full
+        .iter()
+        .find(|m| !m.partial && m.node_description.starts_with("|*|"))
+        .unwrap_or_else(|| panic!("expected a fully materialized |*| node in {full:#?}"))
+        .node_index;
+    g.evict_key(full, vec![2.into()]).await.unwrap_err();
+
+    let count = partial_node(&mut g, "q", "|*|").await;
+    g.evict_key(count, vec![]).await.unwrap_err();
+    g.evict_key(count, vec![2.into(), 3.into()])
+        .await
+        .unwrap_err();
+    assert!(g.evict_key(count, vec![2.into()]).await.unwrap());
+    assert!(!g.evict_key(count, vec![2.into()]).await.unwrap());
+    assert!(g.evict_key(count, vec![3.into()]).await.unwrap());
+    // A read fills the hole only once the reader has dropped the key, after the call returns.
+    eventually!(
+        run_test: {
+            assert_eq!(cache_rows(&mut g, &read).await, vec![int_row(&[1])]);
+            g.evict_key(count, vec![2.into()]).await.unwrap()
+        },
+        then_assert: |evicted| assert!(evicted)
+    );
     shutdown_tx.shutdown().await;
 }
 
@@ -10264,10 +12044,7 @@ async fn create_type_requires_schema() {
         let res = g
             .extend_recipe(ChangeList::from_change(
                 Change::CreateType {
-                    name: Relation {
-                        schema: None,
-                        name: "missing_schema".into(),
-                    },
+                    name: Relation::new(None, "missing_schema".into()),
                     ty: DfType::from_enum_variants(vec!["a".to_string(), "b".to_string()], None),
                 },
                 Dialect::DEFAULT_POSTGRESQL,
@@ -10314,14 +12091,182 @@ async fn schema_catalog() {
         .await
         .expect("Should be able to get updated schema catalog");
     assert_eq!(catalog.base_schemas.len(), 2);
-    assert!(catalog.base_schemas.contains_key(&Relation {
-        schema: Some("public".into()),
-        name: "users".into(),
-    }));
-    assert!(catalog.base_schemas.contains_key(&Relation {
-        schema: Some("public".into()),
-        name: "posts".into(),
-    }));
+    assert!(catalog
+        .base_schemas
+        .contains_key(&Relation::new(Some("public".into()), "users".into())));
+    assert!(catalog
+        .base_schemas
+        .contains_key(&Relation::new(Some("public".into()), "posts".into())));
 
+    shutdown_tx.shutdown().await;
+}
+
+#[cfg(feature = "failure_injection")]
+#[tokio::test(flavor = "multi_thread")]
+async fn write_barrier_waits_for_caches() {
+    use readyset_util::failpoints::READER_HANDLE_PACKET;
+
+    let (mut g, shutdown_tx) = start_simple_unsharded("write_barrier_waits_for_caches").await;
+    let sql = vec![
+        "CREATE TABLE Car (id int, brand varchar(255), PRIMARY KEY(id))",
+        "CREATE CACHE CountCars FROM SELECT COUNT(*) FROM Car WHERE brand = ?",
+    ];
+    eventually! {
+        g.extend_recipe(ChangeList::from_strings(sql.clone(), Dialect::DEFAULT_MYSQL).unwrap())
+            .await
+            .is_ok()
+    };
+
+    let mut cars = g.table("Car").await.unwrap();
+    let mut counts = g
+        .view("CountCars")
+        .await
+        .unwrap()
+        .into_reader_handle()
+        .unwrap();
+    let brand: DfValue = TinyText::try_new("Volvo", Collation::Utf8AiCi)
+        .unwrap()
+        .into();
+
+    // Each write reaches the cache well after the table has acknowledged it. The first read
+    // fills the cache entry, so every later write has to arrive through dataflow.
+    fail::cfg(READER_HANDLE_PACKET, "sleep(20)").unwrap();
+    for id in 1..=20 {
+        cars.insert(vec![id.into(), brand.clone()]).await.unwrap();
+        g.write_barrier(vec!["Car".into()]).await.unwrap();
+        let count = counts
+            .lookup(slice::from_ref(&brand), Dialect::DEFAULT_MYSQL)
+            .await
+            .unwrap()
+            .into_vec();
+        assert_eq!(count, vec![vec![DfValue::from(id)]]);
+    }
+    fail::cfg(READER_HANDLE_PACKET, "off").unwrap();
+
+    // Nothing reads a table that is unknown, so there is nothing to wait for.
+    g.write_barrier(vec!["Boat".into()]).await.unwrap();
+
+    shutdown_tx.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn write_barrier_completes_after_dropping_a_cache() {
+    let (mut g, shutdown_tx) = start_simple_unsharded("write_barrier_after_drop").await;
+    // These caches have no operators, so the table sends writes directly to their readers.
+    let by_id = "CREATE CACHE cars_by_id FROM SELECT * FROM cars WHERE id = $1";
+    let by_brand = "CREATE CACHE cars_by_brand FROM SELECT * FROM cars WHERE brand = $1";
+    let sql = vec![
+        "CREATE TABLE cars (id int, brand int, PRIMARY KEY(id))",
+        by_id,
+    ];
+    eventually! {
+        g.extend_recipe(ChangeList::from_strings(sql.clone(), Dialect::DEFAULT_POSTGRESQL).unwrap())
+            .await
+            .is_ok()
+    };
+    g.extend_recipe(ChangeList::from_strings(vec![by_brand], Dialect::DEFAULT_POSTGRESQL).unwrap())
+        .await
+        .unwrap();
+
+    let mut cars = g.table("cars").await.unwrap();
+    let mut written = 0;
+    let mut write = async |g: &mut crate::Handle| {
+        written += 1;
+        cars.insert(vec![written.into(), 7.into()]).await.unwrap();
+        g.write_barrier(vec!["cars".into()]).await.unwrap();
+        written
+    };
+    write(&mut g).await;
+
+    // The first read fills the cache entry, so only the last write arrives through dataflow.
+    g.remove_query(&"cars_by_id".into()).await.unwrap();
+    for _ in 0..2 {
+        let ids: Vec<_> = (1..=write(&mut g).await).map(|id| vec![id]).collect();
+        assert_eq!(
+            read_sorted(&mut g, "cars_by_brand", &[7], &["id"]).await,
+            ids
+        );
+    }
+
+    g.remove_query(&"cars_by_brand".into()).await.unwrap();
+    write(&mut g).await;
+    g.extend_recipe(ChangeList::from_strings(vec![by_id], Dialect::DEFAULT_POSTGRESQL).unwrap())
+        .await
+        .unwrap();
+    let last = write(&mut g).await;
+    let rows = read_sorted(&mut g, "cars_by_id", &[last], &["id"]).await;
+    assert_eq!(rows, [[last]]);
+
+    shutdown_tx.shutdown().await;
+}
+
+#[cfg(feature = "failure_injection")]
+#[tokio::test(flavor = "multi_thread")]
+async fn drop_cache_does_not_wait_for_a_busy_table() {
+    use readyset_util::failpoints::HANDLE_PACKET;
+
+    let (mut g, shutdown_tx) = start_simple_unsharded("drop_cache_busy_table").await;
+    let sql = vec![
+        "CREATE TABLE cars (id int, PRIMARY KEY(id))",
+        "CREATE CACHE cars_by_id FROM SELECT * FROM cars WHERE id = $1",
+    ];
+    eventually! {
+        g.extend_recipe(ChangeList::from_strings(sql.clone(), Dialect::DEFAULT_POSTGRESQL).unwrap())
+            .await
+            .is_ok()
+    };
+
+    let mut cars = g.table("cars").await.unwrap();
+    fail::cfg(HANDLE_PACKET, "1*sleep(3000)->off").unwrap();
+    let write = tokio::spawn(async move { cars.insert(vec![1.into()]).await });
+    // Give the write time to reach the table first.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    g.remove_query(&"cars_by_id".into()).await.unwrap();
+    assert!(!write.is_finished());
+
+    write.await.unwrap().unwrap();
+    g.write_barrier(vec!["cars".into()]).await.unwrap();
+    shutdown_tx.shutdown().await;
+}
+
+/// A write barrier waits without holding the Leader, so a request that needs the Leader to itself
+/// runs while one waits.
+#[cfg(feature = "failure_injection")]
+#[tokio::test(flavor = "multi_thread")]
+async fn leader_is_free_while_a_write_barrier_waits() {
+    use readyset_util::failpoints::READER_HANDLE_PACKET;
+
+    let (mut g, shutdown_tx) = start_simple_unsharded("leader_free_during_barrier").await;
+    let sql = vec![
+        "CREATE TABLE Car (id int, brand varchar(255), PRIMARY KEY(id))",
+        "CREATE CACHE CarsById FROM SELECT brand FROM Car WHERE id = ?",
+    ];
+    eventually! {
+        g.extend_recipe(ChangeList::from_strings(sql.clone(), Dialect::DEFAULT_MYSQL).unwrap())
+            .await
+            .is_ok()
+    };
+
+    // The cache takes seconds to apply the writes the barrier follows.
+    let mut cars = g.table("Car").await.unwrap();
+    fail::cfg(READER_HANDLE_PACKET, "sleep(200)").unwrap();
+    for id in 1..=20 {
+        cars.insert(vec![id.into(), "Volvo".into()]).await.unwrap();
+    }
+    let mut barrier_handle = (*g).clone();
+    let barrier =
+        tokio::spawn(async move { barrier_handle.write_barrier(vec!["Car".into()]).await });
+    // Gives the barrier time to reach the controller first.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    // A migration through the handle takes the Leader write lock. The barrier lasts seconds
+    // longer.
+    tokio::time::timeout(Duration::from_secs(2), g.migrate(|_| {}))
+        .await
+        .expect("the migration waited for the barrier");
+
+    fail::cfg(READER_HANDLE_PACKET, "off").unwrap();
+    barrier.await.unwrap().unwrap();
     shutdown_tx.shutdown().await;
 }

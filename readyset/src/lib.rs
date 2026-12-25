@@ -23,21 +23,20 @@ use anyhow::{anyhow, bail, ensure};
 use clap::builder::NonEmptyStringValueParser;
 use clap::{ArgAction, Parser};
 use crossbeam_skiplist::SkipSet;
-use database_utils::tls::ServerCertVerification;
 use database_utils::{
     DatabaseType, SharedUpstreamRegistry, TlsMode, UpstreamConfig, UpstreamHealthMonitor,
-    UpstreamServers,
+    UpstreamServer, UpstreamServers,
 };
 use failpoint_macros::set_failpoint;
 use futures_util::future::FutureExt;
 use futures_util::stream::{BoxStream, SelectAll, StreamExt};
 use health_reporter::{HealthReporter as AdapterHealthReporter, State as AdapterState};
 use metrics::{counter, gauge};
+use readyset_tls::TlsAcceptor;
 use tokio::net;
 use tokio::signal::unix::{signal, SignalKind};
 use tokio::sync::{Notify, RwLock};
 use tokio::time::sleep;
-use tokio_native_tls::{native_tls, TlsAcceptor};
 use tokio_stream::wrappers::TcpListenerStream;
 use tracing::{debug, debug_span, error, info, span, warn, Level};
 use tracing_futures::Instrument;
@@ -53,16 +52,17 @@ use readyset_adapter::proxied_queries_reporter::ProxiedQueriesReporter;
 use readyset_adapter::query_status_cache::{
     InlineLiteralRecovery, MigrationStyle, QscSchemaChangeAdapter, QueryStatusCache,
 };
+use readyset_adapter::rls_coordinator::{RlsCatalog, RlsCatalogs};
 use readyset_adapter::shallow_refresh_pool::ShallowRefreshPool;
 use readyset_adapter::views_synchronizer::ViewsSynchronizer;
 use readyset_adapter::{
-    Backend, BackendBuilder, ConnectionInfo, DeploymentMode, QueryHandler, ReadySetStatusReporter,
-    UpstreamDatabase,
+    Backend, BackendBuilder, ConnectionInfo, DeploymentMode, Hold, QueryHandler,
+    ReadySetStatusReporter, SharedWriteAcks, UpstreamDatabase, WaitOn,
 };
 use readyset_alloc::{StdThreadBuildWrapper, ThreadBuildWrapper};
 use readyset_alloc_metrics::report_allocator_metrics;
 use readyset_client::consensus::{
-    AllowedUsersMap, AuthorityControl, AuthorityType, PersistedUpstreamServers,
+    AllowedUsersMap, AuthorityControl, AuthorityType, CacheDDLRequest, PersistedUpstreamServers,
     UpstreamServerStore, UserCredentials, UserStore,
 };
 use readyset_client::{CacheMode, ReadySetHandle};
@@ -80,7 +80,7 @@ use readyset_schema::ReadysetSchema;
 use readyset_server::worker::readers::{retry_misses, BlockingRead, ReadRequestHandler, Reply};
 use readyset_server::WorkerOptions;
 use readyset_shallow::CacheManager;
-use readyset_sql::ast::{Relation, ShallowCacheAllowlistKind};
+use readyset_sql::ast::{Relation, ShallowCacheAllowlistKind, SqlIdentifier};
 use readyset_sql_parsing::ParsingPreset;
 use readyset_sql_passes::adapter_rewrites::AdapterRewriteParams;
 use readyset_sql_passes::shallow::{
@@ -96,6 +96,7 @@ use readyset_util::retry_with_exponential_backoff;
 use readyset_util::shared_cache::SharedCache;
 use readyset_util::shutdown;
 use readyset_version::*;
+use replicators::verify_replication_catalogs;
 use schema_catalog::SchemaCatalogSynchronizer;
 
 // readyset_alloc initializes the global allocator
@@ -252,14 +253,10 @@ pub struct Options {
     )]
     pub database_type: Option<DatabaseType>,
 
-    /// Run ReadySet in standalone mode (the default), embedded readers mode, or adapter mode.
+    /// Run ReadySet in standalone mode (the default) or adapter mode.
     ///
     /// When running in standalone mode, this process will run an entire deployment of ReadySet
     /// (both adapter and server).
-    ///
-    /// When running in embedded_readers mode, this process will run a ReadySet adapter with reader
-    /// replicas (and only reader replicas) embedded in the adapter.  This mode should be combined
-    /// with `--no-readers`.
     ///
     /// When running in adapter mode, this process will run a ReadySet adapter with no locally
     /// cached data.
@@ -577,8 +574,8 @@ pub struct Options {
     #[arg(long)]
     cleanup: bool,
 
-    /// In [`DeploymentMode::Standalone`] or  [`DeploymentMode::EmbeddedReaders`] mode,
-    /// the address (host:port) on which the internal ReadySet server will listen.
+    /// In [`DeploymentMode::Standalone`] mode, the address (host:port) on which the internal
+    /// ReadySet server will listen.
     /// Example: 0.0.0.0:6033
     #[arg(long, env = "CONTROLLER_ADDRESS", hide = true)]
     controller_address: Option<SocketAddr>,
@@ -775,6 +772,34 @@ pub struct Options {
     #[arg(long, env = "OPPORTUNISTIC_RYW_MS")]
     opportunistic_ryw_ms: Option<u64>,
 
+    /// Hold the reply to each committed write until Readyset has replicated that write, for at
+    /// most this many milliseconds. Once the reply arrives, Readyset's copy of the written
+    /// tables holds the write, and so do the deep caches over them.
+    ///
+    /// A write whose wait reaches the limit is acknowledged anyway, since it has already
+    /// committed upstream. Requires a PostgreSQL upstream of version 14 or later, or a MySQL
+    /// upstream replicated by GTID (`--require-gtid`), without which Readyset does not start.
+    ///
+    /// Unset (the default) acknowledges writes at once; a value of 0 does the same. A session
+    /// sets its own limit with `SET readyset.wait_on_write_ms`.
+    #[arg(long, env = "WAIT_ON_WRITE_MS")]
+    wait_on_write_ms: Option<u64>,
+
+    /// After a session commits a write, have its next read from a deep cache wait until
+    /// Readyset has replicated that write, for at most this many milliseconds. The write is
+    /// acknowledged once Readyset knows where it is in the upstream's log, so only the session
+    /// that wrote waits, and only when it reads.
+    ///
+    /// A read whose wait reaches the limit goes to the upstream, and so do the session's later
+    /// reads until the read after another write finds that write replicated. Has the same
+    /// requirements as `--wait-on-write-ms`, and cannot be used with it.
+    ///
+    /// Unset (the default) waits for nothing; a value of 0 does the same. A session sets its
+    /// own limit with `SET readyset.wait_on_read_ms`, which replaces the session's
+    /// `readyset.wait_on_write_ms`, and the other way round.
+    #[arg(long, env = "WAIT_ON_READ_MS", conflicts_with = "wait_on_write_ms")]
+    wait_on_read_ms: Option<u64>,
+
     /// Specifies the name for Readyset's virtual schema.
     ///
     /// Make sure this database/schema does not exist on your upstream.
@@ -808,6 +833,25 @@ pub struct Options {
 }
 
 impl Options {
+    /// How sessions wait for their committed writes unless they set their own wait. A MySQL
+    /// upstream names a write by its GTID, which only a replicator that tracks GTIDs confirms.
+    fn wait_on(&self, database_type: DatabaseType) -> anyhow::Result<Option<Hold>> {
+        let wait_on = match (self.wait_on_write_ms, self.wait_on_read_ms) {
+            (Some(millis), _) => Hold::from_millis(millis, WaitOn::Write),
+            (None, Some(millis)) => Hold::from_millis(millis, WaitOn::Read),
+            (None, None) => None,
+        };
+        let config = &self.server_worker_options.replicator_config;
+        let tracks_gtids = config.require_gtid
+            || config
+                .cdc_servers()
+                .is_ok_and(|servers| !servers.is_single());
+        if wait_on.is_some() && database_type == DatabaseType::MySQL && !tracks_gtids {
+            bail!("--wait-on-write-ms and --wait-on-read-ms require --require-gtid on MySQL");
+        }
+        Ok(wait_on)
+    }
+
     /// Apply the `--auto-cache` shorthand: when set, force `cache_mode` to
     /// [`CacheMode::Shallow`] and `query_caching` to
     /// [`MigrationStyle::InRequestPath`].  Conflicts with the underlying flags
@@ -887,9 +931,24 @@ impl Options {
         }
     }
 
+    /// Return the databases replicated in addition to the URL's database: the list stored in the
+    /// Authority, or `--replication-databases` if none is stored.
+    async fn replication_catalogs(&self) -> anyhow::Result<Vec<String>> {
+        let authority = self
+            .authority
+            .to_authority(&self.authority_address(), &self.deployment)?;
+        let stored = authority
+            .load_replication_catalogs()
+            .await
+            .map_err(|e| anyhow!("Failed to load the replicated databases: {e}"))?;
+        let config = &self.server_worker_options.replicator_config;
+        Ok(stored.unwrap_or_else(|| config.replication_catalogs.clone()))
+    }
+
     /// Seed the Authority with this process's lists if it holds none yet, and adopt the stored
     /// ones. Runs after the preflight, so a failed start leaves the Authority untouched.
     pub async fn persist_upstream_servers(&mut self) -> anyhow::Result<()> {
+        self.verify_db_names()?;
         let authority = self
             .authority
             .to_authority(&self.authority_address(), &self.deployment)?;
@@ -932,7 +991,8 @@ impl Options {
                 .map(UpstreamServers::into_vec)
                 .unwrap_or_default();
         }
-        Ok(())
+        self.verify_db_names()
+            .map_err(|e| anyhow!("Invalid stored upstream server lists: {e}"))
     }
 
     /// Infer the database type from the upstream and/or CDC URLs, validating each server list and
@@ -979,7 +1039,12 @@ impl Options {
         }
     }
 
-    pub fn tls_acceptor(&self) -> anyhow::Result<Option<Arc<TlsAcceptor>>> {
+    /// Builds the TLS acceptor for client connections, selecting the first of `alpn_protocols` that
+    /// the client offers.
+    pub fn tls_acceptor(
+        &self,
+        alpn_protocols: &[&str],
+    ) -> anyhow::Result<Option<Arc<TlsAcceptor>>> {
         let Some(ref path) = self.readyset_identity_file else {
             return Ok(None);
         };
@@ -993,11 +1058,8 @@ impl Options {
             .as_deref()
             .map_or_default(String::as_str);
 
-        let tls_identity = native_tls::Identity::from_pkcs12(&identity, password)?;
-
-        Ok(Some(Arc::new(TlsAcceptor::from(
-            native_tls::TlsAcceptor::new(tls_identity)?,
-        ))))
+        let acceptor = TlsAcceptor::from_pkcs12(&identity, password, alpn_protocols)?;
+        Ok(Some(Arc::new(acceptor)))
     }
 
     fn process_pair(&self, pair: &str) -> Result<(String, String), anyhow::Error> {
@@ -1167,6 +1229,39 @@ impl Options {
         Ok(addresses)
     }
 
+    /// Check that Postgres URLs specify a database outside shallow cache mode.
+    fn verify_db_names(&self) -> anyhow::Result<()> {
+        let config = &self.server_worker_options.replicator_config;
+        if !config.replication_catalogs.is_empty() {
+            self.verify_replication_catalogs()?;
+        }
+        if self.cache_mode.is_shallow() {
+            return Ok(());
+        }
+        for (arg, servers) in [
+            ("--upstream-db-url", &config.upstream_db_url),
+            ("--cdc-db-url", &config.cdc_db_url),
+        ] {
+            for url in servers.iter().map(UpstreamServer::url) {
+                ensure!(
+                    !url.is_postgres() || url.db_name().is_some(),
+                    "When not in shallow cache only mode, {arg} must specify a database"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    fn verify_replication_catalogs(&self) -> anyhow::Result<()> {
+        let config = &self.server_worker_options.replicator_config;
+        ensure!(
+            !self.cache_mode.is_shallow(),
+            "--replication-databases is not valid in shallow cache only mode"
+        );
+        verify_replication_catalogs(config)
+            .map_err(|e| anyhow!("--replication-databases: {}", verify::check_message(e)))
+    }
+
     /// The `(user, password)` from `--admin-credentials`.
     fn get_admin_credentials(&self) -> anyhow::Result<(String, String)> {
         self.process_pair(&self.admin_credentials)
@@ -1194,6 +1289,7 @@ where
                 match readyset_adapter::upstream_servers::connect_picked::<U>(
                     &registry,
                     &upstream_config,
+                    None,
                     None,
                     None,
                     false,
@@ -1511,7 +1607,13 @@ where
 
         if options.cleanup {
             info!(?options, "Cleaning up deployment");
-            return rt.block_on(async { self.cleanup(upstream_config, deployment_dir).await });
+            return rt.block_on(async {
+                let upstream_config = UpstreamConfig {
+                    replication_catalogs: options.replication_catalogs().await?,
+                    ..upstream_config
+                };
+                self.cleanup(upstream_config, deployment_dir).await
+            });
         }
         info!(version = %VERSION_STR_ONELINE);
 
@@ -1574,6 +1676,8 @@ where
         let view_name_cache = SharedCache::new();
         let view_cache = SharedCache::new();
         let connections: Arc<SkipSet<ConnectionInfo>> = Arc::default();
+        let write_acks = SharedWriteAcks::default();
+        let wait_on = options.wait_on(self.database_type)?;
         let mut health_reporter = AdapterHealthReporter::new();
 
         let rs_connect = span!(Level::INFO, "Connecting to RS server");
@@ -1626,6 +1730,7 @@ where
                 .server_worker_options
                 .feature_mixed_comparisons,
             autoparameterize: true,
+            features: Default::default(),
         };
 
         let migration_request_timeout = if options.migration_request_timeout_ms > 0 {
@@ -1718,6 +1823,10 @@ where
             .server_worker_options
             .parsing_preset
             .unwrap_or_else(ParsingPreset::for_prod);
+        let url_database: Option<SqlIdentifier> = upstream_config
+            .preferred_upstream_url()
+            .and_then(|url| url.connection_db_name())
+            .map(Into::into);
         let (schema_catalog_synchronizer, schema_catalog) =
             SchemaCatalogSynchronizer::new(rh.clone());
         let schema_catalog_synchronizer =
@@ -1727,6 +1836,7 @@ where
                         schema_catalog: schema_catalog.clone(),
                         parsing_preset,
                         rewrite_params: adapter_rewrite_params,
+                        url_database: url_database.clone(),
                     },
                 ),
             ));
@@ -1869,6 +1979,7 @@ where
             return Ok(());
         };
         init_system_props(&sys_props);
+        self.expr_dialect = self.expr_dialect.with_version(&sys_props.db_version);
 
         if let MigrationMode::OutOfBand = migration_mode {
             set_failpoint!(failpoints::ADAPTER_OUT_OF_BAND);
@@ -1943,6 +2054,7 @@ where
             let rewrite_params = adapter_rewrite_params;
             let dialect = self.parse_dialect;
             let schema_catalog_handle = schema_catalog.clone();
+            let url_database = url_database.clone();
             std::thread::Builder::new()
                 .name("Query logger".to_string())
                 .stack_size(2 * 1024 * 1024) // Use the same value tokio is using
@@ -1953,6 +2065,7 @@ where
                         dialect,
                         system_props().search_path.clone(),
                         schema_catalog_handle,
+                        url_database,
                     );
                     runtime.block_on(logger.run(qlog_receiver, shutdown_rx));
                     runtime.shutdown_background();
@@ -2029,7 +2142,7 @@ where
             Duration::from_millis(options.server_worker_options.upquery_timeout_ms);
 
         // Run a readyset-server instance within this adapter.
-        let internal_server_handle = if options.deployment_mode.has_reader_nodes() {
+        let internal_server_handle = if options.deployment_mode.is_standalone() {
             let authority = options.authority.clone();
             let deployment = options.deployment.clone();
 
@@ -2049,12 +2162,8 @@ where
 
             let r = readers.clone();
 
-            if options.deployment_mode.is_embedded_readers() {
-                builder.as_reader_only();
-                builder.cannot_become_leader();
-            }
-
             builder.set_replicator_statement_logging(options.tracing.statement_logging);
+            builder.set_dialect(self.expr_dialect);
 
             builder.set_telemetry_sender(telemetry_sender.clone());
 
@@ -2140,22 +2249,18 @@ where
         rt.handle()
             .spawn(Arc::clone(&shallow).report_metrics(shutdown_rx.clone()));
 
-        // Bootstrap the RLS catalog poller for a Postgres upstream and
-        // build the coordinator that bridges it to the shallow cache.
-        // `bootstrap_from_url` creates the registry and starts the poller
-        // in one call, but the coordinator (the poller's sink) needs that
-        // registry to exist first. A `DeferredSink` breaks the cycle: it
-        // is handed to bootstrap, then has the coordinator installed once
-        // the registry returns. Non-Postgres upstreams yield `None` and
+        let upstream_config = Arc::new(RwLock::new(upstream_config));
+
+        // Load the RLS catalog of a Postgres upstream. Non-Postgres upstreams yield `None` and
         // run RLS-disabled (every shallow cache stays plain).
-        let (rls_registry, rls_coordinator, rls_bootstrap_handle) = {
-            let upstream_url = upstream_config
+        let rls_catalogs = {
+            let config = rt.block_on(upstream_config.read());
+            let upstream_url = config
                 .preferred_upstream_server()
                 .map(|server| server.raw_url().0.clone());
-            let deferred_sink = Arc::new(readyset_rls::DeferredSink::new());
             let rls_config = readyset_rls::RlsConfig::default()
                 .with_poll_interval(Duration::from_secs(options.rls_poll_interval_secs));
-            let handle = if !options.enabled_rls {
+            if !options.enabled_rls {
                 // Explicit operator opt-out: skip the catalog bootstrap
                 // entirely and run RLS-disabled. Loud because it is unsafe
                 // if any table has or gains RLS.
@@ -2167,25 +2272,32 @@ where
                 None
             } else {
                 upstream_url.as_deref().and_then(|url| {
-                    let verification =
-                        match rt.block_on(ServerCertVerification::from(&upstream_config)) {
-                            Ok(verification) => verification,
-                            Err(e) => {
-                                error!(
-                                    error = %e,
-                                    "Failed to load the upstream TLS settings for the RLS \
-                                     bootstrap; refusing to start. Check --ssl-root-cert."
-                                );
-                                process::exit(1);
-                            }
-                        };
-                    match rt.block_on(readyset_rls::bootstrap_from_url(
+                    let verification = match rt.block_on(config.server_cert_verification()) {
+                        Ok(verification) => verification,
+                        Err(e) => {
+                            error!(
+                                error = %e,
+                                "Failed to load the upstream TLS settings for the RLS \
+                                 bootstrap; refusing to start. Check --ssl-root-cert."
+                            );
+                            process::exit(1);
+                        }
+                    };
+                    match rt.block_on(RlsCatalog::load(
                         url,
+                        None,
                         verification,
                         rls_config,
-                        Some(deferred_sink.clone() as Arc<dyn readyset_rls::InvalidationSink>),
+                        shallow.clone(),
+                        query_status_cache,
                     )) {
-                        Ok(handle) => handle,
+                        Ok(catalog) => catalog.map(|catalog| {
+                            Arc::new(RlsCatalogs::new(
+                                catalog,
+                                Arc::clone(&upstream_config),
+                                rls_config,
+                            ))
+                        }),
                         Err(e) => {
                             // A bootstrap error means a Postgres upstream whose RLS
                             // catalog could not be loaded -- unreachable upstream, TLS
@@ -2209,24 +2321,6 @@ where
                         }
                     }
                 })
-            };
-            match handle {
-                Some(handle) => {
-                    let registry = handle.registry.clone();
-                    let coordinator =
-                        Arc::new(readyset_adapter::rls_coordinator::RlsCoordinator::new(
-                            registry.clone(),
-                            shallow.clone(),
-                            query_status_cache,
-                        ));
-                    deferred_sink
-                        .set(coordinator.clone() as Arc<dyn readyset_rls::InvalidationSink>);
-                    // Retain the bootstrap handle: it owns the poller's only
-                    // shutdown sender, so dropping it here would close the watch
-                    // channel and stop the catalog poller right after startup.
-                    (Some(registry), Some(coordinator), Some(handle))
-                }
-                None => (None, None, None),
             }
         };
 
@@ -2243,21 +2337,27 @@ where
                 options.default_ttl_ms,
                 options.default_coalesce_ms,
                 options.cache_mode,
-                rls_registry.clone(),
-                rls_coordinator.clone(),
+                rls_catalogs.clone(),
             )) {
                 error!("Failed to recreate shallow caches: {}", e);
             }
         }
         // A cache that keeps its author's literals inline takes a form no read produces, so it
-        // is registered here from the same persisted DDL the controller replays.
+        // is registered here from the same persisted DDL the controller replays, using the current
+        // upstream version.
         if let Ok(cache_ddl_requests) = rt.block_on(adapter_authority.cache_ddl_requests()) {
+            let dialect = self.expr_dialect;
+            let cache_ddl_requests = cache_ddl_requests
+                .into_iter()
+                .map(|req| CacheDDLRequest { dialect, ..req })
+                .collect();
             if let Err(e) = rt.block_on(readyset_adapter::recreate_inline_literal_caches(
                 query_status_cache,
                 schema_catalog.clone(),
                 cache_ddl_requests,
                 parsing_preset,
                 adapter_rewrite_params,
+                url_database,
             )) {
                 error!("Failed to recover inline-literal caches: {}", e);
             }
@@ -2283,7 +2383,6 @@ where
             variables: seed_allowlist(ShallowCacheAllowlistKind::Variable),
             schemas: seed_allowlist(ShallowCacheAllowlistKind::Schema),
         };
-        let upstream_config = Arc::new(RwLock::new(upstream_config));
         let shallow_refresh_pool = ShallowRefreshPool::<H::UpstreamDatabase>::new(
             rt.handle(),
             Arc::clone(&upstream_config),
@@ -2487,7 +2586,7 @@ where
             let mut connection_handler = self.connection_handler.clone();
             let shallow = shallow.clone();
             let shallow_cache_allowlists = shallow_cache_allowlists.clone();
-            let rls_coordinator = rls_coordinator.clone();
+            let rls_catalogs = rls_catalogs.clone();
             let shallow_refresh_pool = shallow_refresh_pool.clone();
             let cache_acl = cache_acl.clone();
             let local_addr = s.local_addr()?;
@@ -2514,6 +2613,7 @@ where
             let backend_builder = BackendBuilder::new()
                 .client_addr(client_addr)
                 .slowlog(options.log_slow)
+                .statement_logging(options.tracing.statement_logging)
                 .users(users)
                 .cache_acl(cache_acl.clone())
                 .allow_cache_ddl(allow_cache_ddl)
@@ -2531,6 +2631,8 @@ where
                 .default_ttl_ms(options.default_ttl_ms)
                 .default_coalesce_ms(options.default_coalesce_ms)
                 .opportunistic_ryw_ms(options.opportunistic_ryw_ms)
+                .wait_on(wait_on)
+                .write_acks(write_acks.clone())
                 .query_max_failure_seconds(options.query_max_failure_seconds)
                 .telemetry_sender(telemetry_sender.clone())
                 .fallback_recovery_seconds(options.fallback_recovery_seconds)
@@ -2542,13 +2644,9 @@ where
                 .readyset_schema(Arc::clone(&readyset_schema))
                 .shallow_cache_eligibility(shallow_cache_eligibility)
                 .shallow_cache_allowlists(shallow_cache_allowlists);
-            let backend_builder = match &rls_registry {
-                Some(registry) => backend_builder.policy_registry(registry.clone()),
-                None => backend_builder,
-            };
 
             // Initialize the reader layer for the adapter.
-            let r = options.deployment_mode.has_reader_nodes().then(|| {
+            let r = options.deployment_mode.is_standalone().then(|| {
                 let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<(
                     BlockingRead,
                     tokio::sync::oneshot::Sender<Reply>,
@@ -2606,7 +2704,7 @@ where
                         status_reporter_clone,
                         adapter_start_time,
                         shallow,
-                        rls_coordinator,
+                        rls_catalogs,
                         Some(shallow_refresh_pool),
                     )
                     .await;
@@ -2625,8 +2723,8 @@ where
         // Signal the RLS catalog poller to stop before we tear down the runtime.
         // Sending `true` lets its current tick drain any in-flight upstream query
         // and return cleanly, rather than being aborted mid-request.
-        if let Some(rls_handle) = &rls_bootstrap_handle {
-            let _ = rls_handle.shutdown_tx.send(true);
+        if let Some(rls_catalogs) = &rls_catalogs {
+            rls_catalogs.shutdown();
         }
 
         // We need to drop the last remaining `ShutdownReceiver` before sending the shutdown
@@ -2777,6 +2875,53 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["b:3306"]
         );
+    }
+
+    /// A URL that fails verification is not stored, so a corrected URL seeds the Authority.
+    #[tokio::test]
+    async fn rejected_db_names_leave_the_authority_untouched() {
+        let dir = temp_dir::TempDir::new().unwrap();
+        let deployment = "rejected_db_names_leave_the_authority_untouched";
+        let no_db = "postgresql://u:p@a:5432"; // trufflehog:ignore
+        let db = "postgresql://u:p@a:5432/db"; // trufflehog:ignore
+
+        let mut rejected = options_at(&dir, deployment, no_db);
+        rejected.cache_mode = CacheMode::Deep;
+        rejected.persist_upstream_servers().await.unwrap_err();
+
+        let mut good = options_at(&dir, deployment, db);
+        good.cache_mode = CacheMode::Deep;
+        good.persist_upstream_servers().await.unwrap();
+        let servers = good
+            .server_worker_options
+            .replicator_config
+            .upstream_servers()
+            .unwrap()
+            .unwrap();
+        assert_eq!(servers.db_name(), Some("db"));
+    }
+
+    /// A list stored by a shallow mode start is rejected when a later start isn't shallow.
+    #[tokio::test]
+    async fn stored_db_names_are_verified() {
+        let dir = temp_dir::TempDir::new().unwrap();
+        let deployment = "stored_db_names_are_verified";
+        let no_db = "postgresql://u:p@a:5432"; // trufflehog:ignore
+        let db = "postgresql://u:p@a:5432/db"; // trufflehog:ignore
+
+        let mut shallow = options_at(&dir, deployment, no_db);
+        shallow.cache_mode = CacheMode::Shallow;
+        shallow.persist_upstream_servers().await.unwrap();
+
+        let deep = || {
+            let mut options = options_at(&dir, deployment, db);
+            options.cache_mode = CacheMode::Deep;
+            options
+        };
+        let err = deep().resolve_upstream_servers().await.unwrap_err();
+        assert!(err.to_string().contains("Invalid stored"), "{err}");
+        let err = deep().persist_upstream_servers().await.unwrap_err();
+        assert!(err.to_string().contains("Invalid stored"), "{err}");
     }
 
     #[test]
@@ -2973,6 +3118,47 @@ mod tests {
     }
 
     #[test]
+    fn wait_on_write_and_wait_on_read_exclude_each_other() {
+        let opts = |args: &[&str]| {
+            let base = [
+                "readyset",
+                "--database-type",
+                "postgresql",
+                "--deployment",
+                "test",
+            ];
+            Options::try_parse_from(base.iter().chain(args))
+        };
+        assert!(opts(&["--wait-on-write-ms", "100", "--wait-on-read-ms", "100"]).is_err());
+        let read = opts(&["--wait-on-read-ms", "100"]).unwrap();
+        let wait_on = read.wait_on(DatabaseType::PostgreSQL).unwrap();
+        assert_eq!(wait_on, Hold::from_millis(100, WaitOn::Read));
+    }
+
+    #[test]
+    fn waiting_on_mysql_requires_gtid_replication() {
+        let opts = |args: &[&str]| {
+            let base = [
+                "readyset",
+                "--database-type",
+                "mysql",
+                "--deployment",
+                "test",
+            ];
+            Options::try_parse_from(base.iter().chain(args)).unwrap()
+        };
+        for wait in ["--wait-on-write-ms", "--wait-on-read-ms"] {
+            opts(&[wait, "100"])
+                .wait_on(DatabaseType::MySQL)
+                .unwrap_err();
+            let gtid = opts(&[wait, "100", "--require-gtid"]).wait_on(DatabaseType::MySQL);
+            assert!(gtid.unwrap().is_some());
+        }
+        let off = opts(&["--wait-on-read-ms", "0"]).wait_on(DatabaseType::MySQL);
+        assert_eq!(off.unwrap(), None);
+    }
+
+    #[test]
     fn auto_cache_resolves_to_shallow_inrequestpath() {
         let mut opts = Options::parse_from(vec![
             "readyset",
@@ -2990,6 +3176,124 @@ mod tests {
         opts.resolve_auto_cache();
         assert_eq!(opts.cache_mode, CacheMode::Shallow);
         assert!(matches!(opts.query_caching, MigrationStyle::InRequestPath));
+    }
+
+    fn options_with_urls(cache_mode: &str, upstream: &str, cdc: Option<&str>) -> Options {
+        let mut args = vec![
+            "readyset",
+            "--deployment",
+            "test",
+            "--authority-address",
+            ".",
+            "--allow-unauthenticated-connections",
+            "--cache-mode",
+            cache_mode,
+            "--upstream-db-url",
+            upstream,
+        ];
+        if let Some(cdc) = cdc {
+            args.extend(["--cdc-db-url", cdc]);
+        }
+        Options::parse_from(args)
+    }
+
+    #[test]
+    fn postgres_urls_without_database_need_shallow_mode() {
+        let no_db = "postgresql://u:p@host:5432"; // trufflehog:ignore
+        let db = "postgresql://u:p@host:5432/db"; // trufflehog:ignore
+        assert!(options_with_urls("shallow", no_db, None)
+            .verify_db_names()
+            .is_ok());
+        assert!(options_with_urls("shallow", no_db, Some(no_db))
+            .verify_db_names()
+            .is_ok());
+        assert!(options_with_urls("deep", db, None)
+            .verify_db_names()
+            .is_ok());
+
+        let err = options_with_urls("deep", no_db, None)
+            .verify_db_names()
+            .unwrap_err();
+        assert!(err.to_string().contains("--upstream-db-url"), "{err}");
+        let err = options_with_urls("deep", db, Some(no_db))
+            .verify_db_names()
+            .unwrap_err();
+        assert!(err.to_string().contains("--cdc-db-url"), "{err}");
+        let err = options_with_urls("deep", no_db, Some(no_db))
+            .verify_db_names()
+            .unwrap_err();
+        assert!(err.to_string().contains("--upstream-db-url"), "{err}");
+    }
+
+    fn options_with_catalogs(
+        cache_mode: &str,
+        upstream: &str,
+        catalogs: &str,
+        server_id: Option<&str>,
+    ) -> Options {
+        let mut args = vec![
+            "readyset",
+            "--deployment",
+            "test",
+            "--authority-address",
+            ".",
+            "--allow-unauthenticated-connections",
+            "--cache-mode",
+            cache_mode,
+            "--upstream-db-url",
+            upstream,
+            "--replication-databases",
+            catalogs,
+        ];
+        if let Some(server_id) = server_id {
+            args.extend(["--replication-server-id", server_id]);
+        }
+        Options::parse_from(args)
+    }
+
+    #[test]
+    fn replication_catalogs_checks() {
+        let pg = "postgresql://u:p@host:5432/db1"; // trufflehog:ignore
+        let mysql = "mysql://u:p@host:3306/db1"; // trufflehog:ignore
+        let id_34 = "a".repeat(34);
+        let id_35 = "a".repeat(35);
+        for mode in ["deep", "deep-then-shallow"] {
+            options_with_catalogs(mode, pg, "db2,db3", Some(&id_34))
+                .verify_db_names()
+                .unwrap();
+        }
+
+        for (opts, message) in [
+            (options_with_catalogs("shallow", pg, "db2", None), "shallow"),
+            (
+                options_with_catalogs("deep", mysql, "db2", None),
+                "PostgreSQL",
+            ),
+            (options_with_catalogs("deep", pg, "db2,", None), "empty"),
+            (options_with_catalogs("deep", pg, "db1", None), "db1"),
+            (
+                options_with_catalogs("deep", pg, "db2,db2", None),
+                "more than once",
+            ),
+            (
+                options_with_catalogs("deep", pg, "db2", Some(&id_35)),
+                "--replication-server-id",
+            ),
+        ] {
+            let err = opts.verify_db_names().unwrap_err();
+            assert!(err.to_string().contains(message), "{err}");
+        }
+    }
+
+    #[test]
+    fn mysql_urls_without_database_allowed_in_any_mode() {
+        let no_db = "mysql://u:p@host:3306"; // trufflehog:ignore
+        assert!(options_with_urls("deep", no_db, None)
+            .verify_db_names()
+            .is_ok());
+        assert!(options_with_urls("shallow", no_db, None)
+            .verify_db_names()
+            .is_ok());
     }
 
     #[test]

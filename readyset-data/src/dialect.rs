@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::DfType;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum SqlEngine {
     PostgreSQL,
     MySQL,
@@ -23,13 +23,16 @@ impl fmt::Display for SqlEngine {
 /// Information for how the semantics of a query should be evaluated, in places where those
 /// semantics differ between database implementations, or are configurable at runtime in any way.
 ///
-/// A note on the structure and naming of this type: Currently, this type is functionally identical
-/// to [`readyset_sql::Dialect`], but that's mostly indicental - in the future, this type will be
-/// expanded to include things like the MySQL `SQL_MODE` flag, etc. As a rule, [`readyset_sql::Dialect`]
-/// is for configuring *parsing*, whereas this type is for configuring *semantics of evaluation*.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+/// As a rule, [`readyset_sql::Dialect`] is for configuring *parsing*, whereas this type is for
+/// configuring *semantics of evaluation*. Besides the engine, this type has the upstream's version,
+/// since some expressions give different results on different versions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Dialect {
     engine: SqlEngine,
+    /// The upstream's version as (major, minor, patch), if known.
+    // Cache DDL persisted before this field existed has no version.
+    #[serde(default)]
+    version: Option<(u16, u16, u16)>,
 }
 
 impl Dialect {
@@ -37,13 +40,21 @@ impl Dialect {
     /// default-configured PostgreSQL database.
     pub const DEFAULT_POSTGRESQL: Dialect = Dialect {
         engine: SqlEngine::PostgreSQL,
+        version: None,
     };
 
     /// The [`Dialect`] corresponding to the expression evaluation semantics of a
     /// default-configured MySQL database.
     pub const DEFAULT_MYSQL: Dialect = Dialect {
         engine: SqlEngine::MySQL,
+        version: None,
     };
+
+    /// The MySQL version a dialect without one is taken to have.
+    pub const DEFAULT_MYSQL_VERSION: (u16, u16, u16) = (8, 4, 0);
+
+    /// The PostgreSQL version a dialect without one is taken to have.
+    pub const DEFAULT_POSTGRESQL_VERSION: (u16, u16, u16) = (15, 0, 0);
 
     /// Return an enum corresponding to the underlying SQL engine for this dialect.
     ///
@@ -51,6 +62,69 @@ impl Dialect {
     /// engine-specific behavior via methods on this type.
     pub fn engine(&self) -> SqlEngine {
         self.engine
+    }
+
+    /// Returns this dialect with the version parsed from `version`, a string such as
+    /// `8.0.36-readyset` or `15.4 (Debian 15.4-1.pgdg120+1)`. Returns the dialect unchanged if the
+    /// string doesn't start with a number.
+    pub fn with_version(self, version: &str) -> Self {
+        let mut numbers = version
+            .split(|c: char| !c.is_ascii_digit())
+            .map(|n| n.parse().ok());
+        let Some(Some(major)) = numbers.next() else {
+            return self;
+        };
+        let mut next = || numbers.next().flatten().unwrap_or(0);
+        Self {
+            version: Some((major, next(), next())),
+            ..self
+        }
+    }
+
+    /// Returns the upstream's version as (major, minor, patch), or the engine's default version if
+    /// the upstream's is unknown.
+    pub fn version(self) -> (u16, u16, u16) {
+        self.version.unwrap_or(match self.engine {
+            SqlEngine::MySQL => Self::DEFAULT_MYSQL_VERSION,
+            SqlEngine::PostgreSQL => Self::DEFAULT_POSTGRESQL_VERSION,
+        })
+    }
+
+    /// Returns true if a DECIMAL quotient is rounded to the scale of its type before it's used, as
+    /// on MySQL 9.3 and later.
+    pub fn rounds_decimal_quotient(self) -> bool {
+        self.engine == SqlEngine::MySQL && self.version() >= (9, 3, 0)
+    }
+
+    /// Returns true if ADDTIME on a TIME returns NULL when the result is past the TIME range, as on
+    /// MySQL 9.5 and later. Earlier versions return the end of the range.
+    pub fn addtime_past_range_is_null(self) -> bool {
+        self.engine == SqlEngine::MySQL && self.version() >= (9, 5, 0)
+    }
+
+    /// Returns true if TIMEDIFF of a date and a datetime reads the date as midnight of that day, as
+    /// on MySQL 9.7 and later. Earlier versions return NULL.
+    pub fn timediff_reads_date_as_midnight(self) -> bool {
+        self.engine == SqlEngine::MySQL && self.version() >= (9, 7, 0)
+    }
+
+    /// Returns true if the TIMESTAMP range ends on 3001-01-18, as on MySQL 8.0.28 and later.
+    /// Earlier versions end it on 2038-01-19.
+    pub fn timestamp_reaches_3001(self) -> bool {
+        self.engine == SqlEngine::MySQL && self.version() >= (8, 0, 28)
+    }
+
+    /// Returns true if UTC offsets range from -13:59 to +14:00, as on MySQL 8.0.19 and later.
+    /// Earlier versions accept offsets from -12:59 to +13:00.
+    pub fn utc_offsets_reach_14_hours(self) -> bool {
+        self.engine == SqlEngine::MySQL && self.version() >= (8, 0, 19)
+    }
+
+    /// Returns true if EXTRACT returns a double precision and reads a date as midnight for a time
+    /// field such as hour, as on PostgreSQL before 14. Later versions return a numeric and reject a
+    /// time field of a date.
+    pub fn extract_gives_double(self) -> bool {
+        self.engine == SqlEngine::PostgreSQL && self.version() < (14, 0, 0)
     }
 
     /// Returns the default subsecond digit count for time types.
@@ -134,12 +208,41 @@ impl From<Dialect> for readyset_sql::Dialect {
 impl From<readyset_sql::Dialect> for Dialect {
     fn from(d: readyset_sql::Dialect) -> Self {
         match d {
-            readyset_sql::Dialect::PostgreSQL => Self {
-                engine: SqlEngine::PostgreSQL,
-            },
-            readyset_sql::Dialect::MySQL => Self {
-                engine: SqlEngine::MySQL,
-            },
+            readyset_sql::Dialect::PostgreSQL => Self::DEFAULT_POSTGRESQL,
+            readyset_sql::Dialect::MySQL => Self::DEFAULT_MYSQL,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn version_from_upstream_version_string() {
+        let mysql = Dialect::DEFAULT_MYSQL;
+        assert_eq!(
+            mysql.with_version("8.0.36-readyset\0").version(),
+            (8, 0, 36)
+        );
+        assert_eq!(mysql.with_version("9.7").version(), (9, 7, 0));
+        assert_eq!(
+            mysql.with_version("").version(),
+            Dialect::DEFAULT_MYSQL_VERSION
+        );
+        let postgres = Dialect::DEFAULT_POSTGRESQL;
+        let version = "13.23 (Debian 13.23-1.pgdg13+1) Readyset";
+        assert_eq!(postgres.with_version(version).version(), (13, 23, 0));
+        assert_eq!(postgres.version(), Dialect::DEFAULT_POSTGRESQL_VERSION);
+    }
+
+    #[test]
+    fn rounds_decimal_quotient_from_mysql_9_3() {
+        let mysql = Dialect::DEFAULT_MYSQL;
+        assert!(!mysql.rounds_decimal_quotient());
+        assert!(!mysql.with_version("9.2.0").rounds_decimal_quotient());
+        assert!(mysql.with_version("9.3.0").rounds_decimal_quotient());
+        let postgres = Dialect::DEFAULT_POSTGRESQL.with_version("17.0");
+        assert!(!postgres.rounds_decimal_quotient());
     }
 }

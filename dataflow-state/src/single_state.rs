@@ -1,5 +1,3 @@
-use std::sync::Arc;
-
 use common::IndexType;
 use itertools::Either;
 use rand::distr::Uniform;
@@ -7,7 +5,6 @@ use rand::RngExt;
 use readyset_client::internal::Index;
 use readyset_client::KeyComparison;
 use readyset_data::{Bound, DfValue, RangeBounds};
-use readyset_util::SizeOf;
 use tracing::debug;
 use vec1::Vec1;
 
@@ -228,71 +225,21 @@ impl SingleState {
         }
     }
 
-    /// Remove all rows for the given `key`, and return the amount of memory freed in bytes
+    /// Remove all rows for the given `key`, and return them with their counts, along with whether
+    /// a point `key` was present (even with no rows). A range always reports `true`.
     ///
     /// # Panics
     ///
     /// * Panics if the `key` is a range, but the underlying KeyedState is backed by a HashMap
-    /// * Panics if the underlying index has no columns
-    pub(super) fn mark_hole(&mut self, key: &KeyComparison) -> usize {
+    /// * Panics if the `key` is a range and the underlying index has no columns
+    pub(super) fn mark_hole(&mut self, key: &KeyComparison) -> (bool, Vec<(Row, usize)>) {
+        let mut key_was_present = true;
         let removed: Box<dyn Iterator<Item = (Row, usize)>> = match key {
-            KeyComparison::Equal(key) => match self.state {
-                KeyedState::AllRows(_) => panic!("Empty-column index cannot be partial"),
-                KeyedState::SingleBTree(ref mut m) => {
-                    Box::new(m.remove(&(key[0])).into_iter().flatten())
-                }
-                KeyedState::DoubleBTree(ref mut m) => {
-                    Box::new(m.remove(&MakeKey::from_key(key)).into_iter().flatten())
-                }
-                KeyedState::TriBTree(ref mut m) => {
-                    Box::new(m.remove(&MakeKey::from_key(key)).into_iter().flatten())
-                }
-                KeyedState::QuadBTree(ref mut m) => {
-                    Box::new(m.remove(&MakeKey::from_key(key)).into_iter().flatten())
-                }
-                KeyedState::QuinBTree(ref mut m) => {
-                    Box::new(m.remove(&MakeKey::from_key(key)).into_iter().flatten())
-                }
-                KeyedState::SexBTree(ref mut m) => {
-                    Box::new(m.remove(&MakeKey::from_key(key)).into_iter().flatten())
-                }
-                KeyedState::MultiBTree(ref mut m, len) => {
-                    debug_assert_eq!(key.len(), len);
-                    Box::new(m.remove(key.as_vec()).into_iter().flatten())
-                }
-                KeyedState::MultiHash(ref mut m, len) => {
-                    debug_assert_eq!(key.len(), len);
-                    Box::new(m.swap_remove(key.as_vec()).into_iter().flatten())
-                }
-                KeyedState::SingleHash(ref mut m) => {
-                    Box::new(m.swap_remove(&(key[0])).into_iter().flatten())
-                }
-                KeyedState::DoubleHash(ref mut m) => Box::new(
-                    m.swap_remove::<(DfValue, _)>(&MakeKey::from_key(key))
-                        .into_iter()
-                        .flatten(),
-                ),
-                KeyedState::TriHash(ref mut m) => Box::new(
-                    m.swap_remove::<(DfValue, _, _)>(&MakeKey::from_key(key))
-                        .into_iter()
-                        .flatten(),
-                ),
-                KeyedState::QuadHash(ref mut m) => Box::new(
-                    m.swap_remove::<(DfValue, _, _, _)>(&MakeKey::from_key(key))
-                        .into_iter()
-                        .flatten(),
-                ),
-                KeyedState::QuinHash(ref mut m) => Box::new(
-                    m.swap_remove::<(DfValue, _, _, _, _)>(&MakeKey::from_key(key))
-                        .into_iter()
-                        .flatten(),
-                ),
-                KeyedState::SexHash(ref mut m) => Box::new(
-                    m.swap_remove::<(DfValue, _, _, _, _, _)>(&MakeKey::from_key(key))
-                        .into_iter()
-                        .flatten(),
-                ),
-            },
+            KeyComparison::Equal(key) => {
+                let rows = self.state.evict(key);
+                key_was_present = rows.is_some();
+                Box::new(rows.into_iter().flatten())
+            }
             KeyComparison::Range(range) => {
                 macro_rules! remove_range {
                     ($m: expr, $range: expr, $hint: ty) => {
@@ -333,10 +280,7 @@ impl SingleState {
             }
         };
 
-        removed
-            .filter(|(r, _)| Arc::strong_count(&r.data) == 1)
-            .map(|(r, count)| r.deep_size_of() * count)
-            .sum()
+        (key_was_present, removed.collect())
     }
 
     pub(super) fn clear(&mut self) {
@@ -395,11 +339,7 @@ impl SingleState {
                     if result.is_some() {
                         key_was_present = true;
                     }
-                    Either::Left(
-                        result
-                            .into_iter()
-                            .flat_map(|r| r.into_iter().map(|(r, _)| r)),
-                    )
+                    Either::Left(result.into_iter().flatten())
                 }
                 KeyComparison::Range(range) => {
                     // For ranges, check if any part of the range was marked as filled before evicting.
@@ -431,7 +371,7 @@ impl SingleState {
                     if was_filled {
                         key_was_present = true;
                     }
-                    Either::Right(range_rows.into_iter().map(|(r, _)| r))
+                    Either::Right(range_rows.into_iter())
                 }
             })
             .collect::<Rows>();

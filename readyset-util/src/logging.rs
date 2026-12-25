@@ -27,6 +27,12 @@ pub const ADAPTER_SHALLOW_REFRESH_READ: &str = "ADAPTER_SHALLOW_REFRESH_READ";
 /// Key for shallow cache refresh send failure.
 pub const ADAPTER_SHALLOW_REFRESH_SEND_REQUEST: &str = "ADAPTER_SHALLOW_REFRESH_SEND_REQUEST";
 
+/// Key for failing to confirm a committed write with the replicator.
+pub const ADAPTER_WRITE_ACK: &str = "ADAPTER_WRITE_ACK";
+
+/// Key for a write barrier failing ahead of a write marker.
+pub const REPLICATOR_WRITE_BARRIER: &str = "REPLICATOR_WRITE_BARRIER";
+
 /// Key for a session failing to reach any upstream server.
 pub const ADAPTER_SESSION_UPSTREAM_CONNECT: &str = "ADAPTER_SESSION_UPSTREAM_CONNECT";
 
@@ -38,6 +44,15 @@ pub const ADAPTER_ACL_PROBE: &str = "ADAPTER_ACL_PROBE";
 pub const ADAPTER_ACL_FINGERPRINT: &str = "ADAPTER_ACL_FINGERPRINT";
 /// Key for cache-ACL serve declines.
 pub const ADAPTER_ACL_DECLINED: &str = "ADAPTER_ACL_DECLINED";
+
+/// Key for eviction being unable to bring memory under the limit.
+pub const EVICTION_WORKER_LIMIT_UNREACHABLE: &str = "EVICTION_WORKER_LIMIT_UNREACHABLE";
+
+/// Key for an eviction check that returned an error.
+pub const EVICTION_WORKER_CHECK_FAILED: &str = "EVICTION_WORKER_CHECK_FAILED";
+
+/// Key for the adapter's status reporter failing to fetch the controller's status.
+pub const ADAPTER_CONTROLLER_STATUS: &str = "ADAPTER_CONTROLLER_STATUS";
 
 fn interval_for_key(key: &str) -> Duration {
     let var_name = format!("{}_LOG_RATE_LIMIT_SECS", key.to_ascii_uppercase());

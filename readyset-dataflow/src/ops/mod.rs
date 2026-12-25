@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::fmt::{self, Display, Formatter};
 use std::time::Instant;
 
-use dataflow_state::PointKey;
+use dataflow_state::{PointKey, RangeKey};
 use derive_more::From;
 use metrics::{counter, histogram};
 use readyset_client::KeyComparison;
@@ -249,6 +249,16 @@ impl Ingredient for NodeOperator {
         impl_ingredient_fn_ref!(self, query_through, columns, key, nodes, states, mode)
     }
 
+    fn query_through_range<'a>(
+        &self,
+        columns: &[usize],
+        key: &RangeKey,
+        nodes: &DomainNodes,
+        states: &'a StateMap,
+    ) -> ReadySetResult<IngredientLookupResult<'a>> {
+        impl_ingredient_fn_ref!(self, query_through_range, columns, key, nodes, states)
+    }
+
     #[allow(clippy::type_complexity)]
     fn lookup<'a>(
         &self,
@@ -280,7 +290,7 @@ pub mod test {
     use crate::processing::LookupIndex;
     use crate::utils::make_columns;
 
-    pub(super) struct MockGraph {
+    pub(crate) struct MockGraph {
         graph: Graph,
         source: NodeIndex,
         nut: Option<IndexPair>, // node under test

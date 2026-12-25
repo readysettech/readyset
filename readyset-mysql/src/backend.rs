@@ -31,7 +31,7 @@ use readyset_util::redacted::{RedactedString, Sensitive};
 use std::io::ErrorKind;
 use streaming_iterator::StreamingIterator;
 use tokio::io::{self, AsyncRead, AsyncWrite};
-use tracing::{debug, error, info, trace, warn};
+use tracing::{debug, error, trace, warn};
 use upstream::StatementMeta;
 
 use crate::constants::DEFAULT_COLLATION;
@@ -143,7 +143,13 @@ async fn write_column<S: AsyncRead + AsyncWrite + Unpin>(
         DfValue::Numeric(ref v) => match cs.coltype {
             mysql_srv::ColumnType::MYSQL_TYPE_DECIMAL
             | mysql_srv::ColumnType::MYSQL_TYPE_NEWDECIMAL => {
-                let f = format!("{v:.0$}", cs.decimals as usize);
+                // MySQL rounds a DECIMAL to its column's digits half away from zero, which leaves
+                // no sign on a value that rounds to zero.
+                let decimals = cs.decimals as usize;
+                let f = match v.round_half_up(cs.decimals.into()) {
+                    Some(rounded) => format!("{rounded:.decimals$}"),
+                    None => format!("{v:.decimals$}"),
+                };
                 rw.write_col(f)
             }
             mysql_srv::ColumnType::MYSQL_TYPE_FLOAT | mysql_srv::ColumnType::MYSQL_TYPE_DOUBLE => {
@@ -159,13 +165,10 @@ async fn write_column<S: AsyncRead + AsyncWrite + Unpin>(
             | mysql_srv::ColumnType::MYSQL_TYPE_TIMESTAMP
             | mysql_srv::ColumnType::MYSQL_TYPE_TIMESTAMP2 => rw.write_col(ts),
             mysql_srv::ColumnType::MYSQL_TYPE_DATE => {
-                // NOTE: `to_chrono()` panics on a zero TIMESTAMP, so the
-                // `is_zero()` guard is load-bearing for panic prevention —
-                // do not remove without first checking `TimestampTz::to_chrono`.
                 if ts.is_zero() {
                     rw.write_col(ts)
                 } else {
-                    rw.write_col(ts.to_chrono().naive_utc().date())
+                    rw.write_col(ts.to_chrono()?.naive_utc().date())
                 }
             }
             // e.g. IFNULL(datetime_col, text_literal): text-family coltype, timestamp value. A
@@ -375,9 +378,6 @@ pub fn user_passwords(credentials: UserCredentials) -> UserPasswords {
 pub struct Backend {
     /// Handle to the backing noria client
     pub noria: readyset_adapter::Backend<MySqlUpstream, MySqlQueryHandler>,
-    /// Enables logging of statements received from the client. The `Backend` only logs Query,
-    /// Prepare and Execute statements.
-    pub enable_statement_logging: bool,
 }
 
 impl Deref for Backend {
@@ -793,9 +793,7 @@ where
         info: StatementMetaWriter<'_, S>,
         schema_cache: &mut HashMap<u32, CachedSchema>,
     ) -> io::Result<()> {
-        if self.enable_statement_logging {
-            info!(target: "client_statement", "Prepare: {query}");
-        }
+        self.noria.log_statement(format_args!("Prepare: {query}"));
         use noria_connector::PrepareResult::*;
 
         trace!("delegate");
@@ -931,9 +929,7 @@ where
             }
         };
 
-        if self.enable_statement_logging {
-            info!(target: "client_statement", "Execute: {{id: {id}, params: {:?}}}", value_params)
-        }
+        self.log_execute(id, &value_params);
 
         let results_encoding = self.noria.connectors.noria.results_encoding();
         let results_collation = self.session_results_collation();
@@ -1100,9 +1096,8 @@ where
     }
 
     async fn on_init(&mut self, database: &str) -> io::Result<()> {
-        if self.enable_statement_logging {
-            info!(target: "client_statement", "database: {database}");
-        }
+        self.noria
+            .log_statement(format_args!("database: {database}"));
         self.set_database(database)
             .await
             .map_err(|e| io::Error::other(e.to_string()))
@@ -1114,12 +1109,15 @@ where
         password: &str,
         database: &str,
     ) -> io::Result<()> {
-        if self.enable_statement_logging {
-            info!(target: "client_statement", "change user: {database}");
-        }
+        self.noria
+            .log_statement(format_args!("change user: {user} database: {database}"));
         self.change_user(user, password, database)
             .await
             .map_err(std::io::Error::other)
+    }
+
+    fn connection_id(&self) -> u64 {
+        self.noria.connection_id()
     }
 
     async fn on_close(&mut self, statement_id: DeallocateId) {
@@ -1139,9 +1137,7 @@ where
         query: &str,
         results: QueryResultWriter<'_, S>,
     ) -> QueryResultsResponse {
-        if self.enable_statement_logging {
-            info!(target: "client_statement", "Query: {query}");
-        }
+        self.noria.log_statement(format_args!("Query: {query}"));
 
         let results_encoding = self.noria.connectors.noria.results_encoding();
         let results_collation = self.session_results_collation();

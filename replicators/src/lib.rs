@@ -5,39 +5,58 @@ pub(crate) mod postgres_connector;
 pub mod replication_lag_reporter;
 pub(crate) mod row_diagnostics;
 pub mod table_filter;
+mod verify;
+pub mod write_watermark;
 
 use std::time::{Duration, Instant};
 
 use metrics::{gauge, Gauge};
 pub use mysql_connector::{is_gtid_mode_enabled, MYSQL_INTERNAL_DBS};
-pub use noria_adapter::{cleanup, replication_slot_name, NoriaAdapter};
+pub use noria_adapter::{
+    cleanup, cleanup_catalog, replication_slot_name, resnapshot_slot_name, NoriaAdapter,
+};
 use readyset_client::{TableStatus, TABLE_STATUS_REPORT_INTERVAL};
 use readyset_errors::ReadySetError;
-use readyset_sql::ast::Relation;
+use readyset_sql::ast::{Relation, SqlIdentifier};
 pub use replication_offset::mysql::MySqlPosition;
 pub use replication_offset::postgres::PostgresPosition;
 use strum::EnumDiscriminants;
 use tokio::sync::mpsc::UnboundedSender;
 use tracing::{debug, info};
+pub use verify::{verify_replication_catalogs, verify_replication_limits, verify_replication_slot};
 
 /// Event notification sent from the replicator to the controller.
+/// Convert a binlog JSON value the way MySQL replication does. Exposed for benchmarks only.
+#[cfg(feature = "bench")]
+#[doc(hidden)]
+pub fn bench_binlog_json_to_df_value(
+    val: &mysql_common::binlog::jsonb::Value,
+) -> readyset_errors::ReadySetResult<readyset_data::DfValue> {
+    mysql_connector::binlog_json_to_df_value(val, true)
+}
+
 #[derive(Debug, EnumDiscriminants)]
 pub enum ControllerMessage {
-    /// The replicator is about to begin a snapshot (initial or re-snapshot)
-    SnapshotStarting,
-    /// The replicator finished an initial base table snapshot
-    SnapshotDone,
-    /// The replicator finished startup and entered the main replication loop
-    ReplicationStarted,
+    /// The replicator of `catalog` is about to begin a snapshot (initial or re-snapshot)
+    SnapshotStarting { catalog: Option<SqlIdentifier> },
+    /// The replicator of `catalog` finished an initial base table snapshot
+    SnapshotDone { catalog: Option<SqlIdentifier> },
+    /// The replicator of `catalog` finished startup and entered the main replication loop
+    ReplicationStarted { catalog: Option<SqlIdentifier> },
     /// The replicator encountered an unrecoverable error
     UnrecoverableError(ReadySetError),
-    /// The replicator encountered an error that caused it to restart, but the error could be
-    /// recoverable. The controller is notified so that it can update status for the user.
-    RecoverableError(ReadySetError),
+    /// The replicator of `catalog` encountered an error that caused it to restart, but the error
+    /// could be recoverable. The controller is notified so that it can update status for the user.
+    RecoverableError {
+        catalog: Option<SqlIdentifier>,
+        error: ReadySetError,
+    },
     /// The controller requested that the replicator enter maintenance mode
     EnterMaintenanceMode,
     /// The controller requested that the replicator exit maintenance mode
     ExitMaintenanceMode,
+    /// The controller stopped replicating `catalog` and dropped its relations
+    CatalogDropped { catalog: SqlIdentifier },
 }
 
 /// Event notification sent to the replicator.

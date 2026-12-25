@@ -1,0 +1,95 @@
+statement ok
+CREATE TABLE t (id int PRIMARY KEY, b int, d decimal(10,2), d4 decimal(8,4))
+
+statement ok
+INSERT INTO t VALUES (1, 2, 1.25, 0.0625), (2, 0, 3.10, 1.5), (3, 1, NULL, 2.3333)
+
+query  rowsort
+SELECT id, d + d4 FROM t
+----
+1
+1.3125
+2
+4.6000
+3
+NULL
+
+query  rowsort
+SELECT id, b - d4 FROM t
+----
+1
+1.9375
+2
+-1.5000
+3
+-1.3333
+
+query  rowsort
+SELECT id, d * d4 FROM t
+----
+1
+0.078125
+2
+4.650000
+3
+NULL
+
+query  rowsort
+SELECT id, b / d4 FROM t
+----
+1
+32.0000
+2
+0
+3
+0.4286
+
+query  rowsort
+SELECT id, CASE WHEN b > 0 THEN d4 ELSE d END FROM t
+----
+1
+0.0625
+2
+3.10
+3
+2.3333
+
+query  rowsort
+SELECT id, COALESCE(d, d4) FROM t
+----
+1
+1.2500
+2
+3.1000
+3
+2.3333
+
+query  rowsort
+SELECT id, GREATEST(b, d4) FROM t
+----
+1
+2.0000
+2
+1.5000
+3
+2.3333
+
+query  rowsort
+SELECT id, LEAST(d, d4) FROM t
+----
+1
+0.0625
+2
+1.5000
+3
+NULL
+
+query  rowsort
+SELECT id, ROUND(d4, 2) FROM t
+----
+1
+0.06
+2
+1.50
+3
+2.33

@@ -1,8 +1,10 @@
-use std::borrow::Borrow;
+use std::borrow::{Borrow, Cow};
 use std::sync::Arc;
 
 use cached::cached;
+use postgres_types::Timestamp;
 use readyset_data::{Array, ArrayD, Collation, DfType, DfValue, IxDyn, TimestampTz};
+use readyset_decimal::RoundingMode;
 use readyset_errors::{
     internal_err, invalid_query_err, unsupported, ReadySetError, ReadySetResult,
 };
@@ -31,9 +33,9 @@ fn like_pattern(pattern: String, collation: Collation) -> Arc<LikePattern> {
 /// Compare two rows one position at a time. The first position whose operands differ decides an
 /// ordering comparison, and a NULL reached before it leaves the comparison undecided; an equality
 /// is decided by any differing position, so a NULL leaves it undecided only once the rest match.
+/// `IS [NOT] DISTINCT FROM` compares a NULL position as a value, as it does for two values.
 ///
-/// Other operators, `Is` above all, keep comparing the rows as whole values, the way an array
-/// does.
+/// Every other operator compares the rows as whole values, the way an array does.
 fn eval_row_comparison(
     op: BinaryOperator,
     left: &DfValue,
@@ -41,7 +43,10 @@ fn eval_row_comparison(
 ) -> ReadySetResult<DfValue> {
     use BinaryOperator::*;
 
-    if !matches!(op, Equal | Greater | GreaterOrEqual | Less | LessOrEqual) {
+    if !matches!(
+        op,
+        Equal | Is | Greater | GreaterOrEqual | Less | LessOrEqual
+    ) {
         return eval_binary_op(op, left, right);
     }
 
@@ -57,7 +62,15 @@ fn eval_row_comparison(
     let positions = left_row.values().zip(right_row.values());
 
     for (left, right) in positions {
-        if left.is_none() || right.is_none() {
+        if op == Is {
+            // `IS NOT DISTINCT FROM` treats a NULL position as a value.
+            if left.is_none() != right.is_none() {
+                return Ok(false.into());
+            }
+            if left.is_none() {
+                continue;
+            }
+        } else if left.is_none() || right.is_none() {
             if op == Equal {
                 undecided = true;
                 continue;
@@ -65,6 +78,7 @@ fn eval_row_comparison(
             return Ok(DfValue::None);
         }
 
+        let (left, right) = (sql_float(left), sql_float(right));
         if left != right {
             return Ok(match op {
                 Greater | GreaterOrEqual => left > right,
@@ -78,7 +92,79 @@ fn eval_row_comparison(
     if undecided {
         return Ok(DfValue::None);
     }
-    Ok(matches!(op, Equal | GreaterOrEqual | LessOrEqual).into())
+    Ok(matches!(op, Equal | Is | GreaterOrEqual | LessOrEqual).into())
+}
+
+/// `value` with -0.0 as 0.0 and every NaN as one positive NaN. As in SQL, the zeros are then
+/// equal, and NaN is equal to NaN and greater than every other float.
+fn sql_float(value: &DfValue) -> Cow<'_, DfValue> {
+    // A `0.0` pattern matches `-0.0` too.
+    match *value {
+        DfValue::Float(f) if f.is_nan() => Cow::Owned(DfValue::Float(f32::NAN)),
+        DfValue::Float(0.0) => Cow::Owned(DfValue::Float(0.0)),
+        DfValue::Double(f) if f.is_nan() => Cow::Owned(DfValue::Double(f64::NAN)),
+        DfValue::Double(0.0) => Cow::Owned(DfValue::Double(0.0)),
+        _ => Cow::Borrowed(value),
+    }
+}
+
+/// Returns how many digits after the point MySQL keeps in a DECIMAL quotient before it rounds it.
+/// `left` and `right` are the digits after the point in the dividend and the divisor, and `integer`
+/// is the digits before the point in the quotient.
+///
+/// MySQL stores a decimal in words of 9 digits, so it rounds each side's digits up to whole words.
+/// It then adds the 4 digits of `div_precision_increment`, less the digits that rounding added, and
+/// rounds the sum up to whole words again. The quotient has at most 81 digits, counting the digits
+/// before the point in whole words.
+fn mysql_quotient_digits(left: u64, right: u64, integer: u64) -> u64 {
+    let round_up_to_words = |digits: u64| digits.div_ceil(9) * 9;
+    let (left_rounded, right_rounded) = (round_up_to_words(left), round_up_to_words(right));
+    let increment = 4u64.saturating_sub(left_rounded - left + right_rounded - right);
+    let digits = round_up_to_words(left_rounded + right_rounded + increment);
+    digits.min(81u64.saturating_sub(round_up_to_words(integer)))
+}
+
+/// Divides two MySQL decimals, keeping the digits after the point that MySQL keeps. MySQL cuts the
+/// quotient to a multiple of 9 digits, and if `round` is true, as on 9.3 and later, rounds it to
+/// the scale of its type, `ty`. `scales` are the scales of the operands' own types, since MySQL
+/// counts the digits after the point that the type has.
+fn eval_decimal_divide(
+    round: bool,
+    scales: [u8; 2],
+    left: &DfValue,
+    right: &DfValue,
+    ty: &DfType,
+) -> ReadySetResult<DfValue> {
+    let quotient = (non_null!(left) / non_null!(right))?;
+    let (DfValue::Numeric(q), DfType::Numeric { scale, .. }) = (&quotient, ty) else {
+        return Ok(quotient);
+    };
+    // An operand has the digits after the point of its type, or more if its value has more, as a
+    // quotient can.
+    let digits_after_point = |value: &DfValue, declared: u8| {
+        let declared = u64::from(declared);
+        match value {
+            DfValue::Numeric(d) => d
+                .digits_around_point()
+                .map(|(_, digits)| digits.max(declared)),
+            _ => Some(declared),
+        }
+    };
+    let (Some(left_digits), Some(right_digits), Some((integer, _))) = (
+        digits_after_point(left, scales[0]),
+        digits_after_point(right, scales[1]),
+        q.digits_around_point(),
+    ) else {
+        return Ok(quotient);
+    };
+    let digits = mysql_quotient_digits(left_digits, right_digits, integer) as i64;
+    let q = q.round_dp_with_strategy(digits, RoundingMode::Down);
+    let q = if round {
+        q.round_half_up(i64::from(*scale)).unwrap_or(q)
+    } else {
+        q
+    };
+    Ok(DfValue::Numeric(q.into()))
 }
 
 fn eval_binary_op(op: BinaryOperator, left: &DfValue, right: &DfValue) -> ReadySetResult<DfValue> {
@@ -104,6 +190,7 @@ fn eval_binary_op(op: BinaryOperator, left: &DfValue, right: &DfValue) -> ReadyS
         Subtract => Ok((non_null!(left) - non_null!(right))?),
         Multiply => Ok((non_null!(left) * non_null!(right))?),
         Divide => Ok((non_null!(left) / non_null!(right))?),
+        DecimalDivide(..) => Err(internal_err!("DecimalDivide is evaluated with its type")),
         Modulo => Ok((non_null!(left) % non_null!(right))?),
         // Three-valued logic: a known operand that decides the result decides it even when the
         // other operand is NULL.
@@ -124,12 +211,18 @@ fn eval_binary_op(op: BinaryOperator, left: &DfValue, right: &DfValue) -> ReadyS
             non_null!(right);
             Ok(false.into())
         }
-        Equal => Ok((non_null!(left) == non_null!(right)).into()),
-        Greater => Ok((non_null!(left) > non_null!(right)).into()),
-        GreaterOrEqual => Ok((non_null!(left) >= non_null!(right)).into()),
-        Less => Ok((non_null!(left) < non_null!(right)).into()),
-        LessOrEqual => Ok((non_null!(left) <= non_null!(right)).into()),
-        Is => Ok((left == right).into()),
+        Equal | Greater | GreaterOrEqual | Less | LessOrEqual => {
+            let (left, right) = (sql_float(non_null!(left)), sql_float(non_null!(right)));
+            Ok(match op {
+                Equal => left == right,
+                Greater => left > right,
+                GreaterOrEqual => left >= right,
+                Less => left < right,
+                _ => left <= right,
+            }
+            .into())
+        }
+        Is => Ok((sql_float(left) == sql_float(right)).into()),
         Like => like(std::convert::identity),
         ILike => like(Collation::to_insensitive),
 
@@ -376,12 +469,18 @@ impl Expr {
                 .ok_or(ReadySetError::ProjectExprInvalidColumnIndex(*index)),
             Expr::Literal { val, .. } => Ok(val.clone()),
             Expr::Op {
-                op, left, right, ..
+                op,
+                left,
+                right,
+                ty,
             } => {
                 let left_val = left.eval(record)?;
                 let right_val = right.eval(record)?;
-                match (left.ty(), right.ty()) {
-                    (DfType::Row(_), DfType::Row(_)) => {
+                match (op, left.ty(), right.ty()) {
+                    (BinaryOperator::DecimalDivide(round, scales), ..) => {
+                        eval_decimal_divide(*round, *scales, &left_val, &right_val, ty)
+                    }
+                    (_, DfType::Row(_), DfType::Row(_)) => {
                         eval_row_comparison(*op, &left_val, &right_val)
                     }
                     _ => eval_binary_op(*op, &left_val, &right_val),
@@ -471,27 +570,47 @@ impl Expr {
                     DfValue::TimestampTz(tmz) => {
                         if tmz.has_timezone() {
                             // Shift the existing timezone to `at_time_zone`, and drop it.
-                            let dt = tmz.to_chrono().with_timezone(at_time_zone).naive_local();
-                            // Return TimestampTz w/o timezone
-                            Ok(DfValue::TimestampTz(TimestampTz::from(dt)))
+                            match tmz.to_chrono_or_infinity() {
+                                Timestamp::Value(dt) => {
+                                    let dt = dt.with_timezone(at_time_zone).naive_local();
+                                    // Return TimestampTz w/o timezone
+                                    Ok(DfValue::TimestampTz(TimestampTz::from(dt)))
+                                }
+                                Timestamp::PosInfinity => {
+                                    Ok(DfValue::TimestampTz(TimestampTz::pos_infinity()))
+                                }
+                                Timestamp::NegInfinity => {
+                                    Ok(DfValue::TimestampTz(TimestampTz::neg_infinity()))
+                                }
+                            }
                         } else {
                             // Take the DateTime content and combine it with `at_time_zone`.
-                            let dt_at_timezone = tmz
-                                .to_chrono()
-                                .naive_local()
-                                .and_local_timezone(*at_time_zone)
-                                .single()
-                                .ok_or(invalid_query_err!(
-                                    "Timestamp value '{}' is not valid for time zone '{}'",
-                                    tmz.to_chrono(),
-                                    at_time_zone.name()
-                                ))?;
-                            // Shift the timestamp with `at_time_zone` to `default_time_zone`.
-                            let dt_local = dt_at_timezone
-                                .with_timezone(default_time_zone)
-                                .fixed_offset();
-                            // Return TimestampTz with timezone
-                            Ok(DfValue::TimestampTz(TimestampTz::from(dt_local)))
+                            match tmz.to_chrono_or_infinity() {
+                                Timestamp::PosInfinity => {
+                                    Ok(DfValue::TimestampTz(TimestampTz::pos_infinity()))
+                                }
+                                Timestamp::NegInfinity => {
+                                    Ok(DfValue::TimestampTz(TimestampTz::neg_infinity()))
+                                }
+                                Timestamp::Value(dt) => {
+                                    let dt_at_timezone = dt
+                                        .naive_local()
+                                        .and_local_timezone(*at_time_zone)
+                                        .single()
+                                        .ok_or(invalid_query_err!(
+                                            "Timestamp value '{}' is not valid for time zone '{}'",
+                                            dt,
+                                            at_time_zone.name()
+                                        ))?;
+                                    // Shift the timestamp with `at_time_zone` to
+                                    // `default_time_zone`.
+                                    let dt_local = dt_at_timezone
+                                        .with_timezone(default_time_zone)
+                                        .fixed_offset();
+                                    // Return TimestampTz with timezone
+                                    Ok(DfValue::TimestampTz(TimestampTz::from(dt_local)))
+                                }
+                            }
                         }
                     }
                     _ => Err(internal_err!(
@@ -558,6 +677,79 @@ mod tests {
         match result {
             Ok(value) => value,
             Err(error) => panic!("Failed to evaluate `{expr}`: {error}"),
+        }
+    }
+
+    #[test]
+    fn float_zeros_are_equal_and_nans_are_equal_and_greatest() {
+        use BinaryOperator::*;
+        let other_nan = f64::from_bits(f64::NAN.to_bits() | 1);
+        // Results for =, >, >=, < and <=.
+        let same = [true, false, true, false, true];
+        let above = [false, true, true, false, false];
+        let cases = [
+            (DfValue::Double(0.0), DfValue::Double(-0.0), same),
+            (DfValue::Float(-0.0), DfValue::Float(0.0), same),
+            (DfValue::Float(-0.0), DfValue::Double(0.0), same),
+            (DfValue::Double(f64::NAN), DfValue::Double(other_nan), same),
+            (DfValue::Double(-f64::NAN), DfValue::Double(f64::NAN), same),
+            (
+                DfValue::Double(-f64::NAN),
+                DfValue::Double(f64::INFINITY),
+                above,
+            ),
+            (
+                DfValue::Float(-f32::NAN),
+                DfValue::Float(f32::INFINITY),
+                above,
+            ),
+        ];
+        for (left, right, expected) in cases {
+            for (op, expected) in [Equal, Greater, GreaterOrEqual, Less, LessOrEqual]
+                .into_iter()
+                .zip(expected)
+            {
+                assert_eq!(
+                    eval_binary_op(op, &left, &right).unwrap(),
+                    DfValue::from(expected),
+                    "{left:?} {op} {right:?}"
+                );
+                let row = |v: &DfValue| DfValue::from(vec![v.clone()]);
+                assert_eq!(
+                    eval_row_comparison(op, &row(&left), &row(&right)).unwrap(),
+                    DfValue::from(expected),
+                    "ROW({left:?}) {op} ROW({right:?})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn float_zeros_and_nans_are_one_value_under_is_not_distinct_from() {
+        use BinaryOperator::*;
+        let other_nan = f64::from_bits(f64::NAN.to_bits() | 1);
+        let cases = [
+            (DfValue::Double(0.0), DfValue::Double(-0.0), true),
+            (DfValue::Float(-0.0), DfValue::Float(0.0), true),
+            (DfValue::Float(-0.0), DfValue::Double(0.0), true),
+            (DfValue::Double(f64::NAN), DfValue::Double(other_nan), true),
+            (DfValue::Double(-f64::NAN), DfValue::Double(f64::NAN), true),
+            (DfValue::None, DfValue::None, true),
+            (DfValue::None, DfValue::Double(0.0), false),
+            (DfValue::Double(0.0), DfValue::None, false),
+        ];
+        for (left, right, expected) in cases {
+            assert_eq!(
+                eval_binary_op(Is, &left, &right).unwrap(),
+                DfValue::from(expected),
+                "{left:?} IS NOT DISTINCT FROM {right:?}"
+            );
+            let row = |v: &DfValue| DfValue::from(vec![v.clone()]);
+            assert_eq!(
+                eval_row_comparison(Is, &row(&left), &row(&right)).unwrap(),
+                DfValue::from(expected),
+                "ROW({left:?}) IS NOT DISTINCT FROM ROW({right:?})"
+            );
         }
     }
 
@@ -1548,10 +1740,7 @@ mod tests {
         test("1::int", "'1'", false);
         test("2.5::numeric", "2.5::double precision", false);
         test("1::bigint", "1::smallint", false);
-        // Sharing `=`'s coercions also means sharing its gaps: a boolean against a text literal
-        // compares unequal here where PostgreSQL reconciles the two, so `true::boolean` is
-        // distinct from `'true'` under both operators alike.
-        test("true::boolean", "'true'", true);
+        test("true::boolean", "'true'", false);
 
         // `IS [NOT] DISTINCT FROM` binds tighter than `AND` and `OR`, so a following conjunct stays
         // outside the right operand and keeps filtering.
@@ -2038,5 +2227,19 @@ mod tests {
                 false.into()
             );
         }
+    }
+
+    #[test]
+    fn mysql_quotient_digits_round_up_to_whole_words() {
+        // 1 / 3, 1.0 / 3, 1.00 / 3.00, and 1.12345678 / 3. The last adds only 3 digits, since
+        // rounding its 8 digits up to 9 already added one.
+        assert_eq!(mysql_quotient_digits(0, 0, 0), 9);
+        assert_eq!(mysql_quotient_digits(1, 0, 0), 9);
+        assert_eq!(mysql_quotient_digits(2, 2, 0), 18);
+        assert_eq!(mysql_quotient_digits(8, 0, 0), 18);
+        // A quotient has at most 81 digits, so 9 digits before the point leave 72 after it, and 37
+        // leave 36.
+        assert_eq!(mysql_quotient_digits(36, 36, 9), 72);
+        assert_eq!(mysql_quotient_digits(36, 36, 37), 36);
     }
 }

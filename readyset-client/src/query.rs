@@ -39,8 +39,17 @@ use crate::{PlaceholderIdx, ShallowViewRequest, ViewCreateRequest};
 pub struct QueryId(u64);
 
 impl QueryId {
-    pub fn from_select(stmt: &SelectStatement, schema_search_path: &[SqlIdentifier]) -> Self {
-        QueryId(hash(&(stmt, schema_search_path)))
+    /// Return the id of `stmt`, which equals that of a [`ViewCreateRequest`] with the same
+    /// statement, search path and catalog.
+    pub fn from_select(
+        stmt: &SelectStatement,
+        schema_search_path: &[SqlIdentifier],
+        catalog: Option<&SqlIdentifier>,
+    ) -> Self {
+        match catalog {
+            Some(catalog) => QueryId(hash(&(stmt, schema_search_path, catalog))),
+            None => QueryId(hash(&(stmt, schema_search_path))),
+        }
     }
 
     pub fn from_unparsed_select<T>(unparsed_select: T) -> Self
@@ -53,6 +62,7 @@ impl QueryId {
     pub fn from_shallow_query(
         query: &ShallowCacheQuery,
         schema_search_path: &[SqlIdentifier],
+        database: Option<&SqlIdentifier>,
     ) -> Self {
         struct HashWriter<'a>(&'a mut DefaultHasher);
 
@@ -63,12 +73,16 @@ impl QueryId {
             }
         }
 
-        // Same id as `hash(&(query, schema_search_path))`, which hashes the rendered query as a
-        // `str`: its bytes, then 0xff.
+        // Same id as `hash(&(query, schema_search_path))`, or `hash(&(query, schema_search_path,
+        // database))` with a database, which hashes the rendered query as a `str`: its bytes, then
+        // 0xff.
         let mut hasher = DefaultHasher::new();
         write!(HashWriter(&mut hasher), "{query}").expect("rendering a query never fails");
         hasher.write_u8(0xff);
         schema_search_path.hash(&mut hasher);
+        if let Some(database) = database {
+            database.hash(&mut hasher);
+        }
         QueryId(hasher.finish())
     }
 
@@ -662,9 +676,14 @@ impl Serialize for QueryList {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use proptest::arbitrary::Arbitrary;
     use proptest::strategy::Strategy;
+    use readyset_data::Dialect;
+    use readyset_sql_passes::ResolveSchemas;
     use readyset_util::hash_laws;
+    use schema_catalog::{RewriteContext, SchemaCatalog};
 
     use super::*;
 
@@ -688,6 +707,7 @@ mod tests {
             ["'caf\u{e9}'"; 1000].join(", ")
         );
         let path: [SqlIdentifier; 2] = ["public".into(), "sch\u{e9}ma".into()];
+        let db: SqlIdentifier = "db".into();
         for sql in [
             "SELECT 1",
             "SELECT \"\u{e9}\" FROM t WHERE x = '\u{1f600}'",
@@ -697,11 +717,125 @@ mod tests {
                 readyset_sql_parsing::parse_shallow_query(readyset_sql::Dialect::PostgreSQL, sql)
                     .unwrap();
             for path in [&path[..], &[]] {
-                let expected = QueryId(hash(&(&query, path)));
-                assert_eq!(QueryId::from_shallow_query(&query, path), expected, "{sql}");
-                let request = ShallowViewRequest::new(query.clone(), path.to_vec(), query.clone());
-                assert_eq!(QueryId::from(&Query::from(request)), expected, "{sql}");
+                for database in [None, Some(&db)] {
+                    let expected = match database {
+                        Some(database) => QueryId(hash(&(&query, path, database))),
+                        None => QueryId(hash(&(&query, path))),
+                    };
+                    assert_eq!(
+                        QueryId::from_shallow_query(&query, path, database),
+                        expected,
+                        "{sql}"
+                    );
+                    let request =
+                        ShallowViewRequest::new(query.clone(), path.to_vec(), query.clone())
+                            .with_database(database.cloned());
+                    assert_eq!(QueryId::from(&Query::from(request)), expected, "{sql}");
+                }
             }
         }
+    }
+
+    /// A shallow request's `QueryId` agrees with the hash of the `Query` wrapping it, which keys the
+    /// query status cache, with and without a database.
+    #[test]
+    fn shallow_query_id_matches_query_hash() {
+        let query = ShallowCacheQuery::default();
+        let request = ShallowViewRequest::new(query.clone(), vec!["public".into()], query);
+        let with_database = request.clone().with_database(Some("db".into()));
+        for request in [&request, &with_database] {
+            assert_eq!(
+                QueryId::from(&Query::from(request.clone())),
+                request.query_id()
+            );
+        }
+        assert_ne!(request.query_id(), with_database.query_id());
+    }
+
+    /// Caches are identified by their `QueryId`, so these values must not change.
+    #[test]
+    fn deep_query_id_golden() {
+        let cases: [(&str, &[&str], &str); 4] = [
+            ("SELECT a FROM t WHERE b = $1", &[], "q_f5d775023dfb82b2"),
+            (
+                "SELECT a FROM public.t WHERE b = $1",
+                &["public"],
+                "q_c99e73e2d8974946",
+            ),
+            (
+                "SELECT CAST(a AS public.mood) FROM public.t",
+                &["public"],
+                "q_520296c29f16f9f8",
+            ),
+            (
+                "SELECT a FROM public.t WHERE b = $1",
+                &["s1", "public"],
+                "q_5889ad8d6f4415ff",
+            ),
+        ];
+        for (sql, path, expected) in cases {
+            let stmt =
+                readyset_sql_parsing::parse_select(readyset_sql::Dialect::PostgreSQL, sql).unwrap();
+            let path: Vec<SqlIdentifier> = path.iter().map(|&s| s.into()).collect();
+            assert_eq!(
+                QueryId::from_select(&stmt, &path, None).to_string(),
+                expected,
+                "{sql}"
+            );
+            let request = ViewCreateRequest::new(stmt, path);
+            assert_eq!(QueryId::from(&request).to_string(), expected, "{sql}");
+        }
+    }
+
+    /// A request in another catalog gets its own `QueryId`, which `from_select` also gives.
+    #[test]
+    fn deep_query_id_includes_catalog() {
+        let stmt = readyset_sql_parsing::parse_select(
+            readyset_sql::Dialect::PostgreSQL,
+            "SELECT a FROM public.t WHERE b = $1",
+        )
+        .unwrap();
+        let path: Vec<SqlIdentifier> = vec!["public".into()];
+        let catalog: SqlIdentifier = "db2".into();
+        let request = ViewCreateRequest::new(stmt.clone(), path.clone());
+        let in_db2 = request.clone().with_catalog(Some(catalog.clone()));
+
+        assert_ne!(request, in_db2);
+        assert_ne!(QueryId::from(&request), QueryId::from(&in_db2));
+        assert_eq!(
+            QueryId::from(&in_db2),
+            QueryId::from_select(&stmt, &path, Some(&catalog))
+        );
+    }
+
+    /// The same statement resolved in two catalogs gets two `QueryId`s.
+    #[test]
+    fn deep_query_id_differs_by_catalog() {
+        let path: Vec<SqlIdentifier> = vec!["public".into()];
+        let schema_catalog = Arc::new(SchemaCatalog::new());
+        let [url_db, db2] = [None, Some("db2".into())].map(|catalog| {
+            let mut stmt = readyset_sql_parsing::parse_select(
+                readyset_sql::Dialect::PostgreSQL,
+                "SELECT a FROM public.t WHERE b = $1",
+            )
+            .unwrap();
+            stmt.resolve_schemas(RewriteContext::new(
+                Dialect::DEFAULT_POSTGRESQL,
+                schema_catalog.clone(),
+                path.clone(),
+                catalog,
+            ))
+            .unwrap();
+            stmt
+        });
+
+        assert_ne!(
+            QueryId::from_select(&url_db, &path, None),
+            QueryId::from_select(&db2, &path, None)
+        );
+        assert_ne!(
+            QueryId::from(&ViewCreateRequest::new(url_db, path.clone())),
+            QueryId::from(&ViewCreateRequest::new(db2, path))
+        );
     }
 }

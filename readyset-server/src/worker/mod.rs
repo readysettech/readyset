@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
 use std::pin::{pin, Pin};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::task::{ready, Context, Poll, Waker};
 use std::time::{Duration, Instant};
@@ -27,14 +27,18 @@ use tracing::{debug, error, info, info_span, trace, warn, Instrument};
 use vec1::Vec1;
 
 use crate::worker::replica::WrappedDomainRequest;
-use dataflow::payload::{packets::Evict, Eviction};
+use dataflow::payload::packets::{Evict, WriteBarrier};
+use dataflow::payload::Eviction;
 use dataflow::{
     BarrierCredit, ChannelCoordinator, Domain, DomainBuilder, DomainRequest, Packet, Readers,
 };
 use readyset_alloc::StdThreadBuildWrapper;
-use readyset_client::internal::DomainIndex;
+use readyset_client::internal::{DomainIndex, LocalNodeIndex};
 use readyset_client::TableStatus;
 use readyset_errors::{internal_err, ReadySetError, ReadySetResult};
+use readyset_util::logging::{
+    rate_limit, EVICTION_WORKER_CHECK_FAILED, EVICTION_WORKER_LIMIT_UNREACHABLE,
+};
 use readyset_util::shutdown::ShutdownReceiver;
 use readyset_util::{select, time_scope};
 use replica::Replica;
@@ -73,6 +77,12 @@ pub enum WorkerRequest {
         limit: Option<usize>,
         done_tx: oneshot::Sender<ReadySetResult<()>>,
     },
+    /// Answers once every domain downstream of `nodes` has applied the updates those nodes had
+    /// sent out when the request arrived.
+    WriteBarrier {
+        nodes: Vec<(DomainIndex, LocalNodeIndex)>,
+        done_tx: oneshot::Sender<ReadySetResult<()>>,
+    },
 }
 
 /// A handle for sending messages to a domain in-process.
@@ -81,6 +91,8 @@ pub struct DomainHandle {
     /// Can be used to send an abort signal to the domain
     /// aborts automatically when dropped
     abort: oneshot::Sender<()>,
+    /// Distinguishes this instance from earlier instances of the same domain.
+    generation: u64,
 }
 
 /// Long-lived struct for tracking the currently allocated heap memory used by the current process
@@ -108,18 +120,17 @@ impl MemoryTracker {
     }
 }
 
-/// A future for a finished domain. Awaiting this future returns a tuple containing the result of
-/// the domain running and the domain's [`DomainIndex`]
+/// A future for a finished domain instance.
 #[pin_project]
-struct FinishedDomain(#[pin] JoinHandle<ReadySetResult<()>>, DomainIndex);
+struct FinishedDomain(#[pin] JoinHandle<ReadySetResult<()>>, DomainIndex, u64);
 
 impl Future for FinishedDomain {
-    type Output = (Result<ReadySetResult<()>, JoinError>, DomainIndex);
+    type Output = (Result<ReadySetResult<()>, JoinError>, DomainIndex, u64);
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.project();
         let res = ready!(this.0.poll(cx));
-        Poll::Ready((res, *this.1))
+        Poll::Ready((res, *this.1, *this.2))
     }
 }
 
@@ -153,17 +164,16 @@ pub struct Worker {
     domain_bind: IpAddr,
     /// The IP address to expose to other domains for domain<->domain traffic.
     domain_external: IpAddr,
-    /// Reports domain-task exits to the controller (covers both controller-initiated
-    /// teardown and unexpected death). The receiver lives in a dedicated controller-side
-    /// task; `UnboundedSender::send` is synchronous and non-blocking, which is what
-    /// prevents the historical worker↔controller loopback deadlock.
+    /// Reports exits of the current domain instances to a dedicated controller-side task.
+    /// `UnboundedSender::send` never blocks, which keeps the worker from deadlocking with the
+    /// controller.
     domain_exited_tx: UnboundedSender<DomainIndex>,
-    /// A store of the current state size of each domain, used for eviction purposes.
-    state_sizes: Arc<Mutex<HashMap<DomainIndex, Arc<AtomicUsize>>>>,
     /// Read handles.
     readers: Readers,
     /// Handles to domains currently being run by this worker.
     domains: HashMap<DomainIndex, DomainHandle>,
+    /// The generation of the next domain instance this worker runs.
+    next_generation: u64,
     /// Run unqueries after a reader eviction.
     unquery: bool,
     memory: MemoryTracker,
@@ -207,8 +217,8 @@ impl Worker {
             shutdown_rx,
             unquery,
             memory: MemoryTracker::new()?,
-            state_sizes: Default::default(),
             domains: Default::default(),
+            next_generation: 0,
             is_evicting: Default::default(),
             domain_wait_queue: Default::default(),
             barriers: Default::default(),
@@ -221,7 +231,6 @@ impl Worker {
             self.memory_limit,
             self.coord.clone(),
             self.memory,
-            self.state_sizes.clone(),
             self.is_evicting.clone(),
             self.barriers.clone(),
         ));
@@ -238,7 +247,8 @@ impl Worker {
                 let _ = done_tx.send(report_err(self.run_domain_impl(builder).await));
             }
             WorkerRequest::KillDomains { domains, done_tx } => {
-                let _ = done_tx.send(report_err(self.kill_domains_impl(domains).await));
+                self.kill_domains_impl(domains).await;
+                let _ = done_tx.send(Ok(()));
             }
             WorkerRequest::DomainRequest {
                 domain_index,
@@ -257,6 +267,12 @@ impl Worker {
                 self.set_memory_limit_impl(period, limit);
                 let _ = done_tx.send(Ok(()));
             }
+            WorkerRequest::WriteBarrier { nodes, done_tx } => {
+                let (coord, barriers) = (self.coord.clone(), self.barriers.clone());
+                tokio::spawn(async move {
+                    let _ = done_tx.send(report_err(write_barrier(&coord, &barriers, nodes).await));
+                });
+            }
         }
     }
 
@@ -264,7 +280,7 @@ impl Worker {
         info!("controller requested that this worker clear its existing domains");
         self.coord.clear();
         self.domains.clear();
-        while let Some((result, domain)) = self.domain_wait_queue.next().await {
+        while let Some((result, domain, _)) = self.domain_wait_queue.next().await {
             log_domain_result(domain, &result)
         }
         Ok(())
@@ -275,6 +291,10 @@ impl Worker {
         let span = info_span!("domain", address = %domain);
         span.in_scope(|| debug!("received domain to run"));
 
+        // Shut down an old instance before a new instance of the same domain opens its state.
+        if self.domains.contains_key(&domain) {
+            self.kill_domains_impl(Vec1::new(domain)).await;
+        }
         let bind_on = self.domain_bind;
         let listener = tokio::net::TcpListener::bind(&SocketAddr::new(bind_on, 0))
             .map_err(|e| internal_err!("failed to bind domain {} on {}: {}", domain, bind_on, e))
@@ -290,11 +310,9 @@ impl Worker {
         // buffer with a size bigger than one.
         let (init_state_tx, init_state_rx) = tokio::sync::mpsc::channel(1);
 
-        let state_size = Arc::new(AtomicUsize::new(0));
         let (dataflow_domain, replay_rx) = builder.build(
             self.readers.clone(),
             self.coord.clone(),
-            state_size.clone(),
             init_state_tx,
             self.unquery,
             self.table_status_tx.clone(),
@@ -312,8 +330,6 @@ impl Worker {
         // local thing if there's a race
         self.coord.insert_local(domain, local_tx);
         self.coord.insert_remote(domain, bind_external);
-
-        self.state_sizes.lock().await.insert(domain, state_size);
 
         let replica = Replica::new(
             dataflow_domain,
@@ -350,19 +366,36 @@ impl Worker {
                 runtime.shutdown_background();
             })?;
 
-        self.domains.insert(domain, DomainHandle { req_tx, abort });
-
-        self.domain_wait_queue.push(FinishedDomain(jh, domain));
+        self.register_domain(domain, req_tx, abort, jh);
 
         span.in_scope(|| debug!(%bind_actual, %bind_external, "domain booted"));
         Ok(())
     }
 
-    async fn kill_domains_impl(&mut self, domains: Vec1<DomainIndex>) -> ReadySetResult<()> {
+    fn register_domain(
+        &mut self,
+        domain: DomainIndex,
+        req_tx: Sender<WrappedDomainRequest>,
+        abort: oneshot::Sender<()>,
+        task: JoinHandle<ReadySetResult<()>>,
+    ) {
+        let generation = self.next_generation;
+        self.next_generation += 1;
+        self.domains.insert(
+            domain,
+            DomainHandle {
+                req_tx,
+                abort,
+                generation,
+            },
+        );
+        self.domain_wait_queue
+            .push(FinishedDomain(task, domain, generation));
+    }
+
+    /// Shut down `domains`. A domain that already exited counts as shut down.
+    async fn kill_domains_impl(&mut self, domains: Vec1<DomainIndex>) {
         for addr in domains {
-            let nsde = || ReadySetError::DomainNotFound {
-                domain_index: addr.index(),
-            };
             match self.domains.remove(&addr) {
                 Some(domain) => {
                     info!(domain = %addr, "Shutting down domain");
@@ -370,15 +403,13 @@ impl Worker {
                     // tell the domain to cleanly shut down. note: this serially shuts down
                     // the domains; it could be done in parallel.
                     let (tx, rx) = oneshot::channel();
-                    domain
-                        .req_tx
-                        .send(WrappedDomainRequest {
-                            req: DomainRequest::Shutdown,
-                            done_tx: tx,
-                        })
-                        .await
-                        .map_err(|_| nsde())?;
-                    let _ = rx.await.map_err(|_| nsde())?;
+                    let shutdown = domain.req_tx.send(WrappedDomainRequest {
+                        req: DomainRequest::Shutdown,
+                        done_tx: tx,
+                    });
+                    if shutdown.await.is_ok() {
+                        let _ = rx.await;
+                    }
 
                     // now, shut down the actual thread for the domain
                     let _ = domain.abort.send(());
@@ -386,7 +417,6 @@ impl Worker {
                 None => warn!(domain = %addr, "Asked to kill domain that is not running"),
             }
         }
-        Ok(())
     }
 
     async fn domain_request_impl(
@@ -422,23 +452,21 @@ impl Worker {
         }
     }
 
-    /// Notify the controller that the domain-task at `addr` has exited (skipping cancellation,
-    /// which we treat as intentional teardown via `JoinHandle::abort`).
-    ///
-    /// `UnboundedSender::send` is synchronous and non-blocking — it does not yield in a way
-    /// that the `select!` could cancel — which is the property that prevents this path from
-    /// re-deadlocking against the controller's main loop. If the receiver is gone (consumer
-    /// task exited unexpectedly, or controller shutting down) the message is logged and
-    /// dropped; the consumer-task supervisor on the controller side will surface a panic via
-    /// `background_task_failed`.
+    /// Report the exit of the current instance of `addr` and forget it. The worker ignores exits
+    /// of instances that were killed or replaced, so they can't make the controller rebuild the
+    /// current instance.
     fn notify_domain_exited(
-        &self,
+        &mut self,
         addr: DomainIndex,
+        generation: u64,
         result: &Result<ReadySetResult<()>, JoinError>,
     ) {
         log_domain_result(addr, result);
-        if matches!(result, Err(e) if e.is_cancelled()) {
-            return;
+        match self.domains.entry(addr) {
+            Occupied(current) if current.get().generation == generation => {
+                current.remove();
+            }
+            _ => return,
         }
         if let Err(error) = self.domain_exited_tx.send(addr) {
             warn!(%error, %addr, "domain-exited channel closed; not notifying controller");
@@ -461,9 +489,7 @@ impl Worker {
                     debug!("worker shutting down after shutdown signal received");
                     let keys: Vec<_> = self.domains.keys().cloned().collect();
                     if let Ok(keys) = Vec1::try_from_vec(keys) {
-                        if let Err(e) = self.kill_domains_impl(keys).await {
-                            warn!(error = %e, "error on shutting down domains");
-                        }
+                        self.kill_domains_impl(keys).await;
                     }
                     return;
                 }
@@ -478,8 +504,8 @@ impl Worker {
                 _ = self.evict_interval.tick() => {
                     self.evict_tick();
                 }
-                Some((result, domain)) = self.domain_wait_queue.next() => {
-                    self.notify_domain_exited(domain, &result);
+                Some((result, domain, generation)) = self.domain_wait_queue.next() => {
+                    self.notify_domain_exited(domain, generation, &result);
                 }
             }
         }
@@ -490,37 +516,43 @@ async fn evict_check(
     limit: usize,
     coord: Arc<ChannelCoordinator>,
     tracker: MemoryTracker,
-    state_sizes: Arc<Mutex<HashMap<DomainIndex, Arc<AtomicUsize>>>>,
     bmgr: Arc<BarrierManager>,
 ) -> ReadySetResult<()> {
     let start = Instant::now();
 
     let used = tracker.allocated_bytes()?;
     gauge!(metric::EVICTION_WORKER_HEAP_ALLOCATED_BYTES).set(used as f64);
+
+    // Eviction only frees partial state, so domains are weighed by their partial size.
+    let (mut sizes, total_reported, total_full) = {
+        let (mut sizes, mut total_reported, mut total_full) = (Vec::new(), 0, 0);
+        for (domain, domain_sizes) in coord.published_states() {
+            let partial = domain_sizes.partial.load(Ordering::Acquire);
+            let full = domain_sizes.full.load(Ordering::Acquire);
+            // No allocation exceeds isize::MAX bytes, so a larger size has wrapped.
+            antithesis_sdk::assert_always!(
+                partial <= isize::MAX as usize && full <= isize::MAX as usize,
+                "a domain's reported state size never wraps",
+                &serde_json::json!({ "domain": domain.index(), "partial": partial, "full": full })
+            );
+            total_full += full;
+            if partial == 0 {
+                continue;
+            }
+            trace!("domain {} state size is {} bytes", domain, partial);
+            total_reported += partial;
+            sizes.push((domain, partial));
+        }
+        (sizes, total_reported, total_full)
+    };
+    gauge!(metric::EVICTION_WORKER_PARTIAL_STATE_BYTES).set(total_reported as f64);
+    gauge!(metric::EVICTION_WORKER_FULL_STATE_BYTES).set(total_full as f64);
+
     if used < limit {
         return Ok(());
     }
     counter!(metric::EVICTION_WORKER_EVICTION_RUNS).increment(1);
-
-    // add current state sizes (could be out of date, as packet sent below is not
-    // necessarily received immediately)
-    let (mut sizes, total_reported) = {
-        let state_sizes = state_sizes.lock().await;
-        let mut total_reported = 0;
-        let sizes = state_sizes
-            .iter()
-            .filter_map(|(domain, size_atom)| {
-                let size = size_atom.load(Ordering::Acquire);
-                if size == 0 {
-                    return None;
-                }
-                trace!("domain {} state size is {} bytes", domain, size);
-                total_reported += size;
-                Some((*domain, size))
-            })
-            .collect::<Vec<_>>();
-        (sizes, total_reported)
-    };
+    warn_if_eviction_cannot_reach_limit(used, limit, total_reported, total_full);
 
     let actual_over = used - limit;
 
@@ -602,6 +634,99 @@ async fn evict_check(
     Ok(())
 }
 
+/// Sends a write barrier below each of `nodes`, and waits for every domain downstream to return
+/// its credit.
+async fn write_barrier(
+    coord: &ChannelCoordinator,
+    bmgr: &BarrierManager,
+    nodes: Vec<(DomainIndex, LocalNodeIndex)>,
+) -> ReadySetResult<()> {
+    let mut barrier = bmgr.create(nodes.len()).await;
+    let mut unreachable = None;
+    for (domain, node) in nodes {
+        let credit = BarrierCredit {
+            id: barrier.id(),
+            credits: barrier.split(),
+        };
+        let pkt = Packet::WriteBarrier(WriteBarrier {
+            node,
+            barrier: Some(credit),
+        });
+        let sent = match coord.connect_to(&domain) {
+            Ok(mut tx) => tx.send(pkt).await.map_err(Into::into),
+            Err(e) => Err(e),
+        };
+        if let Err(e) = sent {
+            // The credit of a barrier that never left is returned here, so the others settle.
+            bmgr.add(credit).await;
+            // A domain that has no address was dropped, so there are no writes to wait for.
+            if coord.has(&domain) {
+                unreachable = Some(e);
+            }
+        }
+    }
+
+    barrier.await?;
+    unreachable.map_or(Ok(()), Err)
+}
+
+/// Why eviction can't bring memory under the limit.
+#[derive(Debug, PartialEq, Eq)]
+enum EvictionShortfall {
+    /// The caches hold only fully materialized state, which eviction can't free.
+    NoPartialState,
+    /// Fully materialized state is estimated to hold this many bytes, at least the limit.
+    FullStateOverLimit(usize),
+}
+
+/// Says why eviction can't bring `used` under `limit`, when the reported sizes show it can't.
+///
+/// Reported sizes undercount real memory, so full state's share of `used` is estimated from its
+/// share of the reported sizes.
+fn eviction_shortfall(
+    used: usize,
+    limit: usize,
+    partial: usize,
+    full: usize,
+) -> Option<EvictionShortfall> {
+    if partial == 0 {
+        // With nothing cached, such as during the initial snapshot, eviction isn't the problem.
+        return (full > 0).then_some(EvictionShortfall::NoPartialState);
+    }
+    let estimated = (full as f64 / (partial + full) as f64 * used as f64) as usize;
+    (estimated >= limit).then_some(EvictionShortfall::FullStateOverLimit(estimated))
+}
+
+fn warn_if_eviction_cannot_reach_limit(used: usize, limit: usize, partial: usize, full: usize) {
+    match eviction_shortfall(used, limit, partial, full) {
+        Some(EvictionShortfall::NoPartialState) => {
+            rate_limit(true, EVICTION_WORKER_LIMIT_UNREACHABLE, || {
+                warn!(
+                    used,
+                    limit,
+                    full,
+                    "Memory is over the limit and the caches hold only fully materialized \
+                     state, which eviction can't free. Drop some caches or raise the memory \
+                     limit"
+                )
+            });
+        }
+        Some(EvictionShortfall::FullStateOverLimit(estimated_full_bytes)) => {
+            rate_limit(true, EVICTION_WORKER_LIMIT_UNREACHABLE, || {
+                warn!(
+                    used,
+                    limit,
+                    estimated_full_bytes,
+                    "Fully materialized caches are estimated to fill the memory limit on their \
+                     own, and eviction can't free them. Drop some of these caches or raise the \
+                     memory limit"
+                )
+            });
+        }
+        None => {}
+    }
+}
+
 /// Calculate the total memory used by the process (by querying [`jemalloc_ctl`]), then perform an
 /// eviction if that's over the configured `memory_limit`.
 ///
@@ -616,7 +741,6 @@ async fn evict_start(
     limit: usize,
     coord: Arc<ChannelCoordinator>,
     tracker: MemoryTracker,
-    state_sizes: Arc<Mutex<HashMap<DomainIndex, Arc<AtomicUsize>>>>,
     is_evicting: Arc<AtomicBool>,
     barriers: Arc<BarrierManager>,
 ) -> ReadySetResult<()> {
@@ -625,13 +749,28 @@ async fn evict_start(
         return Ok(()); // Already evicting, nothing to do
     }
 
+    let _guard = EvictingGuard(is_evicting);
     counter!(metric::EVICTION_WORKER_EVICTION_CHECKS).increment(1);
-    let res = evict_check(limit, coord, tracker, state_sizes, barriers)
+    let res = evict_check(limit, coord, tracker, barriers)
         .instrument(info_span!("evicting"))
         .await;
-
-    is_evicting.store(false, Ordering::Relaxed);
+    if let Err(error) = &res {
+        rate_limit(
+            true,
+            EVICTION_WORKER_CHECK_FAILED,
+            || warn!(%error, "eviction check failed"),
+        );
+    }
     res
+}
+
+/// Clears `is_evicting` when dropped, so a check that panics doesn't stop later checks.
+struct EvictingGuard(Arc<AtomicBool>);
+
+impl Drop for EvictingGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Relaxed);
+    }
 }
 
 impl Drop for Worker {
@@ -657,7 +796,7 @@ impl Drop for Worker {
             .name("Worker Drop".to_string())
             .spawn_wrapper(move || {
                 rt.block_on(async move {
-                    while let Some((handle, domain)) = domain_wait_queue.next().await {
+                    while let Some((handle, domain, _)) = domain_wait_queue.next().await {
                         match handle {
                             Ok(Err(e)) => {
                                 error!(domain = %domain, err = %e, "domain failed during drop")
@@ -733,6 +872,12 @@ impl BarrierManager {
         b.credits += credit.credits;
         if b.credits == Self::FULL_CREDIT {
             Self::notify(barriers, credit.id);
+        }
+    }
+
+    async fn add_all(&self, credits: impl IntoIterator<Item = BarrierCredit>) {
+        for credit in credits {
+            self.add(credit).await;
         }
     }
 
@@ -855,9 +1000,117 @@ impl Drop for Barrier {
 
 #[cfg(test)]
 mod test {
+    use std::net::Ipv4Addr;
+
     use futures::future::FutureExt;
+    use tokio::sync::mpsc::error::TryRecvError;
+    use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver};
 
     use super::*;
+
+    /// A worker running no domains, and the receiving end of its reports of domain exits.
+    fn worker() -> (Worker, UnboundedReceiver<DomainIndex>) {
+        let (_, requests) = tokio::sync::mpsc::channel(1);
+        let (exited_tx, exited_rx) = unbounded_channel();
+        let (_, shutdown_rx) = readyset_util::shutdown::channel();
+        let worker = Worker::new(
+            requests,
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            Arc::new(ChannelCoordinator::new()),
+            exited_tx,
+            Default::default(),
+            None,
+            None,
+            shutdown_rx,
+            false,
+            unbounded_channel().0,
+        )
+        .unwrap();
+        (worker, exited_rx)
+    }
+
+    #[tokio::test]
+    async fn a_panicking_eviction_check_clears_the_flag() {
+        let is_evicting = Arc::new(AtomicBool::new(true));
+        let guard = EvictingGuard(Arc::clone(&is_evicting));
+        let check = tokio::spawn(async move {
+            let _guard = guard;
+            panic!("eviction check panicked");
+        });
+
+        assert!(check.await.is_err_and(|e| e.is_panic()));
+        assert!(!is_evicting.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn eviction_shortfall_from_reported_sizes() {
+        // Full state is 3/4 of the reported sizes, so it holds about 750 of the 1000 bytes used.
+        assert_eq!(
+            eviction_shortfall(1000, 700, 25, 75),
+            Some(EvictionShortfall::FullStateOverLimit(750))
+        );
+        assert_eq!(eviction_shortfall(1000, 800, 25, 75), None);
+        assert_eq!(
+            eviction_shortfall(1000, 700, 0, 75),
+            Some(EvictionShortfall::NoPartialState)
+        );
+        // Nothing cached yet.
+        assert_eq!(eviction_shortfall(1000, 700, 0, 0), None);
+    }
+
+    /// Eviction counts all published state, so a domain that has exited must not have any.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn exited_domains_have_no_published_state() {
+        let (mut worker, _exited) = worker();
+        let builder = DomainBuilder {
+            index: DomainIndex::new(7),
+            shard: None,
+            nshards: 1,
+            nodes: Default::default(),
+            persistence_parameters: Default::default(),
+            config: crate::Config::default().domain_config,
+        };
+        worker.run_domain_impl(builder).await.unwrap();
+        assert_eq!(worker.coord.published_states().len(), 1);
+
+        // Make the domain exit without `kill_domains_impl`, which would remove its published state
+        worker.domains.clear();
+        assert!(worker.domain_wait_queue.next().await.is_some());
+        assert!(worker.coord.published_states().is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn exited_domains_count_as_killed() {
+        let (mut worker, _exited) = worker();
+        let domains = Vec1::try_from_vec(vec![DomainIndex::new(7), DomainIndex::new(8)]).unwrap();
+        for &domain in &domains {
+            // An exited domain has dropped its end of the request channel.
+            let (req_tx, _) = tokio::sync::mpsc::channel(1);
+            let (abort, _) = oneshot::channel();
+            worker.register_domain(domain, req_tx, abort, tokio::spawn(async { Ok(()) }));
+        }
+
+        worker.kill_domains_impl(domains).await;
+        assert!(worker.domains.is_empty());
+    }
+
+    #[tokio::test]
+    async fn write_barrier_fails_for_a_stopped_domain_but_not_a_removed_one() {
+        let coord = ChannelCoordinator::new();
+        let bm = BarrierManager::default();
+        let domain = DomainIndex::new(7);
+        let nodes = vec![(domain, LocalNodeIndex::make(0))];
+        coord.insert_remote(
+            domain,
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 7000),
+        );
+        coord.insert_local(domain, Domain::channel().0);
+
+        assert!(write_barrier(&coord, &bm, nodes.clone()).await.is_err());
+        coord.remove_addr(domain);
+        assert_eq!(write_barrier(&coord, &bm, nodes).await, Ok(()));
+    }
 
     #[tokio::test]
     async fn barrier_split() {
@@ -890,5 +1143,24 @@ mod test {
         let bm = BarrierManager::default();
         let b = bm.create(1).await;
         assert!(b.await.is_err());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn reports_only_the_current_instance_exit() {
+        let (mut worker, mut exited) = worker();
+        let domain = DomainIndex::new(7);
+        let mut run_instance = || {
+            let (req_tx, _) = tokio::sync::mpsc::channel(1);
+            let (abort, _) = oneshot::channel();
+            worker.register_domain(domain, req_tx, abort, tokio::spawn(async { Ok(()) }));
+            worker.domains[&domain].generation
+        };
+        let replaced = run_instance();
+        let current = run_instance();
+
+        worker.notify_domain_exited(domain, replaced, &Ok(Ok(())));
+        assert_eq!(exited.try_recv(), Err(TryRecvError::Empty));
+        worker.notify_domain_exited(domain, current, &Ok(Ok(())));
+        assert_eq!(exited.try_recv(), Ok(domain));
     }
 }

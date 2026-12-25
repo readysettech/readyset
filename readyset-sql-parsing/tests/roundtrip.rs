@@ -188,6 +188,12 @@ fn limit_placeholders_create_cache() {
 }
 
 #[test]
+fn explain_all_caches() {
+    check_rt_mysql_sqlparser!("EXPLAIN ALL CACHES");
+    check_rt_postgres_sqlparser!("EXPLAIN ALL CACHES");
+}
+
+#[test]
 fn create_table_like() {
     check_rt_mysql!("CREATE TABLE a LIKE b");
     check_rt_mysql!("CREATE TABLE IF NOT EXISTS a LIKE b");
@@ -349,4 +355,58 @@ fn window_functions() {
         "SELECT MIN(Amount) OVER (PARTITION BY BusinessEntityID ORDER BY OrderDate) \
          FROM Sales.SalesOrderHeader"
     );
+}
+
+#[test]
+fn savepoint_and_release() {
+    for sql in ["SAVEPOINT sp1", "RELEASE SAVEPOINT sp1"] {
+        check_rt_mysql_sqlparser!(sql);
+        check_rt_postgres_sqlparser!(sql);
+    }
+
+    for (dialect, sql) in [
+        (Dialect::MySQL, "SAVEPOINT sp1"),
+        (Dialect::PostgreSQL, "SAVEPOINT sp1"),
+        (Dialect::MySQL, "RELEASE SAVEPOINT sp1"),
+        (Dialect::PostgreSQL, "RELEASE SAVEPOINT sp1"),
+        (Dialect::PostgreSQL, "RELEASE sp1"),
+    ] {
+        let name = match parse_query_with_config(ParsingPreset::OnlySqlparser, dialect, sql) {
+            Ok(SqlQuery::Savepoint(stmt)) => stmt.name,
+            Ok(SqlQuery::ReleaseSavepoint(stmt)) => stmt.name,
+            other => panic!("{sql} parsed as {other:?}"),
+        };
+        assert_eq!(name, "sp1", "{dialect:?}: {sql}");
+    }
+}
+
+#[test]
+fn commit_and_rollback_chain() {
+    check_rt_mysql_sqlparser!("COMMIT AND CHAIN");
+    check_rt_postgres_sqlparser!("COMMIT AND CHAIN");
+    check_rt_mysql_sqlparser!("ROLLBACK AND CHAIN");
+    check_rt_postgres_sqlparser!("ROLLBACK AND CHAIN");
+
+    for (dialect, sql, expected) in [
+        (Dialect::MySQL, "COMMIT", false),
+        (Dialect::MySQL, "COMMIT AND CHAIN", true),
+        (Dialect::MySQL, "COMMIT WORK AND CHAIN", true),
+        (Dialect::MySQL, "COMMIT AND NO CHAIN", false),
+        (Dialect::MySQL, "ROLLBACK", false),
+        (Dialect::MySQL, "ROLLBACK AND CHAIN", true),
+        (Dialect::MySQL, "ROLLBACK AND NO CHAIN", false),
+        (Dialect::PostgreSQL, "COMMIT AND CHAIN", true),
+        (Dialect::PostgreSQL, "COMMIT TRANSACTION AND CHAIN", true),
+        (Dialect::PostgreSQL, "END AND CHAIN", true),
+        (Dialect::PostgreSQL, "COMMIT AND NO CHAIN", false),
+        (Dialect::PostgreSQL, "ROLLBACK AND CHAIN", true),
+        (Dialect::PostgreSQL, "ROLLBACK AND NO CHAIN", false),
+    ] {
+        let chain = match parse_query_with_config(ParsingPreset::OnlySqlparser, dialect, sql) {
+            Ok(SqlQuery::Commit(stmt)) => stmt.chain,
+            Ok(SqlQuery::Rollback(stmt)) => stmt.chain,
+            other => panic!("{sql} parsed as {other:?}"),
+        };
+        assert_eq!(chain, expected, "{dialect:?}: {sql}");
+    }
 }

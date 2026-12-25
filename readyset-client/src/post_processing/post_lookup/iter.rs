@@ -815,6 +815,9 @@ impl StreamingIterator for ResultIterator {
     #[inline(always)]
     fn advance(&mut self) {
         if let Some(offset) = self.offset.take() {
+            if offset > 0 {
+                self.default_row.take();
+            }
             for _ in 0..offset {
                 self.advance_filtered();
                 if self.inner.get().is_none() {
@@ -957,6 +960,27 @@ mod tests {
             .with_offset(offset)
             .with_projection(post_lookup.returned_cols.as_deref())
             .into_vec()
+    }
+
+    /// An OFFSET skips an ungrouped aggregate's only row, whether that row came from the lookup
+    /// or is the default row.
+    #[test]
+    fn offset_skips_default_row() {
+        let post_lookup = PostLookup {
+            default_row: Some(Arc::new(vec![DfValue::from(0i64)].into_boxed_slice())),
+            ..PostLookup::default()
+        };
+        let hit = || make_shared_results(vec![vec![vec![DfValue::from(2i64)]]]);
+        let empty = || make_shared_results(vec![vec![]]);
+        let two = vec![vec![DfValue::from(2i64)]];
+        let zero = vec![vec![DfValue::from(0i64)]];
+
+        assert_eq!(collect_results(hit(), &post_lookup, None), two);
+        assert_eq!(collect_results(hit(), &post_lookup, Some(0)), two);
+        assert!(collect_results(hit(), &post_lookup, Some(1)).is_empty());
+        assert_eq!(collect_results(empty(), &post_lookup, None), zero);
+        assert_eq!(collect_results(empty(), &post_lookup, Some(0)), zero);
+        assert!(collect_results(empty(), &post_lookup, Some(1)).is_empty());
     }
 
     #[test]

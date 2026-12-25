@@ -38,10 +38,10 @@ use postgres_types::Type;
 use protocol::Protocol;
 use readyset_adapter_types::{DeallocateId, PreparedStatementType};
 use readyset_sql::ast::SqlIdentifier;
+use readyset_tls::TlsAcceptor;
 use readyset_util::redacted::RedactedString;
 use readyset_util::SizeOf;
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio_native_tls::TlsAcceptor;
 use tokio_postgres::OwnedField;
 
 pub use crate::bytes::BytesStr;
@@ -147,6 +147,11 @@ pub trait PsqlBackend {
     /// Determine if the connection is in an open transaction.
     fn in_transaction(&self) -> bool;
 
+    /// Id that tags this connection's lines in the statement log; 0 when the backend has none.
+    fn connection_id(&self) -> u64 {
+        0
+    }
+
     /// Loads any extended types from the upstream postgres, returning a map of Oid to typelen
     async fn load_extended_types(&mut self) -> Result<HashMap<Oid, i16>, Error>;
 }
@@ -219,15 +224,22 @@ pub enum QueryResponse<R> {
 /// How long a client gets to complete the TLS handshake and authenticate by default.
 pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Run a `Backend` on the provided bytestream until the bytestream is remotely closed.
+/// The ALPN protocol a PostgreSQL server selects during the TLS handshake. Clients that use direct
+/// TLS negotiation (`sslnegotiation=direct`) require it.
+pub const ALPN_PROTOCOL: &str = "postgresql";
+
+/// Run a `Backend` on the provided bytestream until the frontend sends Terminate or closes the
+/// bytestream.
 ///
 /// * `backend` - A `Backend` object that emulates a PostgreSQL database as described above.
 /// * `channel` - A bytestream channel connected to a PostgreSQL frontend. Requests sent by the
 ///   frontend on this channel will be forwarded to `backend`, and the `backend`'s responses will be
-///   returned to the frontend. When `channel` is closed by the frontend, `run_backend` returns.
+///   returned to the frontend. When the frontend sends Terminate or closes `channel`,
+///   `run_backend` returns and `channel` is closed.
 /// * `enable_statement_logging` - Whether to log statements received from the client.
 /// * `tls_acceptor` - An object that performs a TLS handshake and creates a `TlsStream` or returns
-///   an error.
+///   an error. Clients may start TLS with an SSLRequest or, using direct TLS negotiation, with the
+///   handshake itself; a direct client must negotiate [`ALPN_PROTOCOL`].
 /// * `connect_timeout` - How long the client has to complete the TLS handshake and authenticate
 ///   before the connection is closed.
 pub async fn run_backend<B: PsqlBackend>(

@@ -105,28 +105,28 @@ statement ok
 INSERT INTO `table_12` (`column_4`, `column_3`, `column_2`, `column_1`) VALUES (0, -14417462, -839967639, 1271682790), (1, -981641406, -1898946758, -859313720), (2, 119636828, 1886479879, -442308399), (3, -430424384, -53165114, -1870676158), (4, 2064570532, 790234198, 1888141990), (5, 830249154, -653881469, 883725942), (6, 518713525, -1797150525, 1751301045), (7, 2046034796, -17404650, 323622721), (8, 1589654281, -1987591646, -1210161111), (9, -1191775008, 1317422959, -1384243432)
 
 
-query  rowsort error: Self\-joins using the same column are unsupported
+query  rowsort error: Base\ table\ table_1\ reaches\ both\ sides\ of\ a\ join
 WITH `alias_5` AS (SELECT `table_1`.`column_3` AS `alias_3`, `table_3`.`column_2` AS `alias_4` FROM `table_1` INNER JOIN `table_3` ON (`table_1`.`column_2` = `table_3`.`column_1`)) SELECT `table_1`.`column_2` AS `alias_1`, `table_2`.`column_2` AS `alias_2` FROM `table_1` INNER JOIN `table_2` ON (`table_1`.`column_1` = `table_2`.`column_1`) INNER JOIN `alias_5` ON (`table_1`.`column_3` = `alias_5`.`alias_3`)
 ----
 
 
-query  rowsort error: Self\-joins using the same column are unsupported
+query  rowsort error: Base\ table\ table_1\ reaches\ both\ sides\ of\ a\ join
 WITH `alias_4` AS (SELECT `table_1`.`column_3` AS `alias_3` FROM `table_1`) SELECT `table_1`.`column_4` AS `alias_1`, `table_4`.`column_2` AS `alias_2` FROM `table_1` INNER JOIN `table_4` ON (`table_1`.`column_3` = `table_4`.`column_1`) INNER JOIN `alias_4` ON (`table_1`.`column_3` = `alias_4`.`alias_3`)
 ----
 
 
-query  rowsort
+query  rowsort error: Base\ table\ table_4\ reaches\ both\ sides\ of\ a\ join
 WITH `alias_5` AS (SELECT `table_4`.`column_4` AS `alias_3`, `table_6`.`column_2` AS `alias_4` FROM `table_4` INNER JOIN `table_6` ON (`table_4`.`column_1` = `table_6`.`column_1`)) SELECT `table_4`.`column_3` AS `alias_1`, `table_5`.`column_2` AS `alias_2` FROM `table_4` INNER JOIN `table_5` ON (`table_4`.`column_1` = `table_5`.`column_1`) INNER JOIN `alias_5` ON (`table_4`.`column_3` = `alias_5`.`alias_3`)
 ----
 
 
-query  rowsort
+query  rowsort error: Base\ table\ table_5\ reaches\ both\ sides\ of\ a\ join
 WITH `alias_3` AS (SELECT `table_5`.`column_3` AS `alias_1`, `table_7`.`column_2` AS `alias_2` FROM `table_5` INNER JOIN `table_7` ON (`table_5`.`column_2` = `table_7`.`column_1`)) SELECT `table_5`.`column_2` AS `alias_4` FROM `table_5` INNER JOIN `alias_3` ON (`table_5`.`column_2` = `alias_3`.`alias_1`) WHERE (`table_5`.`column_2` > ?)
 ? = 10
 ----
 
 
-query  rowsort error: Self\-joins using the same column are unsupported
+query  rowsort error: Base\ table\ table_5\ reaches\ both\ sides\ of\ a\ join
 WITH `alias_2` AS (SELECT `table_5`.`column_2` AS `alias_1` FROM `table_5`) SELECT `table_5`.`column_2` AS `alias_3` FROM `table_5` INNER JOIN `alias_2` ON (`table_5`.`column_2` = `alias_2`.`alias_1`) WHERE (`table_5`.`column_2` > ?)
 ? = 10
 ----
@@ -139,25 +139,25 @@ WITH `alias_2` AS (SELECT `table_5`.`column_2` AS `alias_1` FROM `table_5`) SELE
 531241830
 590717164
 
-query  rowsort
+query  rowsort error: Base\ table\ table_5\ reaches\ both\ sides\ of\ a\ join
 WITH `alias_3` AS (SELECT `table_5`.`column_4` AS `alias_1`, `table_8`.`column_2` AS `alias_2` FROM `table_5` INNER JOIN `table_8` ON (`table_5`.`column_2` = `table_8`.`column_1`)) SELECT `table_5`.`column_1` AS `alias_4` FROM `table_5` INNER JOIN `alias_3` ON (`table_5`.`column_1` = `alias_3`.`alias_1`) WHERE (`table_5`.`column_2` > ?)
 ? = 10
 ----
 
 
-query  rowsort
+query  rowsort error: Base\ table\ table_1\ reaches\ both\ sides\ of\ a\ join
 WITH `alias_5` AS (SELECT `table_1`.`column_6` AS `alias_3`, `table_10`.`column_2` AS `alias_4` FROM `table_1` INNER JOIN `table_10` ON (`table_1`.`column_3` = `table_10`.`column_1`)) SELECT `table_1`.`column_5` AS `alias_1`, `table_9`.`column_2` AS `alias_2` FROM `table_1` INNER JOIN `table_9` ON (`table_1`.`column_3` = `table_9`.`column_1`) INNER JOIN `alias_5` ON (`table_1`.`column_3` = `alias_5`.`alias_3`) WHERE (`table_1`.`column_3` > ?)
 ? = 10
 ----
 
 
-query  rowsort
+query  rowsort error: Base\ table\ table_11\ reaches\ both\ sides\ of\ a\ join
 WITH `alias_4` AS (SELECT `table_11`.`column_1` AS `alias_3` FROM `table_11`) SELECT `table_1`.`column_7` AS `alias_1`, `table_11`.`column_2` AS `alias_2` FROM `table_1` INNER JOIN `table_11` ON (`table_1`.`column_3` = `table_11`.`column_1`) INNER JOIN `alias_4` ON (`table_1`.`column_3` = `alias_4`.`alias_3`) WHERE (`table_1`.`column_3` > ?)
 ? = 10
 ----
 
 
-query  rowsort
+query  rowsort error: Base\ table\ table_12\ reaches\ both\ sides\ of\ a\ join
 WITH `alias_5` AS (SELECT `table_12`.`column_3` AS `alias_3`, `table_13`.`column_2` AS `alias_4` FROM `table_12` INNER JOIN `table_13` ON (`table_12`.`column_2` = `table_13`.`column_1`)) SELECT `table_11`.`column_3` AS `alias_1`, `table_12`.`column_2` AS `alias_2` FROM `table_11` INNER JOIN `table_12` ON (`table_11`.`column_1` = `table_12`.`column_1`) INNER JOIN `alias_5` ON (`table_11`.`column_1` = `alias_5`.`alias_3`) WHERE (`table_11`.`column_1` > ?)
 ? = 10
 ----
@@ -423,28 +423,28 @@ statement ok
 DELETE FROM `table_12` WHERE (`column_4` = 4)
 
 
-query  rowsort error: Self\-joins using the same column are unsupported
+query  rowsort error: Base\ table\ table_1\ reaches\ both\ sides\ of\ a\ join
 WITH `alias_5` AS (SELECT `table_1`.`column_3` AS `alias_3`, `table_3`.`column_2` AS `alias_4` FROM `table_1` INNER JOIN `table_3` ON (`table_1`.`column_2` = `table_3`.`column_1`)) SELECT `table_1`.`column_2` AS `alias_1`, `table_2`.`column_2` AS `alias_2` FROM `table_1` INNER JOIN `table_2` ON (`table_1`.`column_1` = `table_2`.`column_1`) INNER JOIN `alias_5` ON (`table_1`.`column_3` = `alias_5`.`alias_3`)
 ----
 
 
-query  rowsort error: Self\-joins using the same column are unsupported
+query  rowsort error: Base\ table\ table_1\ reaches\ both\ sides\ of\ a\ join
 WITH `alias_4` AS (SELECT `table_1`.`column_3` AS `alias_3` FROM `table_1`) SELECT `table_1`.`column_4` AS `alias_1`, `table_4`.`column_2` AS `alias_2` FROM `table_1` INNER JOIN `table_4` ON (`table_1`.`column_3` = `table_4`.`column_1`) INNER JOIN `alias_4` ON (`table_1`.`column_3` = `alias_4`.`alias_3`)
 ----
 
 
-query  rowsort
+query  rowsort error: Base\ table\ table_4\ reaches\ both\ sides\ of\ a\ join
 WITH `alias_5` AS (SELECT `table_4`.`column_4` AS `alias_3`, `table_6`.`column_2` AS `alias_4` FROM `table_4` INNER JOIN `table_6` ON (`table_4`.`column_1` = `table_6`.`column_1`)) SELECT `table_4`.`column_3` AS `alias_1`, `table_5`.`column_2` AS `alias_2` FROM `table_4` INNER JOIN `table_5` ON (`table_4`.`column_1` = `table_5`.`column_1`) INNER JOIN `alias_5` ON (`table_4`.`column_3` = `alias_5`.`alias_3`)
 ----
 
 
-query  rowsort
+query  rowsort error: Base\ table\ table_5\ reaches\ both\ sides\ of\ a\ join
 WITH `alias_3` AS (SELECT `table_5`.`column_3` AS `alias_1`, `table_7`.`column_2` AS `alias_2` FROM `table_5` INNER JOIN `table_7` ON (`table_5`.`column_2` = `table_7`.`column_1`)) SELECT `table_5`.`column_2` AS `alias_4` FROM `table_5` INNER JOIN `alias_3` ON (`table_5`.`column_2` = `alias_3`.`alias_1`) WHERE (`table_5`.`column_2` > ?)
 ? = 10
 ----
 
 
-query  rowsort error: Self\-joins using the same column are unsupported
+query  rowsort error: Base\ table\ table_5\ reaches\ both\ sides\ of\ a\ join
 WITH `alias_2` AS (SELECT `table_5`.`column_2` AS `alias_1` FROM `table_5`) SELECT `table_5`.`column_2` AS `alias_3` FROM `table_5` INNER JOIN `alias_2` ON (`table_5`.`column_2` = `alias_2`.`alias_1`) WHERE (`table_5`.`column_2` > ?)
 ? = 10
 ----
@@ -453,25 +453,25 @@ WITH `alias_2` AS (SELECT `table_5`.`column_2` AS `alias_1` FROM `table_5`) SELE
 531241830
 590717164
 
-query  rowsort
+query  rowsort error: Base\ table\ table_5\ reaches\ both\ sides\ of\ a\ join
 WITH `alias_3` AS (SELECT `table_5`.`column_4` AS `alias_1`, `table_8`.`column_2` AS `alias_2` FROM `table_5` INNER JOIN `table_8` ON (`table_5`.`column_2` = `table_8`.`column_1`)) SELECT `table_5`.`column_1` AS `alias_4` FROM `table_5` INNER JOIN `alias_3` ON (`table_5`.`column_1` = `alias_3`.`alias_1`) WHERE (`table_5`.`column_2` > ?)
 ? = 10
 ----
 
 
-query  rowsort
+query  rowsort error: Base\ table\ table_1\ reaches\ both\ sides\ of\ a\ join
 WITH `alias_5` AS (SELECT `table_1`.`column_6` AS `alias_3`, `table_10`.`column_2` AS `alias_4` FROM `table_1` INNER JOIN `table_10` ON (`table_1`.`column_3` = `table_10`.`column_1`)) SELECT `table_1`.`column_5` AS `alias_1`, `table_9`.`column_2` AS `alias_2` FROM `table_1` INNER JOIN `table_9` ON (`table_1`.`column_3` = `table_9`.`column_1`) INNER JOIN `alias_5` ON (`table_1`.`column_3` = `alias_5`.`alias_3`) WHERE (`table_1`.`column_3` > ?)
 ? = 10
 ----
 
 
-query  rowsort
+query  rowsort error: Base\ table\ table_11\ reaches\ both\ sides\ of\ a\ join
 WITH `alias_4` AS (SELECT `table_11`.`column_1` AS `alias_3` FROM `table_11`) SELECT `table_1`.`column_7` AS `alias_1`, `table_11`.`column_2` AS `alias_2` FROM `table_1` INNER JOIN `table_11` ON (`table_1`.`column_3` = `table_11`.`column_1`) INNER JOIN `alias_4` ON (`table_1`.`column_3` = `alias_4`.`alias_3`) WHERE (`table_1`.`column_3` > ?)
 ? = 10
 ----
 
 
-query  rowsort
+query  rowsort error: Base\ table\ table_12\ reaches\ both\ sides\ of\ a\ join
 WITH `alias_5` AS (SELECT `table_12`.`column_3` AS `alias_3`, `table_13`.`column_2` AS `alias_4` FROM `table_12` INNER JOIN `table_13` ON (`table_12`.`column_2` = `table_13`.`column_1`)) SELECT `table_11`.`column_3` AS `alias_1`, `table_12`.`column_2` AS `alias_2` FROM `table_11` INNER JOIN `table_12` ON (`table_11`.`column_1` = `table_12`.`column_1`) INNER JOIN `alias_5` ON (`table_11`.`column_1` = `alias_5`.`alias_3`) WHERE (`table_11`.`column_1` > ?)
 ? = 10
 ----

@@ -8,11 +8,11 @@ use tokio::fs::{File, OpenOptions};
 use tokio::io::{AsyncWriteExt, BufReader};
 use tracing::error;
 
-use database_utils::tls::ServerCertVerification;
 use database_utils::{DatabaseConnection, DatabaseURL, QueryableConnection};
 use readyset_sql::ast::{Expr, FieldDefinitionExpr, SqlQuery};
 use readyset_sql::{Dialect, DialectDisplay};
 use readyset_sql_parsing::parse_query;
+use readyset_tls::ServerCertVerification;
 
 use crate::ast::{Record, Statement, StatementResult, Value};
 
@@ -82,7 +82,7 @@ fn should_validate_results(query: &str, parsed_query: &Option<SqlQuery>) -> bool
         }
     } else {
         // WARNING:  Here be hacks.
-        // These conditionals work around nom_sql not parsing SHOW and certain SELECT queries.
+        // These conditionals work around the parser not parsing SHOW and certain SELECT queries.
         // From what I've seen thus far, subselects and SELECT DATABASE() are the SELECT queries
         // that fail.  In a future with flawless parsing, we can move the SHOW TABLES check to be a
         // SqlQuery::Show case above, and unconditionally return false here.
@@ -111,11 +111,14 @@ fn is_ddl(query: &SqlQuery) -> bool {
         | SqlQuery::StartTransaction(_)
         | SqlQuery::Commit(_)
         | SqlQuery::Rollback(_)
+        | SqlQuery::Savepoint(_)
+        | SqlQuery::ReleaseSavepoint(_)
         | SqlQuery::Show(_)
         | SqlQuery::Explain(_)
         | SqlQuery::Deallocate(_)
         | SqlQuery::Truncate(_)
         | SqlQuery::Discard(_)
+        | SqlQuery::ResetAll
         | SqlQuery::Comment(_)
         | SqlQuery::CreateMcpToken(_)
         | SqlQuery::DropMcpToken(_)

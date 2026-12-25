@@ -2,6 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::convert::{TryFrom, TryInto};
 use std::fmt::{self, Display};
 use std::future;
+use std::sync::Arc;
 use std::time::Instant;
 
 use failpoint_macros::set_failpoint;
@@ -21,16 +22,18 @@ use readyset_sql::Dialect;
 use readyset_sql::DialectDisplay;
 use readyset_sql_parsing::parse_sql_type_with_config;
 use readyset_sql_parsing::{parse_key_specification_with_config, ParsingPreset};
+use readyset_sql_passes::SetCatalog;
 #[cfg(feature = "failure_injection")]
 use readyset_util::failpoints;
 use replication_offset::postgres::PostgresPosition;
 use replication_offset::ReplicationOffset;
 use tokio::sync::mpsc::UnboundedSender;
+use tokio::sync::Semaphore;
 use tokio_postgres as pgsql;
 use tracing::{debug, info, info_span, trace, warn, Instrument};
 
 use super::connector::CreatedSlot;
-use super::pg_column_constraints;
+use super::{database_collation, pg_column_constraints};
 use crate::db_util::CreateSchema;
 use crate::row_diagnostics;
 use crate::table_filter::TableFilter;
@@ -53,6 +56,8 @@ pub struct PostgresReplicator<'a> {
     /// A pool to be used for parallelizing snapshot tasks.
     pub(crate) pool: deadpool_postgres::Pool,
     pub(crate) noria: &'a mut readyset_client::ReadySetHandle,
+    /// The catalog of the snapshotted relations
+    catalog: Option<SqlIdentifier>,
     /// Filters out tables we are not interested in
     pub(crate) table_filter: &'a mut TableFilter,
     /// Parsing preset to use for parsing SQL types and key specifications
@@ -287,11 +292,8 @@ impl CustomTypeEntry {
         res.into_iter().map(TryInto::try_into).collect()
     }
 
-    pub(crate) fn into_relation(self) -> Relation {
-        Relation {
-            schema: Some(self.schema.into()),
-            name: self.name.into(),
-        }
+    pub(crate) fn into_relation(self, catalog: Option<SqlIdentifier>) -> Relation {
+        Relation::new(Some(self.schema.into()), self.name.into()).with_catalog(catalog)
     }
 }
 
@@ -395,13 +397,13 @@ impl TableEntry {
 
     async fn get_table<'a>(
         &self,
+        catalog: Option<SqlIdentifier>,
         transaction: &'a pgsql::Transaction<'a>,
         parsing_preset: ParsingPreset,
     ) -> Result<TableDescription, ReadySetError> {
-        let table_relation = Relation {
-            schema: Some(self.schema.clone().into()),
-            name: self.name.clone().into(),
-        };
+        let table_relation =
+            Relation::new(Some(self.schema.clone().into()), self.name.clone().into())
+                .with_catalog(catalog);
         let columns = Self::get_columns(self.oid, transaction)
             .await
             .map_err(|e| {
@@ -433,11 +435,18 @@ impl TableEntry {
         self,
         transaction: &'a pgsql::Transaction<'a>,
     ) -> Result<String, pgsql::Error> {
-        let query = "SELECT definition FROM pg_catalog.pg_views WHERE viewname=$1";
+        let query =
+            "SELECT definition FROM pg_catalog.pg_views WHERE schemaname = $1 AND viewname = $2";
 
-        let mut create_view = format!("CREATE VIEW \"{}\" AS", self.name);
+        let mut create_view = format!(
+            "CREATE VIEW {} AS",
+            Dialect::PostgreSQL.quote_identifier(&self.name)
+        );
 
-        for col in transaction.query(query, &[&self.name]).await? {
+        for col in transaction
+            .query(query, &[&self.schema, &self.name])
+            .await?
+        {
             create_view.push_str(col.try_get(0)?);
         }
 
@@ -479,6 +488,7 @@ impl TableDescription {
         self,
         parsing_preset: ParsingPreset,
         replica_identity_columns: Option<Vec<SqlIdentifier>>,
+        database_collation: &str,
     ) -> ReadySetResult<Change> {
         // Compute replica_identity_key by comparing RI columns with PK columns.
         // If they match (or no RI override), set None.
@@ -510,7 +520,7 @@ impl TableDescription {
             }
         });
 
-        Ok(Change::CreateTable {
+        let mut change = Change::CreateTable {
             pg_meta: Some(PostgresTableMetadata {
                 oid: self.oid,
                 column_oids: self
@@ -528,8 +538,11 @@ impl TableDescription {
                         .columns
                         .into_iter()
                         .map(|c| {
-                            let constraints =
-                                pg_column_constraints(c.not_null, c.collation_name.as_deref());
+                            let constraints = pg_column_constraints(
+                                c.not_null,
+                                c.collation_name.as_deref(),
+                                database_collation,
+                            );
                             Ok(ColumnSpecification {
                                 column: Column {
                                     name: c.name.into(),
@@ -557,7 +570,14 @@ impl TableDescription {
                 like: None,
                 options: Ok(vec![]),
             },
-        })
+        };
+        // Custom column types and foreign key targets are in the table's catalog.
+        if let (Some(catalog), Change::CreateTable { statement, .. }) =
+            (&self.name.catalog, &mut change)
+        {
+            statement.set_catalog(catalog);
+        }
+        Ok(change)
     }
 
     /// Indices into [`Self::columns`] of the columns that identify a row for diagnostics: the
@@ -636,9 +656,9 @@ impl TableDescription {
 
         // The most efficient way to copy an entire table is COPY BINARY
         let query = format!(
-            "COPY \"{}\".\"{}\" TO stdout BINARY",
-            self.schema()?,
-            self.name.name
+            "COPY {}.{} TO stdout BINARY",
+            Dialect::PostgreSQL.quote_identifier(self.schema()?),
+            Dialect::PostgreSQL.quote_identifier(&self.name.name)
         );
         let rows = transaction.copy_out(query.as_str()).await?;
 
@@ -732,6 +752,7 @@ impl<'a> PostgresReplicator<'a> {
         client: &'a mut pgsql::Client,
         pool: deadpool_postgres::Pool,
         noria: &'a mut readyset_client::ReadySetHandle,
+        catalog: Option<SqlIdentifier>,
         table_filter: &'a mut TableFilter,
         parsing_preset: ParsingPreset,
         table_status_tx: UnboundedSender<(Relation, TableStatus)>,
@@ -749,6 +770,7 @@ impl<'a> PostgresReplicator<'a> {
             transaction,
             pool,
             noria,
+            catalog,
             table_filter,
             parsing_preset,
             table_status_tx,
@@ -852,7 +874,7 @@ impl<'a> PostgresReplicator<'a> {
         create_schema: &mut CreateSchema,
         snapshot_report_interval_secs: u16,
         full_snapshot: bool,
-        max_parallel_snapshot_tables: usize,
+        snapshot_permits: &Arc<Semaphore>,
     ) -> ReadySetResult<()> {
         let wal_position = PostgresPosition::commit_end(replication_slot.consistent_point).into();
         self.set_snapshot(&replication_slot.snapshot_name).await?;
@@ -860,6 +882,7 @@ impl<'a> PostgresReplicator<'a> {
         let table_list = self.get_table_list(TableKind::RegularTable).await?;
         let view_list = self.get_table_list(TableKind::View).await?;
         let custom_types = self.get_custom_types().await?;
+        let database_collation = database_collation(get_transaction!(self).client()).await?;
 
         let (table_list, mut non_replicated) =
             table_list.into_iter().partition::<Vec<_>, _>(|tbl| {
@@ -912,10 +935,8 @@ impl<'a> PostgresReplicator<'a> {
                                 NotReplicatedReason::Configuration
                             };
                         Change::AddNonReplicatedRelation(NonReplicatedRelation {
-                            name: Relation {
-                                schema: Some(te.schema.into()),
-                                name: te.name.into(),
-                            },
+                            name: Relation::new(Some(te.schema.into()), te.name.into())
+                                .with_catalog(self.catalog.clone()),
                             reason: not_replicated_reason,
                         })
                     })
@@ -943,7 +964,7 @@ impl<'a> PostgresReplicator<'a> {
                             array_oid: ty.array_oid,
                         }),
                     ),
-                    name: ty.clone().into_relation(),
+                    name: ty.clone().into_relation(self.catalog.clone()),
                 },
                 DataDialect::DEFAULT_POSTGRESQL,
             );
@@ -963,12 +984,16 @@ impl<'a> PostgresReplicator<'a> {
             let table_name = &table.name.clone().to_string();
             let ri_cols = ri_columns_map.remove(&table.oid);
             let res = table
-                .get_table(get_transaction!(self), self.parsing_preset)
+                .get_table(
+                    self.catalog.clone(),
+                    get_transaction!(self),
+                    self.parsing_preset,
+                )
                 .and_then(|create_table| {
                     future::ready(
                         create_table
                             .clone()
-                            .try_into_change(self.parsing_preset, ri_cols)
+                            .try_into_change(self.parsing_preset, ri_cols, &database_collation)
                             .map(move |change| (change, create_table)),
                     )
                 })
@@ -1008,10 +1033,11 @@ impl<'a> PostgresReplicator<'a> {
                     self.noria
                         .extend_recipe_no_leader_ready(ChangeList::from_change(
                             Change::AddNonReplicatedRelation(NonReplicatedRelation {
-                                name: Relation {
-                                    schema: Some(table.schema.into()),
-                                    name: table.name.clone().into(),
-                                },
+                                name: Relation::new(
+                                    Some(table.schema.into()),
+                                    table.name.clone().into(),
+                                )
+                                .with_catalog(self.catalog.clone()),
                                 reason: NotReplicatedReason::from_string(&error.to_string()),
                             }),
                             DataDialect::DEFAULT_POSTGRESQL,
@@ -1035,7 +1061,8 @@ impl<'a> PostgresReplicator<'a> {
                             .map_err(Into::into),
                     )
                 })
-                .and_then(|view| {
+                .and_then(|mut view| {
+                    view.name.catalog = self.catalog.clone();
                     debug!(view = %view.display(readyset_sql::Dialect::PostgreSQL), "Extending recipe");
                     self.noria.extend_recipe_no_leader_ready(
                         ChangeList::from_change(
@@ -1059,10 +1086,8 @@ impl<'a> PostgresReplicator<'a> {
                     self.noria
                         .extend_recipe_no_leader_ready(ChangeList::from_change(
                             Change::AddNonReplicatedRelation(NonReplicatedRelation {
-                                name: Relation {
-                                    schema: Some(view_schema.into()),
-                                    name: view_name.into(),
-                                },
+                                name: Relation::new(Some(view_schema.into()), view_name.into())
+                                    .with_catalog(self.catalog.clone()),
                                 reason: NotReplicatedReason::from_string(&error.to_string()),
                             }),
                             DataDialect::DEFAULT_POSTGRESQL,
@@ -1075,10 +1100,10 @@ impl<'a> PostgresReplicator<'a> {
         // The current schema was replicated, assign the current position
         debug!(%wal_position, "Setting schema replication offset after schema snapshot");
         self.noria
-            .set_schema_replication_offset(Some(&wal_position))
+            .set_schema_replication_offset(self.catalog.clone(), Some(&wal_position))
             .await?;
 
-        let replication_offsets = self.noria.replication_offsets().await?;
+        let replication_offsets = self.noria.replication_offsets(self.catalog.clone()).await?;
 
         if !full_snapshot {
             tables.retain(|t| {
@@ -1104,7 +1129,7 @@ impl<'a> PostgresReplicator<'a> {
         // transaction holds onto locks for tables which we now need to load data from.
         self.transaction.take().unwrap().commit().await?;
         // Finally copy each table into noria
-        info!(tables=%tables.len(), %max_parallel_snapshot_tables, "Snapshotting tables");
+        info!(tables = %tables.len(), "Snapshotting tables");
         let mut snapshotting_tables = FuturesUnordered::new();
         for table in &tables.clone() {
             set_failpoint!(failpoints::POSTGRES_SNAPSHOT_TABLE);
@@ -1125,14 +1150,22 @@ impl<'a> PostgresReplicator<'a> {
             let snapshot_name = replication_slot.snapshot_name.clone();
             let table = table.clone();
             let table_status_tx = self.table_status_tx.clone();
-            if snapshotting_tables.len() >= max_parallel_snapshot_tables {
-                // If we're already at the max number of parallel snapshots, wait for one to finish
-                // before adding another.
-                if let Some(Err(error)) = snapshotting_tables.next().await {
-                    self.handle_table_snapshot_error(error, &mut tables).await?;
+            // Keep polling the running snapshots while waiting, since they hold the permits this
+            // replicator has taken.
+            let acquire = snapshot_permits.clone().acquire_owned();
+            tokio::pin!(acquire);
+            let permit = loop {
+                tokio::select! {
+                    permit = &mut acquire => break permit,
+                    Some(res) = snapshotting_tables.next() => {
+                        if let Err(error) = res {
+                            self.handle_table_snapshot_error(error, &mut tables).await?;
+                        }
+                    }
                 }
-            }
-            snapshotting_tables.push(Self::snapshot_table(
+            };
+            let permit = permit.map_err(|e| internal_err!("Snapshot permits closed: {e}"))?;
+            let snapshot = Self::snapshot_table(
                 pool,
                 span,
                 table,
@@ -1141,7 +1174,11 @@ impl<'a> PostgresReplicator<'a> {
                 snapshot_name,
                 &wal_position,
                 table_status_tx,
-            ))
+            );
+            snapshotting_tables.push(async move {
+                let _permit = permit;
+                snapshot.await
+            });
         }
 
         // Wait for all tables to finish snapshotting
@@ -1211,8 +1248,9 @@ impl<'a> PostgresReplicator<'a> {
         Ok(())
     }
 
-    /// Get a list of ReadySet cache tables and compare against the list of upstream tables and
-    /// views, dropping any cache tables that are missing upstream or newly filtered out.
+    /// Get a list of ReadySet cache tables in `self.catalog` and compare against the list of
+    /// upstream tables and views, dropping any cache tables that are missing upstream or newly
+    /// filtered out.
     ///
     /// This function is called during snapshotting to detect and handle cases where we somehow
     /// have a leftover cache that doesn't correspond to any upstream table or view. Without
@@ -1226,7 +1264,9 @@ impl<'a> PostgresReplicator<'a> {
     ) -> ReadySetResult<()> {
         let mut leftover_tables = self.noria.tables().await?;
         leftover_tables.retain(|rel, _| {
-            if let Some(schema) = &rel.schema {
+            if rel.catalog != self.catalog {
+                false
+            } else if let Some(schema) = &rel.schema {
                 let schema = schema.as_str();
                 let name = rel.name.as_str();
 
@@ -1309,7 +1349,11 @@ impl<'a> PostgresReplicator<'a> {
             trace!(%schema, %name, "Setting REPLICA IDENTITY FULL for table");
             get_transaction!(self)
                 .execute(
-                    &format!(r#"ALTER TABLE "{schema}"."{name}" REPLICA IDENTITY FULL"#),
+                    &format!(
+                        "ALTER TABLE {}.{} REPLICA IDENTITY FULL",
+                        Dialect::PostgreSQL.quote_identifier(&schema),
+                        Dialect::PostgreSQL.quote_identifier(&name)
+                    ),
                     &[],
                 )
                 .await?;
@@ -1328,7 +1372,7 @@ impl<'a> PostgresReplicator<'a> {
 
 #[cfg(test)]
 mod tests {
-    use readyset_sql::ast::{Column, IndexKeyPart, SqlQuery, TableKey};
+    use readyset_sql::ast::{Column, IndexKeyPart, SqlQuery, SqlType, TableKey};
     use readyset_sql::Dialect;
     use readyset_sql_parsing::parse_query;
 
@@ -1364,10 +1408,7 @@ mod tests {
     ) -> TableDescription {
         TableDescription {
             oid: 1,
-            name: Relation {
-                schema: Some("public".into()),
-                name: "t".into(),
-            },
+            name: Relation::new(Some("public".into()), "t".into()),
             columns: column_names.iter().map(|name| column(name)).collect(),
             constraints,
         }
@@ -1436,10 +1477,7 @@ mod tests {
                     name: "a".into(),
                     table: None,
                 }],
-                target_table: Relation {
-                    schema: None,
-                    name: "other".into(),
-                },
+                target_table: Relation::new(None, "other".into()),
                 target_columns: vec![Column {
                     name: "id".into(),
                     table: None,
@@ -1484,10 +1522,7 @@ mod tests {
     fn table_description_with_reserved_keywords_to_string_parses() {
         let desc = TableDescription {
             oid: 32541,
-            name: Relation {
-                schema: Some("public".into()),
-                name: "ar_internal_metadata".into(),
-            },
+            name: Relation::new(Some("public".into()), "ar_internal_metadata".into()),
             columns: vec![
                 ColumnEntry {
                     attnum: 0,
@@ -1591,10 +1626,7 @@ mod tests {
     fn make_table_with_pk(pk_columns: Vec<&str>) -> TableDescription {
         TableDescription {
             oid: 1234,
-            name: Relation {
-                schema: Some("public".into()),
-                name: "users".into(),
-            },
+            name: Relation::new(Some("public".into()), "users".into()),
             columns: vec![
                 ColumnEntry {
                     attnum: 1,
@@ -1649,7 +1681,7 @@ mod tests {
     fn try_into_change_ri_matches_pk_returns_none() {
         let desc = make_table_with_pk(vec!["id"]);
         let change = desc
-            .try_into_change(ParsingPreset::for_tests(), Some(vec!["id".into()]))
+            .try_into_change(ParsingPreset::for_tests(), Some(vec!["id".into()]), "C")
             .unwrap();
 
         match change {
@@ -1676,6 +1708,7 @@ mod tests {
             .try_into_change(
                 ParsingPreset::for_tests(),
                 Some(vec!["id".into(), "email".into()]),
+                "C",
             )
             .unwrap();
 
@@ -1708,7 +1741,7 @@ mod tests {
     fn try_into_change_no_ri_returns_none() {
         let desc = make_table_with_pk(vec!["id"]);
         let change = desc
-            .try_into_change(ParsingPreset::for_tests(), None)
+            .try_into_change(ParsingPreset::for_tests(), None, "C")
             .unwrap();
 
         match change {
@@ -1723,10 +1756,7 @@ mod tests {
     fn try_into_change_ri_with_no_existing_pk() {
         let desc = TableDescription {
             oid: 1234,
-            name: Relation {
-                schema: Some("public".into()),
-                name: "users".into(),
-            },
+            name: Relation::new(Some("public".into()), "users".into()),
             columns: vec![
                 ColumnEntry {
                     attnum: 1,
@@ -1753,6 +1783,7 @@ mod tests {
             .try_into_change(
                 ParsingPreset::for_tests(),
                 Some(vec!["id".into(), "email".into()]),
+                "C",
             )
             .unwrap();
 
@@ -1764,6 +1795,62 @@ mod tests {
                 assert_eq!(ri_key[1], "email");
             }
             other => panic!("expected CreateTable, got {other:?}"),
+        }
+    }
+
+    /// Return the `CREATE TABLE` for `public.t` in `catalog`, which has an enum column and a
+    /// foreign key to `public.u`.
+    fn create_table_in(catalog: Option<SqlIdentifier>) -> CreateTableStatement {
+        let mut enum_column = column("e");
+        enum_column.sql_type = r#""public"."e""#.into();
+        let foreign_key = ConstraintEntry {
+            name: "t_a_fkey".into(),
+            definition: TableKey::ForeignKey {
+                constraint_name: None,
+                index_name: None,
+                columns: vec![Column {
+                    name: "a".into(),
+                    table: None,
+                }],
+                target_table: Relation::new(Some("public".into()), "u".into()),
+                target_columns: vec![Column {
+                    name: "id".into(),
+                    table: None,
+                }],
+                on_delete: None,
+                on_update: None,
+            },
+            kind: Some(ConstraintKind::ForeignKey),
+        };
+        let desc = TableDescription {
+            oid: 1,
+            name: Relation::new(Some("public".into()), "t".into()).with_catalog(catalog),
+            columns: vec![column("a"), enum_column],
+            constraints: vec![foreign_key],
+        };
+        match desc
+            .try_into_change(ParsingPreset::for_tests(), None, "C")
+            .unwrap()
+        {
+            Change::CreateTable { statement, .. } => statement,
+            other => panic!("expected CreateTable, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn try_into_change_sets_catalog() {
+        for catalog in [None, Some(SqlIdentifier::from("db2"))] {
+            let statement = create_table_in(catalog.clone());
+            assert_eq!(statement.table.catalog, catalog);
+            let body = statement.body.unwrap();
+            let SqlType::Other(ty) = &body.fields[1].sql_type else {
+                panic!("expected a custom type, got {:?}", body.fields[1].sql_type);
+            };
+            assert_eq!(ty.catalog, catalog);
+            let Some(TableKey::ForeignKey { target_table, .. }) = body.keys.unwrap().pop() else {
+                panic!("expected a foreign key");
+            };
+            assert_eq!(target_table.catalog, catalog);
         }
     }
 }

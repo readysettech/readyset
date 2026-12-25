@@ -772,9 +772,12 @@ impl QueryStatusCache {
     }
 
     /// Forget every one of them, handing back the DDL that filed them.
-    pub fn take_inline_literal_caches(&self) -> Vec<CacheDDLRequest> {
+    pub fn clear_inline_literal_caches(&self) -> Vec<CacheDDLRequest> {
         let mut taken = Vec::new();
+        // Subtract only what this removed: a cache registered meanwhile has counted itself.
+        let mut gone = 0;
         self.inline_literal_caches.retain(|_, caches| {
+            gone += caches.len();
             taken.extend(
                 caches
                     .iter_mut()
@@ -782,17 +785,11 @@ impl QueryStatusCache {
             );
             false
         });
-        self.clear_inline_literal_caches();
-        taken
-    }
-
-    /// Forget every one of them. Used by DROP ALL CACHES.
-    pub fn clear_inline_literal_caches(&self) {
-        self.inline_literal_caches.clear();
         self.inline_literal_caches_live
-            .store(0, atomic::Ordering::Release);
+            .fetch_sub(gone, atomic::Ordering::Release);
         self.inline_literal_caches_generation
             .fetch_add(1, atomic::Ordering::Release);
+        taken
     }
 
     /// Record that the in-request-path filter has rejected this query, and
@@ -941,6 +938,11 @@ impl QueryStatusCache {
         Q: QueryStatusKey,
     {
         q.with_status(self, |s| s.cloned())
+    }
+
+    /// Return the transaction cache policy of the query with `id`, if the query is in the cache.
+    pub fn trx_cache_policy(&self, id: &QueryId) -> Option<TrxCachePolicy> {
+        self.id_to_status.get(id).map(|s| s.trx_cache_policy)
     }
 
     /// Updates the transition time in the execution info for the given query.
@@ -1437,13 +1439,18 @@ impl QueryStatusCache {
                     if is_shallow_successful(status) {
                         return None;
                     }
-                    if let Some(referenced_tables) = extract_referenced_tables(query)
+                    if let Query::Parsed(request) = query
+                        && let Some(referenced_tables) = extract_referenced_tables(query)
                         && referenced_tables.iter().any(|table| {
                             if !dropped_names.contains(&table.name) {
                                 return false;
                             }
                             // Name matches; verify schema qualification if both present.
                             dropped_tables.iter().any(|dropped| {
+                                // A query references tables in its own catalog.
+                                if dropped.catalog != request.catalog {
+                                    return false;
+                                }
                                 match (&table.schema, &dropped.schema) {
                                     (Some(t_schema), Some(d_schema)) => {
                                         t_schema == d_schema && table.name == dropped.name
@@ -1566,6 +1573,8 @@ pub struct InlineLiteralRecovery {
     pub schema_catalog: SchemaCatalogHandle,
     pub parsing_preset: ParsingPreset,
     pub rewrite_params: AdapterRewriteParams,
+    /// The name of the database in the upstream URL.
+    pub url_database: Option<SqlIdentifier>,
 }
 
 impl QscSchemaChangeAdapter {
@@ -1599,6 +1608,7 @@ impl QscSchemaChangeAdapter {
                 ddl_requests,
                 recovery.parsing_preset,
                 recovery.rewrite_params,
+                recovery.url_database,
             )
             .await
             {
@@ -1619,7 +1629,7 @@ impl SchemaChangeHandler for QscSchemaChangeAdapter {
 
     fn invalidate_all(&self) {
         self.qsc.invalidate_all_statuses();
-        let ddl = self.qsc.take_inline_literal_caches();
+        let ddl = self.qsc.clear_inline_literal_caches();
         self.recover_inline_literal_caches(ddl);
     }
 }
@@ -2250,6 +2260,24 @@ mod tests {
     }
 
     #[test]
+    fn invalidate_queries_in_dropped_table_catalog() {
+        let cache = QueryStatusCache::new().style(MigrationStyle::Explicit);
+        let statement = select_statement("SELECT * FROM t1").unwrap();
+        let url_query = ViewCreateRequest::new(statement.clone(), vec![]);
+        let other_query = url_query.clone().with_catalog(Some("other".into()));
+        for query in [&url_query, &other_query] {
+            let state = MigrationState::Successful(CacheType::Deep);
+            cache.update_query_migration_state(query, state, None);
+        }
+
+        let dropped = Relation::new(Some("public".into()), "t1".into());
+        cache.invalidate_queries_referencing_tables(&[dropped.with_catalog(Some("other".into()))]);
+
+        let remaining: Vec<_> = cache.cached_list().into_iter().map(|(_, q, _)| q).collect();
+        assert_eq!(remaining, vec![Arc::new(url_query)]);
+    }
+
+    #[test]
     fn invalidate_queries_referencing_dropped_tables() {
         use readyset_sql::ast::*;
 
@@ -2705,16 +2733,14 @@ mod tests {
     fn rewrite(query: &str, autoparameterize: bool) -> (SelectStatement, DfQueryParameters) {
         let mut catalog = schema_catalog::SchemaCatalog::default();
         catalog.view_schemas.insert(
-            Relation {
-                schema: None,
-                name: "t".into(),
-            },
+            Relation::new(None, "t".into()),
             vec!["a".into(), "b".into(), "v".into()],
         );
         let context = schema_catalog::RewriteContext::new(
             readyset_data::Dialect::DEFAULT_MYSQL,
             std::sync::Arc::new(catalog),
             vec![],
+            None,
         );
         let params = readyset_sql_passes::adapter_rewrites::AdapterRewriteParams {
             dialect: readyset_sql::Dialect::MySQL,
@@ -2722,6 +2748,7 @@ mod tests {
             server_supports_pagination: false,
             server_supports_mixed_comparisons: false,
             autoparameterize,
+            features: Default::default(),
         };
         let mut stmt = select_statement(query).unwrap();
         let out = readyset_sql_passes::adapter_rewrites::rewrite_query(&mut stmt, params, &context)
@@ -2739,7 +2766,7 @@ mod tests {
     /// one that keeps them.
     fn register(cache: &QueryStatusCache, name: &str, query: &str) -> QueryId {
         let (shape_stmt, canonical) = rewrite(query, true);
-        let shape = QueryId::from_select(&shape_stmt, &[]);
+        let shape = QueryId::from_select(&shape_stmt, &[], None);
         assert!(
             canonical.slots().inline_positions() > 0,
             "{query} keeps no literal inline, so it would need no entry"
@@ -2758,6 +2785,7 @@ mod tests {
                 Some(CacheDDLRequest {
                     unparsed_stmt: format!("CREATE CACHE {name} FROM {query}"),
                     schema_search_path: vec![],
+                    catalog: None,
                     dialect: readyset_data::Dialect::DEFAULT_MYSQL,
                     cache_name: Some(Relation::from(name)),
                 }),
@@ -2892,7 +2920,8 @@ mod tests {
     fn an_execute_over_a_shape_holding_no_cache_asks_for_no_values() {
         let cache = QueryStatusCache::new();
         register(&cache, "kept", "SELECT v FROM t WHERE a = 1");
-        let other = QueryId::from_select(&rewrite("SELECT v FROM u WHERE a = 1", true).0, &[]);
+        let other =
+            QueryId::from_select(&rewrite("SELECT v FROM u WHERE a = 1", true).0, &[], None);
         let read = read_slots("SELECT v FROM u WHERE a = ?");
         let asked = std::cell::Cell::new(false);
         assert!(
@@ -3070,7 +3099,7 @@ mod tests {
         assert!(ddl[0].unparsed_stmt.contains("SELECT v FROM t WHERE a = 1"));
 
         // And clearing hands back what is left.
-        let rest = cache.take_inline_literal_caches();
+        let rest = cache.clear_inline_literal_caches();
         assert_eq!(rest.len(), 1);
         assert_eq!(rest[0].cache_name, Some(Relation::from("on_t2")));
         assert!(!cache.may_have_inline_literal_caches());
@@ -3184,5 +3213,44 @@ mod tests {
             persistent_status(&cache, &id).unwrap().schema_generation,
             Some(next)
         );
+    }
+
+    /// A cache registered during a clear is either cleared with the rest or stays counted, so a
+    /// read never skips the lookup while one is registered. The race needs the two to overlap,
+    /// so the test runs many rounds.
+    #[test]
+    fn a_cache_registered_during_a_clear_stays_counted() {
+        let cache = QueryStatusCache::new();
+        let query = "SELECT v FROM t WHERE a = 1";
+        let (shape, canonical) = rewrite(query, true);
+        let (form, params) = rewrite(query, false);
+        let start = std::sync::Barrier::new(2);
+        for _ in 0..1000 {
+            std::thread::scope(|s| {
+                s.spawn(|| {
+                    start.wait();
+                    cache.clear_inline_literal_caches();
+                });
+                start.wait();
+                cache
+                    .register_inline_literal_cache(
+                        InlineLiteralRegistration {
+                            shape: QueryId::from_select(&shape, &[], None),
+                            slots: canonical.slots().clone(),
+                            request: ViewCreateRequest::new(form.clone(), vec![]),
+                            params: params.clone(),
+                        },
+                        Relation::from("kept"),
+                        TrxCachePolicy::default(),
+                        None,
+                    )
+                    .unwrap();
+            });
+            let entries: usize = cache.inline_literal_caches.iter().map(|e| e.len()).sum();
+            let live = cache
+                .inline_literal_caches_live
+                .load(atomic::Ordering::Acquire);
+            assert_eq!(live, entries);
+        }
     }
 }

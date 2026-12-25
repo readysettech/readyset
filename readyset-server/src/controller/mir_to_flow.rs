@@ -12,7 +12,7 @@ use std::mem;
 use crate::controller::Migration;
 use crate::manual::ops::grouped::aggregate::Aggregation;
 use common::DfValue;
-use dataflow::node::Column as DfColumn;
+use dataflow::node::{Column as DfColumn, ColumnOrigin};
 use dataflow::ops::grouped::accumulator::Accumulator;
 use dataflow::ops::join::{Join, JoinType};
 use dataflow::ops::project::Project;
@@ -56,6 +56,19 @@ fn set_names(names: &[&str], columns: &mut [DfColumn]) -> ReadySetResult<()> {
     invariant_eq!(columns.len(), names.len());
     for (c, n) in columns.iter_mut().zip(names.iter()) {
         c.set_name((*n).into());
+    }
+    Ok(())
+}
+
+fn reject_tsvector_order_by(
+    cols: &[DfColumn],
+    order: &[(usize, OrderType, NullOrder)],
+) -> ReadySetResult<()> {
+    if order
+        .iter()
+        .any(|&(i, _, _)| cols.get(i).is_some_and(|c| c.ty().contains_tsvector()))
+    {
+        unsupported!("ORDER BY on tsvector is not supported");
     }
     Ok(())
 }
@@ -528,10 +541,13 @@ fn make_base_node(
     unique_keys: &[Box<[Column]>],
     mig: &mut Migration<'_>,
 ) -> ReadySetResult<DfNodeIndex> {
-    let columns = column_specs
+    let mut columns = column_specs
         .iter()
         .map(|cs| DfColumn::from_spec(cs.clone(), mig.dialect, |ty| custom_types.get(&ty).cloned()))
         .collect::<Result<Vec<_>, _>>()?;
+    for (index, column) in columns.iter_mut().enumerate() {
+        column.set_origin(ColumnOrigin::Table(name.clone(), index));
+    }
 
     // note that this defaults to a "None" (= NULL) default value for columns that don't have a
     // default value or we cannot infer a default value from the SQL type
@@ -553,7 +569,7 @@ fn make_base_node(
                 )
                 .map_err(|e| internal_err!("Failed to convert SQL type to DfType: {}", e))?;
                 return df.coerce_to(&dftype_to, &df.infer_dataflow_type());
-            } else if cs.is_not_null() && mig.dialect == readyset_sql::Dialect::MySQL.into() {
+            } else if cs.is_not_null() && mig.dialect.engine() == SqlEngine::MySQL {
                 // this branch is really only to support mysql minimal row-based replication.
                 let dftype_to = DfType::from_sql_type(
                     &cs.sql_type,
@@ -634,7 +650,7 @@ fn make_constant_node(
     let columns: Vec<DfColumn> = column_names
         .iter()
         .zip(column_types.iter())
-        .map(|(col_name, col_type)| DfColumn::new(col_name.clone(), col_type.clone(), None))
+        .map(|(col_name, col_type)| DfColumn::new(col_name.clone(), col_type.clone()))
         .collect();
 
     let constant = Constant::new(rows.to_vec());
@@ -677,9 +693,9 @@ fn make_union_node(
             }
         })?;
 
+        let parent_cols = mig.dataflow_state.ingredients[ni.address()].columns();
         // Union takes columns of first ancestor
         if i == 0 {
-            let parent_cols = mig.dataflow_state.ingredients[ni.address()].columns();
             cols = emit_cols
                 .iter()
                 .map(|i| {
@@ -689,6 +705,13 @@ fn make_union_node(
                         .ok_or_else(|| internal_err!("Invalid index"))
                 })
                 .collect::<ReadySetResult<Vec<_>>>()?;
+        } else if duplicate_mode == ops::union::DuplicateMode::UnionAll {
+            for (col, j) in cols.iter_mut().zip(&emit_cols) {
+                let branch = parent_cols
+                    .get(*j)
+                    .ok_or_else(|| internal_err!("Invalid index"))?;
+                col.add_union_all_branch(branch);
+            }
         }
 
         emit_column_id.insert(ni.address(), emit_cols);
@@ -857,11 +880,7 @@ fn make_window_node(
         }
     };
 
-    cols.push(DfColumn::new(
-        output_col_name.clone(),
-        output_type.clone(),
-        Some(name.clone()),
-    ));
+    cols.push(DfColumn::new(output_col_name.clone(), output_type.clone()));
 
     let group_col_indexes = group_by
         .iter()
@@ -881,6 +900,7 @@ fn make_window_node(
                 .map(|idx| (idx, *ord, *no))
         })
         .collect::<ReadySetResult<Vec<_>>>()?;
+    reject_tsvector_order_by(&cols, &order_col_indexes)?;
 
     let args_indexes = args
         .iter()
@@ -960,11 +980,14 @@ fn make_grouped_node(
         .ok_or_else(|| internal_err!("Grouped has no projections"))?
         .name;
 
-    let make_agg_col =
-        |ty: DfType| -> DfColumn { DfColumn::new(over_col_name.clone(), ty, Some(name.clone())) };
+    let make_agg_col = |ty: DfType| -> DfColumn { DfColumn::new(over_col_name.clone(), ty) };
 
     let na = match kind {
         GroupedNodeType::Accumulation(acc) => {
+            // DISTINCT keeps its values sorted, as ORDER BY does.
+            if (acc.order_by().is_some() || acc.is_distinct()) && over_col_ty.contains_tsvector() {
+                unsupported!("ORDER BY on tsvector is not supported");
+            }
             let grouped = Accumulator::over(
                 acc,
                 parent_na.address(),
@@ -993,6 +1016,9 @@ fn make_grouped_node(
             mig.add_ingredient(name, cols, grouped)
         }
         GroupedNodeType::Extremum(extr) => {
+            if over_col_ty.contains_tsvector() {
+                unsupported!("MIN/MAX on tsvector is not supported");
+            }
             let grouped = extr.over(
                 parent_na.address(),
                 over_col_indx,
@@ -1170,7 +1196,8 @@ fn make_join_node(
                 right_cols
                     .get(r)
                     .cloned()
-                    .ok_or_else(|| internal_err!("Invalid index"))?,
+                    .ok_or_else(|| internal_err!("Invalid index"))?
+                    .with_outer_nullable(kind == JoinType::Left),
             );
         } else {
             internal!("Column {c} not found in either parent")
@@ -1445,7 +1472,13 @@ fn make_project_node(
                     mig.dialect,
                 )?;
 
-                (DfColumn::new(alias.clone(), expr.ty().clone(), None), expr)
+                // An expression that is just a column holds that column's values
+                let mut col = match &expr {
+                    DfExpr::Column { index, .. } => parent_cols[*index].clone(),
+                    _ => DfColumn::new(alias.clone(), expr.ty().clone()),
+                };
+                col.set_name(alias.clone());
+                (col, expr)
             }
         };
 
@@ -1499,11 +1532,7 @@ fn make_distinct_node(
         .ok_or_else(|| internal_err!("No projected columns for distinct"))?
         .name
         .clone();
-    cols.push(DfColumn::new(
-        distinct_count_name,
-        DfType::BigInt,
-        Some(name.clone()),
-    ));
+    cols.push(DfColumn::new(distinct_count_name, DfType::BigInt));
     set_names(&column_names(columns), &mut cols)?;
 
     let group_by_indx = if group_by.is_empty() {
@@ -1571,7 +1600,6 @@ fn make_paginate_or_topk_node(
         parent_cols.push(DfColumn::new(
             column_names.last().unwrap().into(),
             DfType::BigInt,
-            Some(name.clone()),
         ));
     }
     set_names(&column_names, &mut parent_cols)?;
@@ -1606,6 +1634,7 @@ fn make_paginate_or_topk_node(
                 .map(|id| (id, reversed_order_type, reversed_null_ordering))
         })
         .collect::<ReadySetResult<Vec<_>>>()?;
+    reject_tsvector_order_by(&parent_cols, &cmp_rows)?;
 
     // make the new operator and record its metadata
     let na = if is_topk {
@@ -1712,6 +1741,10 @@ fn materialize_leaf_node(
             mir_node_index: parent.index(),
         }
     })?;
+    if let Some(order_by) = reader_processing.post_processing.order_by.as_deref() {
+        let cols = mig.dataflow_state.ingredients[na.address()].columns();
+        reject_tsvector_order_by(cols, order_by)?;
+    }
 
     // we must add a new reader for this query. This also requires adding an identity node (at
     // least currently), since a node can only have a single associated reader. However, the
@@ -1725,6 +1758,15 @@ fn materialize_leaf_node(
             .iter()
             .map(|(c, _)| graph.column_id_for_column(parent, c))
             .collect::<ReadySetResult<Vec<_>>>()?;
+        // Keys arrive as the query's text, which need not be canonical tsvector text, and
+        // canonical text orders apart from PostgreSQL's tsvector.
+        let cols = mig.dataflow_state.ingredients[na.address()].columns();
+        if columns
+            .iter()
+            .any(|&i| cols.get(i).is_some_and(|c| c.ty().contains_tsvector()))
+        {
+            unsupported!("lookups on tsvector are not supported");
+        }
 
         let placeholder_map = key_cols
             .iter()

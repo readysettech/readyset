@@ -8,10 +8,12 @@ use chrono::{DateTime, FixedOffset, NaiveDate, NaiveDateTime, NaiveTime, TimeZon
 use cidr::{IpCidr, IpInet};
 use eui48::MacAddress;
 use geo_types::{Point, Rect};
-use postgres_types::{FromSql, Kind, Type};
+use pg_interval::Interval;
+use postgres_types::{Date, FromSql, Kind, Timestamp, Type};
 use readyset_data::{
-    parse_box, parse_path, parse_point, Array, Collation, PassThroughFormat, PostgresPath,
-    DATE_FORMAT, ISO_TIMESTAMP_PARSE_FORMAT, TIMESTAMP_PARSE_FORMAT,
+    parse_box, parse_infinity, parse_interval, parse_path, parse_point, Array, Collation, DfType,
+    PassThroughFormat, PostgresPath, DATE_FORMAT, ISO_TIMESTAMP_PARSE_FORMAT,
+    TIMESTAMP_PARSE_FORMAT,
 };
 use readyset_decimal::Decimal;
 use tokio_util::codec::Decoder;
@@ -424,12 +426,14 @@ fn get_binary_value(src: &mut Bytes, t: &Type) -> Result<PsqlValue, Error> {
             Type::FLOAT4 => Ok(PsqlValue::Float(f32::from_sql(t, buf)?)),
             Type::NUMERIC => Ok(PsqlValue::Numeric(Decimal::from_sql(t, buf)?)),
             Type::TEXT => Ok(PsqlValue::Text(<&str>::from_sql(t, buf)?.into())),
-            Type::DATE => Ok(PsqlValue::Date(NaiveDate::from_sql(t, buf)?)),
+            Type::DATE => Ok(PsqlValue::Date(Date::<NaiveDate>::from_sql(t, buf)?)),
             Type::TIME => Ok(PsqlValue::Time(NaiveTime::from_sql(t, buf)?)),
-            Type::TIMESTAMP => Ok(PsqlValue::Timestamp(NaiveDateTime::from_sql(t, buf)?)),
-            Type::TIMESTAMPTZ => Ok(PsqlValue::TimestampTz(DateTime::<FixedOffset>::from_sql(
+            Type::TIMESTAMP => Ok(PsqlValue::Timestamp(Timestamp::<NaiveDateTime>::from_sql(
                 t, buf,
             )?)),
+            Type::TIMESTAMPTZ => Ok(PsqlValue::TimestampTz(
+                Timestamp::<DateTime<FixedOffset>>::from_sql(t, buf)?,
+            )),
             Type::BYTEA => Ok(PsqlValue::ByteArray(<Vec<u8>>::from_sql(t, buf)?)),
             Type::MACADDR => Ok(PsqlValue::MacAddress(MacAddress::from_sql(t, buf)?)),
             Type::INET => Ok(PsqlValue::Inet(IpInet::from_sql(t, buf)?)),
@@ -442,6 +446,9 @@ fn get_binary_value(src: &mut Bytes, t: &Type) -> Result<PsqlValue, Error> {
             Type::POINT => Ok(PsqlValue::Point(Point::from_sql(t, buf)?)),
             Type::BOX => Ok(PsqlValue::Box(Rect::from_sql(t, buf)?)),
             Type::PATH => Ok(PsqlValue::Path(PostgresPath::from_sql(t, buf)?)),
+            Type::INTERVAL => Ok(PsqlValue::Interval(<Interval as FromSql>::from_sql(
+                t, buf,
+            )?)),
             ref t if t.name() == "citext" => Ok(PsqlValue::Text(
                 readyset_data::Text::from_str_with_collation(
                     <&str>::from_sql(t, buf)?,
@@ -508,6 +515,16 @@ fn parse_bytea_escape(mut src: &[u8]) -> Option<Vec<u8>> {
     Some(bytes)
 }
 
+fn text_array_element(t: &Type) -> Option<(&Type, DfType)> {
+    let Kind::Array(inner) = t.kind() else {
+        return None;
+    };
+    let df_ty = DfType::try_from(inner).ok()?;
+    df_ty
+        .supports_text_array_coercion()
+        .then_some((inner, df_ty))
+}
+
 fn get_text_value(src: &mut Bytes, t: &Type) -> Result<PsqlValue, Error> {
     let len = get_i32(src)?;
     if len == LENGTH_NULL_SENTINEL {
@@ -545,8 +562,9 @@ fn get_text_value(src: &mut Bytes, t: &Type) -> Result<PsqlValue, Error> {
         Type::NUMERIC => Ok(PsqlValue::Numeric(Decimal::from_str(text_str)?)),
         Type::TEXT => Ok(PsqlValue::Text(text_str.into())),
         Type::TIMESTAMP => {
-            // TODO: Does not correctly handle all valid timestamp representations. For example,
-            // infinity/-infinity are not supported.
+            if let Some(ts) = parse_infinity(text_str) {
+                return Ok(PsqlValue::Timestamp(ts));
+            }
             let (datetime, timezone_tag) = parse_timestamp_text(text_str)?;
             // PostgreSQL silently ignores any timezone offset for TIMESTAMP WITHOUT TIME ZONE,
             // keeping only the literal datetime. We validate the offset (so malformed input
@@ -554,17 +572,20 @@ fn get_text_value(src: &mut Bytes, t: &Type) -> Result<PsqlValue, Error> {
             if !timezone_tag.is_empty() {
                 let _ = parse_timezone_offset(timezone_tag)?;
             }
-            Ok(PsqlValue::Timestamp(datetime))
+            Ok(PsqlValue::Timestamp(Timestamp::Value(datetime)))
         }
         Type::TIMESTAMPTZ => {
+            if let Some(ts) = parse_infinity(text_str) {
+                return Ok(PsqlValue::TimestampTz(ts));
+            }
             let (datetime, timezone_tag) = parse_timestamp_text(text_str)?;
             let offset = parse_timezone_offset(timezone_tag)?;
-            Ok(PsqlValue::TimestampTz(
+            Ok(PsqlValue::TimestampTz(Timestamp::Value(
                 offset
                     .from_local_datetime(&datetime)
                     .single()
                     .expect("FixedOffset cannot produce ambiguous local times"),
-            ))
+            )))
         }
         Type::BYTEA => parse_bytea_text(text_str).map(PsqlValue::ByteArray),
         Type::MACADDR => MacAddress::parse_str(text_str)
@@ -578,8 +599,8 @@ fn get_text_value(src: &mut Bytes, t: &Type) -> Result<PsqlValue, Error> {
             .parse::<IpCidr>()
             .map_err(DecodeError::InvalidTextIpAddressValue)
             .map(PsqlValue::Cidr),
-        Type::UUID => Uuid::parse_str(text_str)
-            .map_err(DecodeError::InvalidTextUuidValue)
+        Type::UUID => readyset_data::parse_uuid(text_str)
+            .ok_or_else(|| DecodeError::InvalidTextUuidValue(text_str.to_owned()))
             .map(PsqlValue::Uuid),
         Type::JSON => serde_json::from_str::<serde_json::Value>(text_str)
             .map_err(DecodeError::InvalidTextJsonValue)
@@ -598,16 +619,13 @@ fn get_text_value(src: &mut Bytes, t: &Type) -> Result<PsqlValue, Error> {
         Type::PATH => parse_path(text_str)
             .map_err(|_| DecodeError::InvalidTextPathValue(text_str.to_owned()))
             .map(PsqlValue::Path),
-        ref t if matches!(t.kind(), Kind::Array(_)) => {
-            let inner_t = match t.kind() {
-                Kind::Array(inner_t) => inner_t.clone(),
-                _ => unreachable!(),
-            };
-            let array = (&inner_t)
-                .try_into()
-                .and_then(|ty| Array::parse_as(text_str, &ty))
+        Type::INTERVAL => parse_interval(text_str)
+            .map_err(|_| DecodeError::InvalidTextIntervalValue(text_str.to_owned()))
+            .map(PsqlValue::Interval),
+        ref t if let Some((inner_t, ty)) = text_array_element(t) => {
+            let array = Array::parse_as(text_str, &ty)
                 .map_err(|e| DecodeError::InvalidArrayValue(e.to_string()))?;
-            Ok(PsqlValue::Array(array, inner_t))
+            Ok(PsqlValue::Array(array, inner_t.clone()))
         }
         ref t if t.name() == "citext" => Ok(PsqlValue::Text(text_str.into())),
         _ => Ok(PsqlValue::PassThrough(readyset_data::PassThrough {
@@ -643,10 +661,93 @@ mod tests {
         get_text_value(&mut buf.freeze(), &Type::TIMESTAMPTZ).unwrap()
     }
 
+    #[test]
+    fn text_uuid_reads_as_postgres_does() {
+        let decode = |input: &str| {
+            let mut buf = BytesMut::new();
+            buf.put_i32(i32::try_from(input.len()).unwrap());
+            buf.extend_from_slice(input.as_bytes());
+            get_text_value(&mut buf.freeze(), &Type::UUID)
+        };
+        let uuid =
+            PsqlValue::Uuid(Uuid::parse_str("a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11").unwrap());
+        for s in [
+            "A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11",
+            "a0ee-bc99-9c0b-4ef8-bb6d-6bb9-bd38-0a11",
+            "{a0eebc999c0b4ef8bb6d6bb9bd380a11}",
+        ] {
+            assert_eq!(decode(s).unwrap(), uuid, "{s}");
+        }
+        for s in [
+            "urn:uuid:a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11",
+            "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11 ",
+        ] {
+            decode(s).unwrap_err();
+        }
+    }
+
     fn bytes_str(s: &str) -> BytesStr {
         let mut buf = BytesMut::new();
         buf.extend_from_slice(s.as_bytes());
         BytesStr::try_from(buf.freeze()).unwrap()
+    }
+
+    #[test]
+    fn test_decode_infinite_dates_and_timestamps() {
+        fn inf_timestamp<T>(pos: bool) -> Timestamp<T> {
+            if pos {
+                Timestamp::PosInfinity
+            } else {
+                Timestamp::NegInfinity
+            }
+        }
+
+        fn inf_date<T>(pos: bool) -> Date<T> {
+            if pos {
+                Date::PosInfinity
+            } else {
+                Date::NegInfinity
+            }
+        }
+
+        for (text, pos) in [
+            (&b"infinity"[..], true),
+            (b"+infinity", true),
+            (b"-Infinity", false),
+        ] {
+            assert_eq!(
+                decode_text_timestamp(text),
+                PsqlValue::Timestamp(inf_timestamp(pos))
+            );
+            assert_eq!(
+                decode_text_timestamptz(text),
+                PsqlValue::TimestampTz(inf_timestamp(pos))
+            );
+        }
+
+        for (date_sentinel, ts_sentinel, pos) in
+            [(i32::MAX, i64::MAX, true), (i32::MIN, i64::MIN, false)]
+        {
+            let mut buf = BytesMut::new();
+            buf.put_i32(4);
+            buf.put_i32(date_sentinel);
+            assert_eq!(
+                get_binary_value(&mut buf.freeze(), &Type::DATE).unwrap(),
+                PsqlValue::Date(inf_date(pos))
+            );
+            for (ty, expected) in [
+                (Type::TIMESTAMP, PsqlValue::Timestamp(inf_timestamp(pos))),
+                (
+                    Type::TIMESTAMPTZ,
+                    PsqlValue::TimestampTz(inf_timestamp(pos)),
+                ),
+            ] {
+                let mut buf = BytesMut::new();
+                buf.put_i32(8);
+                buf.put_i64(ts_sentinel);
+                assert_eq!(get_binary_value(&mut buf.freeze(), &ty).unwrap(), expected);
+            }
+        }
     }
 
     #[test]
@@ -1306,7 +1407,7 @@ mod tests {
         dt.to_sql(&Type::TIMESTAMP, &mut buf).unwrap(); // value
         assert_eq!(
             get_binary_value(&mut buf.freeze(), &Type::TIMESTAMP).unwrap(),
-            PsqlValue::Timestamp(dt)
+            PsqlValue::Timestamp(Timestamp::Value(dt))
         );
     }
 
@@ -1500,7 +1601,7 @@ mod tests {
         window.put_i32(value_len as i32); // put the actual length
         assert_eq!(
             get_binary_value(&mut buf.freeze(), &Type::TIMESTAMPTZ).unwrap(),
-            PsqlValue::TimestampTz(dt)
+            PsqlValue::TimestampTz(Timestamp::Value(dt))
         );
     }
 
@@ -1642,10 +1743,10 @@ mod tests {
         buf.extend_from_slice(b"2020-01-02T03:04:05.66"); // value
         assert_eq!(
             get_text_value(&mut buf.freeze(), &Type::TIMESTAMP).unwrap(),
-            PsqlValue::Timestamp(
+            PsqlValue::Timestamp(Timestamp::Value(
                 NaiveDateTime::parse_from_str("2020-01-02 03:04:05.66", TIMESTAMP_PARSE_FORMAT)
                     .unwrap()
-            )
+            ))
         );
     }
 
@@ -1656,10 +1757,10 @@ mod tests {
         buf.extend_from_slice(b"2020-01-02 03:04:05.66"); // value
         assert_eq!(
             get_text_value(&mut buf.freeze(), &Type::TIMESTAMP).unwrap(),
-            PsqlValue::Timestamp(
+            PsqlValue::Timestamp(Timestamp::Value(
                 NaiveDateTime::parse_from_str("2020-01-02 03:04:05.66", TIMESTAMP_PARSE_FORMAT)
                     .unwrap()
-            )
+            ))
         );
     }
     #[test]
@@ -1672,7 +1773,7 @@ mod tests {
         );
         assert_eq!(
             decode_text_timestamp(b"2020-01-02 03:04:05.66-0800"),
-            PsqlValue::Timestamp(expected)
+            PsqlValue::Timestamp(Timestamp::Value(expected))
         );
     }
 
@@ -1685,7 +1786,7 @@ mod tests {
         );
         assert_eq!(
             decode_text_timestamp(b"2020-01-02 03:04:05.66-08"),
-            PsqlValue::Timestamp(expected)
+            PsqlValue::Timestamp(Timestamp::Value(expected))
         );
     }
 
@@ -1922,7 +2023,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             decode_text_timestamptz(b"2020-01-02 08:04:05.660 +05:00"),
-            PsqlValue::TimestampTz(expected)
+            PsqlValue::TimestampTz(Timestamp::Value(expected))
         );
     }
 
@@ -1943,7 +2044,7 @@ mod tests {
         buf.extend_from_slice(b"2020-01-02 03:04:05.66-08"); // value
         assert_eq!(
             get_text_value(&mut buf.freeze(), &Type::TIMESTAMPTZ).unwrap(),
-            PsqlValue::TimestampTz(expected)
+            PsqlValue::TimestampTz(Timestamp::Value(expected))
         );
     }
 
@@ -1958,7 +2059,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             decode_text_timestamptz(b"2025-01-01T00:00:00.000+00:00"),
-            PsqlValue::TimestampTz(utc_midnight)
+            PsqlValue::TimestampTz(Timestamp::Value(utc_midnight))
         );
     }
 
@@ -1972,7 +2073,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             decode_text_timestamptz(b"2025-01-01T00:00:00.000Z"),
-            PsqlValue::TimestampTz(utc_midnight)
+            PsqlValue::TimestampTz(Timestamp::Value(utc_midnight))
         );
     }
 
@@ -1986,7 +2087,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             decode_text_timestamptz(b"2024-12-31T19:00:00.000-05:00"),
-            PsqlValue::TimestampTz(expected)
+            PsqlValue::TimestampTz(Timestamp::Value(expected))
         );
     }
 
@@ -1999,7 +2100,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             decode_text_timestamptz(b"2025-01-01"),
-            PsqlValue::TimestampTz(utc_midnight)
+            PsqlValue::TimestampTz(Timestamp::Value(utc_midnight))
         );
     }
 
@@ -2013,7 +2114,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             decode_text_timestamptz(b"2025-01-01 00:00:00"),
-            PsqlValue::TimestampTz(utc_midnight)
+            PsqlValue::TimestampTz(Timestamp::Value(utc_midnight))
         );
     }
 
@@ -2026,7 +2127,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             decode_text_timestamp(b"2025-01-01T00:00:00.000Z"),
-            PsqlValue::Timestamp(midnight)
+            PsqlValue::Timestamp(Timestamp::Value(midnight))
         );
     }
 
@@ -2039,7 +2140,7 @@ mod tests {
         );
         assert_eq!(
             decode_text_timestamp(b"2024-12-31T19:00:00.000-05:00"),
-            PsqlValue::Timestamp(expected)
+            PsqlValue::Timestamp(Timestamp::Value(expected))
         );
     }
 
@@ -2051,7 +2152,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             decode_text_timestamp(b"2025-01-01"),
-            PsqlValue::Timestamp(midnight)
+            PsqlValue::Timestamp(Timestamp::Value(midnight))
         );
     }
 
@@ -2070,6 +2171,40 @@ mod tests {
             get_text_value(&mut buf.freeze(), &Type::INT2_ARRAY).unwrap(),
             PsqlValue::Array(expected, Type::INT2)
         )
+    }
+
+    #[test]
+    fn test_decode_text_array_passthrough_for_unsupported_elements() {
+        let raw = "{\"'cat':1A\",\"'fat':2 'rat':3\"}";
+        for ty in [
+            Type::TS_VECTOR_ARRAY,
+            Type::TSQUERY_ARRAY,
+            Type::INT4_RANGE_ARRAY,
+            Type::POINT_ARRAY,
+            Type::BIT_ARRAY,
+            Type::BYTEA_ARRAY,
+        ] {
+            let mut buf = BytesMut::new();
+            buf.put_i32(raw.len() as i32);
+            buf.put_slice(raw.as_bytes());
+            assert_eq!(
+                get_text_value(&mut buf.freeze(), &ty).unwrap(),
+                PsqlValue::PassThrough(readyset_data::PassThrough {
+                    ty: ty.clone(),
+                    format: PassThroughFormat::Text,
+                    data: raw.as_bytes().to_vec().into_boxed_slice(),
+                })
+            );
+        }
+
+        let bad_ints = "{not_an_int}";
+        let mut buf = BytesMut::new();
+        buf.put_i32(bad_ints.len() as i32);
+        buf.put_slice(bad_ints.as_bytes());
+        assert!(matches!(
+            get_text_value(&mut buf.freeze(), &Type::INT4_ARRAY),
+            Err(DecodeError::InvalidArrayValue(_))
+        ));
     }
 
     #[test]

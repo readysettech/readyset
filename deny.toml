@@ -22,9 +22,6 @@ yanked = "warn"
 # A list of advisory IDs to ignore. Note that ignored advisories will still
 # output a note when they are encountered.
 ignore = [
-    # paste is unmaintained but works fine, lots of crates depend on it, and there doesn't seem to
-    # be an alternative, so temporarily ignore it.
-    "RUSTSEC-2024-0436",
     { id = "RUSTSEC-2025-0141", reason = "bincode 1.3.3 is unmaintained but stable" },
     # Marvin Attack timing sidechannel in the `rsa` crate. Used only by the
     # caching_sha2_password full-auth path in mysql-srv, which is gated off
@@ -40,13 +37,20 @@ ignore = [
     # to quick-xml ^0.39, short of the >=0.41.0 fix.
     { id = "RUSTSEC-2026-0194", reason = "quick-xml only reachable via pprof's dev-only flamegraph feature; no untrusted XML input; no upgrade path available upstream yet" },
     { id = "RUSTSEC-2026-0195", reason = "quick-xml only reachable via pprof's dev-only flamegraph feature; no untrusted XML input; no upgrade path available upstream yet" },
+    # zstd 0.13 and zstd-safe 7 have no patched releases. mysql_common (through 0.38.2) and
+    # arrow-ipc (through 59.x, used by datafusion through 55.x) require zstd ^0.13. Neither
+    # calls the affected APIs. mysql_common decodes binlog payloads with stream::read::Decoder,
+    # and arrow-ipc uses the bulk API. Neither uses with_context, and the seekable feature is off.
+    { id = "RUSTSEC-2026-0391", reason = "zstd with_context constructors are not used; no upgrade path available upstream yet" },
+    { id = "RUSTSEC-2026-0398", reason = "zstd-safe seekable feature is not enabled; no upgrade path available upstream yet" },
+    { id = "RUSTSEC-2026-0403", reason = "zstd write::Decoder and DCtx::decompress_stream into Vec are not used; no upgrade path available upstream yet" },
+    # chrono and chrono-tz have become unmaintained.
+    # RUSTSEC recommended alternatives:
+    #   - [jiff](https://crates.io/crates/jiff)
+    #   - [time](https://crates.io/crates/time)
+    { id = "RUSTSEC-2026-0543", reason = "The chrono crate is unmaintained" },
+    { id = "RUSTSEC-2026-0555", reason = "The chrono-tz crate is unmaintained" },
 ]
-#ignore = [
-#    # paste is unmaintained but works fine, lots of crates depend on it, and there doesn't seem to
-#    # be an alternative, so temporarily ignore it.
-#    { id = "RUSTSEC-2024-0436" },
-#    { id = "RUSTSEC-2025-0141", reason = "bincode 1.3.3 is stable and no updates needed per maintainers" },
-#]
 
 # Ignore "unmaintained" advisories that we do not directly depend on.
 # see: https://embarkstudios.github.io/cargo-deny/checks/advisories/cfg.html#the-unmaintained-field-optional
@@ -66,6 +70,7 @@ unmaintained = "workspace"
 # https://embarkstudios.github.io/cargo-deny/checks/licenses/cfg.html
 [licenses]
 # List of explicitly allowed licenses
+# Keep in sync with `accepted` in about.toml.
 # See https://spdx.org/licenses/ for list of possible licenses
 # [possible values: any SPDX 3.11 short identifier (+ optional exception)].
 allow = [
@@ -79,6 +84,7 @@ allow = [
     "BSL-1.0",
     "Zlib",
     "Unicode-3.0",
+    "CDLA-Permissive-2.0",
 ]
 # The confidence threshold for detecting a license from license text.
 # The higher the value, the more closely the license text must be to the
@@ -178,6 +184,8 @@ skip = [
     { name = "crypto-common", version = "0.2.2" },
     { name = "digest", version = "0.11.3" },
     { name = "sha2", version = "0.11.0" },
+    # p12-keystore uses hmac 0.12; postgres-protocol uses hmac 0.13
+    { name = "hmac", version = "0.12.1" },
     # sqlformat still uses winnow 0.7; toml_edit uses winnow 1.0
     { name = "winnow", version = "0.7.15" },
 ]

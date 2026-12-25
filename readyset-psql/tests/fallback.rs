@@ -5,17 +5,20 @@ use std::sync::Arc;
 use chrono::NaiveDate;
 use postgres_types::private::BytesMut;
 use readyset_adapter::BackendBuilder;
+use readyset_adapter::UpstreamDatabase;
 use readyset_adapter::backend::{MigrationMode, UnsupportedSetMode};
 use readyset_adapter::query_status_cache::MigrationStyle;
 use readyset_client_metrics::QueryDestination;
-use readyset_client_test_helpers::psql_helpers::{PostgreSQLAdapter, connect, upstream_config};
-use readyset_client_test_helpers::{TestBuilder, sleep};
+use readyset_client_test_helpers::TestShutdownSender;
+use readyset_client_test_helpers::psql_helpers::{
+    BinaryParam, PostgreSQLAdapter, TextParam, connect, upstream_config,
+};
+use readyset_client_test_helpers::{Adapter, TestBuilder, sleep};
 use readyset_data::DfValue;
 use readyset_server::Handle;
 use readyset_util::eventually;
 #[cfg(feature = "failure_injection")]
 use readyset_util::failpoints;
-use readyset_client_test_helpers::TestShutdownSender;
 use regex::Regex;
 use test_utils::{tags, upstream};
 
@@ -23,7 +26,11 @@ use crate::common::setup_standalone_with_authority;
 use postgres_types::{FromSql, IsNull, ToSql, Type, accepts, to_sql_checked};
 use tokio_postgres::{Client, CommandCompleteContents, SimpleQueryMessage};
 
-async fn setup() -> (tokio_postgres::Config, Handle, TestShutdownSender<PostgreSQLAdapter>) {
+async fn setup() -> (
+    tokio_postgres::Config,
+    Handle,
+    TestShutdownSender<PostgreSQLAdapter>,
+) {
     TestBuilder::default()
         .fallback(true)
         .build::<PostgreSQLAdapter>()
@@ -1012,10 +1019,7 @@ async fn replication_failure_ignores_table(failpoint: &str) {
     setup_for_replication_failure(&client).await;
 
     let err_to_inject = ReadySetError::TableError {
-        table: Relation {
-            schema: Some("public".into()),
-            name: "cats".into(),
-        },
+        table: Relation::new(Some("public".into()), "cats".into()),
         source: Box::new(ReadySetError::Internal("failpoint injected".to_string())),
     };
 
@@ -1104,10 +1108,7 @@ async fn replication_failure_retries_if_failed_to_drop(failpoint: &str) {
 
     // Inject an error in replication
     let err_to_inject = ReadySetError::TableError {
-        table: Relation {
-            schema: Some("public".into()),
-            name: "cats".into(),
-        },
+        table: Relation::new(Some("public".into()), "cats".into()),
         source: Box::new(ReadySetError::Internal("failpoint injected".to_string())),
     };
 
@@ -1254,7 +1255,7 @@ async fn replication_of_other_tables_succeeds_even_after_error() {
         then_assert: |(result, destination)| {
             assert_eq!(result, [1]);
             assert_matches!(
-                destination.as_str().try_into(),
+                destination.parse(),
                 Ok(QueryDestination::Readyset(Some(_)))
             );
         }
@@ -2005,7 +2006,7 @@ async fn named_cache_queryable_after_being_cleared() {
         };
 
         assert_eq!(
-            destination.as_str().try_into(),
+            destination.parse(),
             Ok(QueryDestination::Readyset(Some("test".into())))
         );
 
@@ -2040,26 +2041,19 @@ async fn named_cache_queryable_after_being_cleared() {
     let conn = connect(config).await;
 
     eventually!(run_test: {
-        conn.simple_query("SELECT * FROM t WHERE x = 1")
-            .await
-            .unwrap();
-
-        let destination = match conn
-            .simple_query("EXPLAIN LAST STATEMENT")
-            .await
-            .unwrap()
-            .into_iter()
-            .next()
-            .unwrap()
-        {
+        let select = conn.simple_query("SELECT * FROM t WHERE x = 1").await;
+        let explain = conn.simple_query("EXPLAIN LAST STATEMENT").await;
+        AssertUnwindSafe(|| (select, explain))
+    },
+    then_assert: |res| {
+        let (select, explain) = res();
+        select.unwrap();
+        let destination = match explain.unwrap().into_iter().next().unwrap() {
             SimpleQueryMessage::Row(row) => row.get(0).unwrap().to_owned(),
             _ => panic!(),
         };
-        AssertUnwindSafe(|| destination)
-    },
-    then_assert: |destination| {
         assert_eq!(
-            destination().try_into(),
+            destination.try_into(),
             Ok(QueryDestination::Readyset(Some("test".into())))
         );
     });
@@ -2076,7 +2070,7 @@ mod failure_injection_tests {
     use lazy_static::lazy_static;
     use readyset_adapter::query_status_cache::MigrationStyle;
     use readyset_client::consensus::{Authority, AuthorityControl, CacheDDLRequest};
-    use readyset_data::Dialect;
+    use readyset_data::{Dialect, SqlEngine};
     use readyset_errors::ReadySetError;
     use readyset_util::failpoints;
     use tokio_postgres::Client;
@@ -2106,7 +2100,7 @@ mod failure_injection_tests {
             },
             then_assert: |result| {
                 let row = result();
-                let destination = QueryDestination::try_from(row.first().unwrap().as_str()).unwrap();
+                let destination = row.first().unwrap().parse::<QueryDestination>().unwrap();
                 assert_matches!(destination, QueryDestination::Readyset(_));
                 let status = row.get(1).unwrap();
                 assert_eq!(status, "ok");
@@ -2317,13 +2311,18 @@ mod failure_injection_tests {
             setup_reload_controller_state_test("extend_recipe_timeout", &queries).await;
 
         let cache_ddl_requests = authority.cache_ddl_requests().await.unwrap();
+        let saved = cache_ddl_requests.first().unwrap();
+        // Saved with the upstream's version, which differs between upstreams.
+        assert_eq!(saved.dialect.engine(), SqlEngine::PostgreSQL);
+        assert_ne!(saved.dialect, Dialect::DEFAULT_POSTGRESQL);
         let expected = CacheDDLRequest {
             unparsed_stmt: "CREATE CACHE test_query FROM SELECT * FROM users;".to_string(),
             schema_search_path: vec!["postgres".into(), "public".into()],
-            dialect: Dialect::DEFAULT_POSTGRESQL,
+            catalog: None,
+            dialect: saved.dialect,
             cache_name: Some("test_query".into()),
         };
-        assert_eq!(expected, *cache_ddl_requests.first().unwrap());
+        assert_eq!(expected, *saved);
 
         let queries = handle.views().await.unwrap();
         assert!(queries.contains_key(&"test_query".into()));
@@ -2694,14 +2693,11 @@ async fn real_type() {
             .is_ok()
     );
 
+    // PostgreSQL compares a REAL with a NUMERIC as two DOUBLEs, so REAL 1004.3 <> NUMERIC 1004.3.
     eventually! {
-        let len = conn
-            .query("SELECT * FROM t WHERE f1 <> 1004.3", &[])
-            .await
-            .unwrap()
-            .len();
-        len == 0
+        conn.query("SELECT * FROM t WHERE f1 <> 1004.3", &[]).await.unwrap().len() == 1
     }
+    assert_last_statement_matches!("t", "readyset", "ok", &conn);
 
     shutdown_tx.shutdown().await;
 }
@@ -2763,6 +2759,135 @@ async fn rollback_to_savepoint_preserves_transaction() {
     // After commit, should hit cache again
     let _ = client.query("SELECT * FROM t", &[]).await.unwrap();
     assert_last_statement_matches!("t", "readyset", "", &client);
+
+    shutdown_tx.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[tags(serial)]
+#[upstream(postgres, 15)]
+async fn write_markers_carry_increasing_lsns() {
+    let mut upstream =
+        PostgreSQLAdapter::make_upstream(PostgreSQLAdapter::upstream_url("postgres"))
+            .await
+            .unwrap();
+    let first = upstream.emit_write_marker().await.unwrap().unwrap();
+    let second = upstream.emit_write_marker().await.unwrap().unwrap();
+    assert!(second > first);
+}
+
+/// An ad-hoc read that skips a deep cache reports why in EXPLAIN LAST STATEMENT.
+#[tokio::test(flavor = "multi_thread")]
+#[tags(serial, slow)]
+#[upstream(postgres)]
+async fn adhoc_read_reports_why_it_skipped_a_deep_cache() {
+    readyset_tracing::init_test_logging();
+    let (config, _handle, shutdown_tx) = setup().await;
+    let client = connect(config).await;
+
+    client.simple_query("CREATE TABLE t (x int)").await.unwrap();
+    eventually! {
+        client
+            .simple_query("CREATE CACHE FROM SELECT * FROM t")
+            .await
+            .is_ok()
+    };
+    eventually! {
+        client.simple_query("SELECT * FROM t").await.unwrap();
+        last_statement_matches("readyset", "^ok$", &client).await.0
+    }
+
+    client.simple_query("BEGIN").await.unwrap();
+    client.simple_query("SELECT * FROM t").await.unwrap();
+    assert_last_statement_matches!("t", "upstream", "^trx$", &client);
+    client.simple_query("COMMIT").await.unwrap();
+
+    client
+        .simple_query("SELECT /*rs+ SKIP CACHE */ * FROM t")
+        .await
+        .unwrap();
+    assert_last_statement_matches!("t", "upstream", "^hint$", &client);
+
+    shutdown_tx.shutdown().await;
+}
+
+/// Multi-row `INSERT ... SELECT * FROM UNNEST(...)` statements binding array parameters whose
+/// element types lack text array coercion (such as `tsvector[]` and `int4range[]`) pass through to
+/// upstream PostgreSQL in both text and binary wire formats.
+#[tokio::test(flavor = "multi_thread")]
+#[tags(serial, slow)]
+#[upstream(postgres)]
+async fn insert_unnest_passthrough_array_parameters() {
+    const BINARY_TSVECTOR_ARRAY: &[u8] = &[
+        0, 0, 0, 1, // ndim = 1
+        0, 0, 0, 0, // flags = 0
+        0x00, 0x00, 0x0e, 0x1e, // Type::TS_VECTOR OID (3614)
+        0, 0, 0, 2, // len = 2
+        0, 0, 0, 1, // lower_bound = 1
+        0, 0, 0, 14, // elem 0 byte len
+        0, 0, 0, 1, b'a', b'l', b'p', b'h', b'a', 0, 0, 1, 0, 1, // 'alpha':1
+        0, 0, 0, 13, // elem 1 byte len
+        0, 0, 0, 1, b'b', b'e', b't', b'a', 0, 0, 1, 0x80, 0x02, // 'beta':2B
+    ];
+
+    readyset_tracing::init_test_logging();
+    let (config, _handle, shutdown_tx) = setup().await;
+    let client = connect(config).await;
+
+    client
+        .simple_query("CREATE TABLE docs (id int PRIMARY KEY, vec tsvector, span int4range)")
+        .await
+        .unwrap();
+
+    let inserted = client
+        .execute(
+            "INSERT INTO docs (id, vec, span) \
+             SELECT * FROM UNNEST($1::int4[], $2::tsvector[], $3::int4range[])",
+            &[
+                &vec![1_i32, 2_i32],
+                &TextParam("{\"'fat':2 'rat':3\",\"'cat':1A\"}"),
+                &TextParam("{\"[1,10)\",\"[20,30)\"}"),
+            ],
+        )
+        .await
+        .unwrap();
+    assert_eq!(inserted, 2);
+
+    let inserted_bin = client
+        .execute(
+            "INSERT INTO docs (id, vec) SELECT * FROM UNNEST($1::int4[], $2::tsvector[])",
+            &[&vec![3_i32, 4_i32], &BinaryParam(BINARY_TSVECTOR_ARRAY)],
+        )
+        .await
+        .unwrap();
+    assert_eq!(inserted_bin, 2);
+
+    let rows = client
+        .query(
+            "SELECT id, vec::text, span::text FROM docs ORDER BY id",
+            &[],
+        )
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|r| {
+            (
+                r.get::<_, i32>(0),
+                r.get::<_, String>(1),
+                r.get::<_, Option<String>>(2),
+            )
+        })
+        .collect::<Vec<_>>();
+
+    assert_eq!(
+        rows,
+        vec![
+            (1, "'fat':2 'rat':3".to_string(), Some("[1,10)".to_string())),
+            (2, "'cat':1A".to_string(), Some("[20,30)".to_string())),
+            (3, "'alpha':1".to_string(), None),
+            (4, "'beta':2B".to_string(), None),
+        ]
+    );
 
     shutdown_tx.shutdown().await;
 }

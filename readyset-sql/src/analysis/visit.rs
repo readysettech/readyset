@@ -38,7 +38,7 @@ use crate::ast::*;
 ///     struct PlaceholderCounter(usize);
 ///
 ///     impl<'ast> Visitor<'ast> for PlaceholderCounter {
-///         type Error = std::convert::Infallible;
+///         type Error = !;
 ///
 ///         fn visit_literal(&mut self, literal: &'ast Literal) -> Result<(), Self::Error> {
 ///             if matches!(literal, Literal::Placeholder(_)) {
@@ -54,7 +54,7 @@ use crate::ast::*;
 ///     };
 ///
 ///     let mut counter = PlaceholderCounter::default();
-///     counter.visit_select_statement(&mut query).unwrap();
+///     counter.visit_select_statement(&mut query);
 ///     counter.0
 /// }
 ///
@@ -1293,6 +1293,14 @@ pub fn walk_alter_readyset_statement<'a, V: Visitor<'a>>(
             .tables
             .iter()
             .try_for_each(|table| visitor.visit_table(table)),
+        AlterReadysetStatement::AddDatabases(stmt) => stmt
+            .databases
+            .iter()
+            .try_for_each(|database| visitor.visit_sql_identifier(database)),
+        AlterReadysetStatement::DropDatabases(stmt) => stmt
+            .databases
+            .iter()
+            .try_for_each(|database| visitor.visit_sql_identifier(database)),
         AlterReadysetStatement::ShallowCacheAllowlistChange(stmt) => stmt
             .names
             .iter()
@@ -1303,8 +1311,8 @@ pub fn walk_alter_readyset_statement<'a, V: Visitor<'a>>(
         | AlterReadysetStatement::SetLogLevel(_)
         | AlterReadysetStatement::SetEviction(_)
         | AlterReadysetStatement::ChangeUpstream(_)
-        | AlterReadysetStatement::StopReplication
-        | AlterReadysetStatement::StartReplication
+        | AlterReadysetStatement::StopReplication { .. }
+        | AlterReadysetStatement::StartReplication { .. }
         | AlterReadysetStatement::SetReplicationPosition(_)
         | AlterReadysetStatement::ChangeCdc(_)
         | AlterReadysetStatement::AddUser(_)
@@ -1530,7 +1538,10 @@ pub fn walk_sql_query<'a, V: Visitor<'a>>(
         SqlQuery::CreateMcpToken(_)
         | SqlQuery::DropMcpToken(_)
         | SqlQuery::AlterMcpToken(_)
-        | SqlQuery::Discard(_) => Ok(()),
+        | SqlQuery::Discard(_)
+        | SqlQuery::ResetAll
+        | SqlQuery::Savepoint(_)
+        | SqlQuery::ReleaseSavepoint(_) => Ok(()),
     }
 }
 
@@ -1580,7 +1591,7 @@ mod tests {
     struct NodeCounter(usize);
 
     impl<'ast> Visitor<'ast> for NodeCounter {
-        type Error = ();
+        type Error = !;
 
         fn visit_column(&mut self, _column: &'ast Column) -> Result<(), Self::Error> {
             self.0 += 1;
@@ -1699,7 +1710,7 @@ mod tests {
 
     fn node_count(query: SqlQuery) -> usize {
         let mut counter = NodeCounter::default();
-        counter.visit_sql_query(&query).unwrap();
+        counter.visit_sql_query(&query);
         counter.0
     }
 
@@ -1717,10 +1728,7 @@ mod tests {
                 alias: None,
             }],
             tables: vec![TableExpr {
-                inner: TableExprInner::Table(Relation {
-                    schema: None,
-                    name: "users".into(),
-                }),
+                inner: TableExprInner::Table(Relation::new(None, "users".into())),
                 alias: None,
                 column_aliases: vec![],
             }],
@@ -1750,10 +1758,7 @@ mod tests {
                 alias: None,
             }],
             tables: vec![TableExpr {
-                inner: TableExprInner::Table(Relation {
-                    schema: None,
-                    name: "users".into(),
-                }),
+                inner: TableExprInner::Table(Relation::new(None, "users".into())),
                 alias: None,
                 column_aliases: vec![],
             }],
@@ -1785,10 +1790,7 @@ mod tests {
                 },
             ],
             tables: vec![TableExpr {
-                inner: TableExprInner::Table(Relation {
-                    schema: None,
-                    name: "users".into(),
-                }),
+                inner: TableExprInner::Table(Relation::new(None, "users".into())),
                 alias: None,
                 column_aliases: vec![],
             }],
@@ -1807,10 +1809,7 @@ mod tests {
                             alias: None,
                         }],
                         tables: vec![TableExpr {
-                            inner: TableExprInner::Table(Relation {
-                                schema: None,
-                                name: "users".into(),
-                            }),
+                            inner: TableExprInner::Table(Relation::new(None, "users".into())),
                             alias: None,
                             column_aliases: vec![],
                         }],
@@ -1822,18 +1821,12 @@ mod tests {
                 constraint: JoinConstraint::On(Expr::BinaryOp {
                     lhs: Box::new(Expr::Column(Column {
                         name: "id".into(),
-                        table: Some(Relation {
-                            schema: None,
-                            name: "users".into(),
-                        }),
+                        table: Some(Relation::new(None, "users".into())),
                     })),
                     op: BinaryOperator::Equal,
                     rhs: Box::new(Expr::Column(Column {
                         name: "id".into(),
-                        table: Some(Relation {
-                            schema: None,
-                            name: "s".into(),
-                        }),
+                        table: Some(Relation::new(None, "s".into())),
                     })),
                 }),
             }],
@@ -1863,10 +1856,7 @@ mod tests {
                 alias: None,
             }],
             tables: vec![TableExpr {
-                inner: TableExprInner::Table(Relation {
-                    schema: None,
-                    name: "users".into(),
-                }),
+                inner: TableExprInner::Table(Relation::new(None, "users".into())),
                 alias: None,
                 column_aliases: vec![],
             }],
@@ -1900,10 +1890,7 @@ mod tests {
                 alias: None,
             }],
             tables: vec![TableExpr {
-                inner: TableExprInner::Table(Relation {
-                    schema: None,
-                    name: "users".into(),
-                }),
+                inner: TableExprInner::Table(Relation::new(None, "users".into())),
                 alias: None,
                 column_aliases: vec![],
             }],
@@ -1937,10 +1924,7 @@ mod tests {
                 alias: None,
             }],
             tables: vec![TableExpr {
-                inner: TableExprInner::Table(Relation {
-                    schema: None,
-                    name: "users".into(),
-                }),
+                inner: TableExprInner::Table(Relation::new(None, "users".into())),
                 alias: None,
                 column_aliases: vec![],
             }],

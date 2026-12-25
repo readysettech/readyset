@@ -13,17 +13,19 @@ use std::time::{Duration, Instant};
 use metrics::counter;
 use readyset_client::ViewCreateRequest;
 use readyset_client::query::{MigrationState, QueryId, QueryStatus};
-use readyset_errors::ReadySetError;
+use readyset_errors::{ReadySetError, ReadySetResult};
 use readyset_sql::ast::{CacheType, SelectStatement, TrxCachePolicy};
 use readyset_sql::{Dialect, DialectDisplay};
 use readyset_sql_passes::adapter_rewrites::{
     self, AdapterRewriteParams, DfQueryParameters, QueryParameters,
 };
 use readyset_util::redacted::Sensitive;
+use replication_offset::WritePosition;
 use schema_catalog::SchemaGeneration;
 use tracing::{trace, warn};
 
 use crate::query_status_cache::QueryStatusCache;
+use crate::write_ack::{WriteAck, WriteAcks};
 
 /// A state machine representing how statements are proxied upstream for a particular instance of a
 /// backend.
@@ -224,6 +226,21 @@ impl ProxyState {
     }
 }
 
+/// What the session's reads wait for after its committed writes.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+enum WriteState {
+    /// Nothing: the caches hold every write the session was told had committed, as far as it
+    /// knows.
+    #[default]
+    Applied,
+    /// The next read from a deep cache waits, at most this long, for the replicator to apply the
+    /// writes up to this position.
+    Fence(WritePosition, Duration),
+    /// A write was released before the replicator confirmed it. Every read skips the caches
+    /// until a later write is confirmed.
+    Unconfirmed,
+}
+
 /// Session-level write tracking. Drives two separate rules from a single source of
 /// truth (the wall-clock time of the most recent write the session has issued):
 ///
@@ -254,11 +271,11 @@ impl ProxyState {
 ///     COMMIT leaves both fields `None`.
 ///   - `on_rollback()` always clears both fields. Rolled-back writes never landed.
 ///
-/// `had_write_in_txn(state)` is a presence check on `last_write_at` while in a
-/// transaction. `opportunistic_ryw_active()` checks the precomputed deadline (with
+/// `had_write_in_txn(state)` checks whether the session wrote since the last BEGIN, COMMIT or
+/// ROLLBACK. `opportunistic_ryw_active()` checks the precomputed deadline (with
 /// lazy-clear when stale), giving the read path a near-zero check once the window has
 /// elapsed.
-#[derive(Debug, Default, Clone, Copy)]
+#[derive(Debug, Default, Clone)]
 pub(super) struct SessionWriteTracker {
     /// Configured opportunistic read-your-writes window. `None` disables the feature;
     /// the read path then never pays the `Instant::now()` comparison.
@@ -270,6 +287,20 @@ pub(super) struct SessionWriteTracker {
     /// read path does a single `Instant::now()` comparison and lazy-clears once stale.
     /// `None` either means there is no recent write or the configured window is `None`.
     opportunistic_ryw_deadline: Option<Instant>,
+    /// Whether the session wrote since the last BEGIN, COMMIT or ROLLBACK.
+    wrote_in_txn: bool,
+    /// Whether the session made a write that has not yet committed or rolled back.
+    unacked_write: bool,
+    /// Whether a write committed since [`Self::take_committed_write`] last ran.
+    committed_write: bool,
+    /// Whether a transaction that a BEGIN started is open. The tracker follows it because a
+    /// session in [`ProxyState::ProxyAlways`] stays there in and out of a transaction.
+    in_trx: bool,
+    /// Whether autocommit is off, so that every write waits for a COMMIT.
+    autocommit_off: bool,
+    /// What the session's reads wait for after its committed writes, as the outcome of each of
+    /// them leaves it.
+    write_state: WriteState,
 }
 
 impl SessionWriteTracker {
@@ -280,6 +311,12 @@ impl SessionWriteTracker {
             opportunistic_ryw_window,
             last_write_at: None,
             opportunistic_ryw_deadline: None,
+            wrote_in_txn: false,
+            unacked_write: false,
+            committed_write: false,
+            in_trx: false,
+            autocommit_off: false,
+            write_state: WriteState::Applied,
         }
     }
 
@@ -287,11 +324,21 @@ impl SessionWriteTracker {
         let now = Instant::now();
         self.last_write_at = Some(now);
         self.opportunistic_ryw_deadline = self.opportunistic_ryw_window.map(|w| now + w);
+        self.wrote_in_txn = true;
+        self.unacked_write = true;
+    }
+
+    /// Notes a statement Readyset could not parse, which may have written. Its commit is held
+    /// as a write's is, and reads keep their routing.
+    pub(super) fn mark_possible_write(&mut self) {
+        self.unacked_write = true;
     }
 
     pub(super) fn on_start_transaction(&mut self) {
         self.last_write_at = None;
         self.opportunistic_ryw_deadline = None;
+        self.wrote_in_txn = false;
+        self.in_trx = true;
     }
 
     pub(super) fn on_commit(&mut self) {
@@ -300,17 +347,111 @@ impl SessionWriteTracker {
             self.last_write_at = Some(now);
             self.opportunistic_ryw_deadline = self.opportunistic_ryw_window.map(|w| now + w);
         }
+        self.wrote_in_txn = false;
+        self.committed_write |= mem::take(&mut self.unacked_write);
+        self.in_trx = false;
     }
 
     pub(super) fn on_rollback(&mut self) {
         self.last_write_at = None;
         self.opportunistic_ryw_deadline = None;
+        self.wrote_in_txn = false;
+        self.unacked_write = false;
+        self.in_trx = false;
+    }
+
+    /// Records a `SET autocommit`. Turning autocommit back on commits the open transaction.
+    pub(super) fn on_set_autocommit(&mut self, on: bool) {
+        if on && self.autocommit_off {
+            self.in_trx = false;
+        }
+        self.autocommit_off = !on;
+    }
+
+    /// The session was reset, which rolled back its open transaction and turned autocommit on.
+    pub(super) fn on_session_reset(&mut self) {
+        self.unacked_write = false;
+        self.in_trx = false;
+        self.autocommit_off = false;
+    }
+
+    /// Returns `true` once for each commit that carried a write: an explicit COMMIT, or the end
+    /// of a statement that wrote outside any transaction. Call it after every statement.
+    pub(super) fn take_committed_write(&mut self, proxy_state: ProxyState) -> bool {
+        // A transaction is open when `proxy_state` says so or the tracker saw it start.
+        let in_trx = self.in_trx || self.autocommit_off || proxy_state.in_transaction_or_implicit();
+        if !in_trx {
+            self.committed_write |= mem::take(&mut self.unacked_write);
+        }
+        mem::take(&mut self.committed_write)
+    }
+
+    /// Records how a held write was answered. A confirmed write also confirms every write the
+    /// session committed before it.
+    pub(super) fn on_write_ack(&mut self, ack: WriteAck) {
+        match ack {
+            WriteAck::Applied => self.write_state = WriteState::Applied,
+            WriteAck::Unconfirmed => self.write_state = WriteState::Unconfirmed,
+            WriteAck::NotHeld => {}
+        }
+    }
+
+    /// Lets reads use the caches again after an unconfirmed write, once the session no longer
+    /// waits for its writes. A read fence stays, as the writes behind it were acknowledged
+    /// before they were applied.
+    pub(super) fn forget_unconfirmed_write(&mut self) {
+        if self.write_state == WriteState::Unconfirmed {
+            self.write_state = WriteState::Applied;
+        }
+    }
+
+    /// Has the session's next read from a deep cache wait up to `limit` for the replicator to
+    /// apply the write at `position`, and the writes of an earlier fence. A replica can apply
+    /// GTIDs out of order, so a fence keeps each of them. One that grows too large has the
+    /// session's reads skip the caches instead.
+    pub(super) fn set_read_fence(&mut self, position: WritePosition, limit: Duration) {
+        self.write_state = match mem::take(&mut self.write_state) {
+            WriteState::Fence(mut fence, _) => {
+                if let Err(error) = fence.union_with(&position) {
+                    warn!(%error, "Failed to extend a read fence");
+                    WriteState::Unconfirmed
+                } else if fence_ranges(&fence) > MAX_FENCE_RANGES {
+                    WriteState::Unconfirmed
+                } else {
+                    WriteState::Fence(fence, limit)
+                }
+            }
+            WriteState::Applied | WriteState::Unconfirmed => WriteState::Fence(position, limit),
+        };
+    }
+
+    /// Waits, before a read from a deep cache, until the replicator has applied the writes up to
+    /// the session's fence. Returns why the read may not use the cache, if the wait reached its
+    /// limit, and records the skip-cache metric with it.
+    pub(super) async fn wait_for_read_fence(
+        &mut self,
+        write_acks: Option<&WriteAcks>,
+        query_id: impl FnOnce() -> String,
+    ) -> Option<&'static str> {
+        let (position, limit) = match mem::take(&mut self.write_state) {
+            WriteState::Fence(position, limit) => (position, limit),
+            state => {
+                self.write_state = state;
+                return None;
+            }
+        };
+        let ack = write_acks?.wait_applied(limit, Some(position)).await;
+        self.on_write_ack(ack);
+        (ack == WriteAck::Unconfirmed).then(|| {
+            record_skip_cache(query_id(), "deep", "unconfirmed_write");
+            "unconfirmed_write"
+        })
     }
 
     /// Returns `true` when a write has been observed since the current transaction began.
     /// Always `false` outside any transaction.
     pub(super) fn had_write_in_txn(&self, proxy_state: ProxyState) -> bool {
-        proxy_state.in_transaction_or_implicit() && self.last_write_at.is_some()
+        proxy_state.in_transaction_or_implicit() && self.wrote_in_txn
     }
 
     /// Returns `true` when the opportunistic read-your-writes window is currently active
@@ -338,6 +479,18 @@ impl SessionWriteTracker {
     }
 }
 
+/// The most GTID ranges a read fence keeps. A session whose writes interleave with others' adds a
+/// range for each of them.
+const MAX_FENCE_RANGES: usize = 64;
+
+/// How many ranges `position` holds.
+fn fence_ranges(position: &WritePosition) -> usize {
+    match position {
+        WritePosition::Lsn(_) => 1,
+        WritePosition::Gtids(gtids) => gtids.iter().map(|(_, ranges)| ranges.len()).sum(),
+    }
+}
+
 /// Records a skip-cache metric for a query that bypassed a cache.
 pub(super) fn record_skip_cache(query_id: String, cache_type: &'static str, reason: &'static str) {
     counter!(
@@ -360,7 +513,11 @@ pub(super) enum ShouldTrySelect {
     /// We should not attempt to select from ReadySet, and should proxy if there is an upstream. If
     /// there is no upstream, we should return an error. If there is no error, it is because we are
     /// in a proxying state (e.g. in transaction) and the cache was not marked `ALWAYS`.
-    No { error: Option<ReadySetError> },
+    No {
+        error: Option<ReadySetError>,
+        /// Why an existing cache was bypassed, for `EXPLAIN LAST STATEMENT`.
+        skip_reason: Option<&'static str>,
+    },
 }
 
 /// Decides whether a deep SELECT is served from Readyset or proxied upstream, rewriting the
@@ -397,25 +554,10 @@ impl<'session> SelectRouter<'session> {
         }
     }
 
-    /// Checks if noria should try to execute a given select and in the process mutates the
-    /// supplied select statement by rewriting it.
+    /// Checks if noria should try to execute a given select, rewriting it into the form whose
+    /// cache serves it as [`rewrite_for_cache`] picks it.
     ///
-    /// For TopK-eligible queries (ORDER BY + literal LIMIT), this function implements dual cache
-    /// lookup based on which cache was actually created:
-    /// 1. First checks if a TopK cache exists (created with literal LIMIT, e.g., CREATE CACHE
-    ///    ... LIMIT 10)
-    /// 2. If TopK cache exists, uses it (preferred as it's more efficient than letting the adapter
-    ///    fetch all records then apply the limit)
-    /// 3. Otherwise checks if parameterized cache exists (parameterized LIMITs are removed by the
-    ///    adapter, since the server can't handle parameterized LIMITs).
-    /// 4. If parameterized cache exists, uses it.
-    /// 5. If neither cache exists, processes normally (go upstream if possible, else fail).
-    ///
-    /// All other query rewrites (autoparameterization, IN conditions, etc.) are applied
-    /// consistently regardless of which path is taken.
-    ///
-    /// Returns whether noria should try the select, along with the query status if it was obtained
-    /// during processing.
+    /// Returns whether noria should try the select, along with that form's query status.
     pub(super) fn route(
         &mut self,
         q: &mut ViewCreateRequest,
@@ -423,73 +565,56 @@ impl<'session> SelectRouter<'session> {
         schema_generation: SchemaGeneration,
         is_skip_cache: bool,
     ) -> ShouldTrySelect {
-        let mut rewrite_params = self.rewrite_params;
-
-        let is_topk_candidate =
-            rewrite_params.server_supports_topk && has_topk_literal_limit(&q.statement);
-
-        if is_topk_candidate {
-            let mut original = q.clone();
-
-            match self.lookup_topk_cache(
-                q,
-                rewrite_params,
-                params.clone(),
-                schema_generation,
-                is_skip_cache,
-            ) {
-                yes @ ShouldTrySelect::Yes { .. } => return yes,
-                ShouldTrySelect::No { .. } => {
-                    trace!("No TopK cache for query, trying parameterized cache");
-                    // We will try the query again, but this time without the LIMIT, to try and hit
-                    // a cache that was created with a paramterized LIMIT (LIMIT ?)
-                    rewrite_params.server_supports_topk = false;
-                    mem::swap(q, &mut original);
-                }
+        let (status, params) = match rewrite_for_cache(
+            q,
+            self.rewrite_params,
+            params,
+            self.query_status_cache,
+            schema_generation,
+            ReadKind::AdHoc,
+        ) {
+            Ok(form) => form,
+            Err(error) => {
+                warn!(
+                    statement = %Sensitive(&q.statement.display(self.dialect)),
+                    %error,
+                    "This statement could not be rewritten by Readyset",
+                );
+                return ShouldTrySelect::No {
+                    error: Some(error),
+                    skip_reason: None,
+                };
             }
-        }
-
-        match self.process_and_check(q, rewrite_params, params, schema_generation, is_skip_cache) {
-            ShouldTrySelect::Yes { status, params, .. } => ShouldTrySelect::Yes {
+        };
+        let has_deep_cache = matches!(
+            status.migration_state,
+            MigrationState::Successful(CacheType::Deep)
+        );
+        let skip_reason = if is_skip_cache {
+            if has_deep_cache {
+                record_skip_cache(QueryId::from(&*q).to_string(), "deep", "hint");
+            }
+            Some("hint")
+        } else {
+            Self::cache_skip_reason(
+                self.proxy_state,
+                self.write_tracker,
+                status.trx_cache_policy,
+                "deep",
+                has_deep_cache,
+                || QueryId::from(&*q).to_string(),
+            )
+        };
+        match skip_reason {
+            None => ShouldTrySelect::Yes {
                 status,
                 params,
                 schema_generation,
             },
-            no @ ShouldTrySelect::No { .. } => no,
-        }
-    }
-
-    /// For TopK-eligible queries, attempts to use a cache that preserves the literal LIMIT.
-    ///
-    /// Returns [`ShouldTrySelect::Yes`] if a cache exists that can handle the query with TopK
-    /// processing, [`ShouldTrySelect::No`] if no such cache exists and normal processing should be
-    /// attempted.
-    fn lookup_topk_cache(
-        &mut self,
-        q: &mut ViewCreateRequest,
-        rewrite_params: AdapterRewriteParams,
-        params: QueryParameters,
-        schema_generation: SchemaGeneration,
-        is_skip_cache: bool,
-    ) -> ShouldTrySelect {
-        // if the cache is not yet created, it's probably better
-        // to let the adapter try the other path.
-        match self.process_and_check(q, rewrite_params, params, schema_generation, is_skip_cache) {
-            ShouldTrySelect::Yes {
-                status:
-                    status @ QueryStatus {
-                        migration_state: MigrationState::Successful(_) | MigrationState::Inlined(_),
-                        ..
-                    },
-                params,
-                schema_generation,
-            } => ShouldTrySelect::Yes {
-                status,
-                params,
-                schema_generation,
+            Some(reason) => ShouldTrySelect::No {
+                error: None,
+                skip_reason: has_deep_cache.then_some(reason),
             },
-            ShouldTrySelect::Yes { .. } => ShouldTrySelect::No { error: None },
-            no => no,
         }
     }
 
@@ -512,6 +637,13 @@ impl<'session> SelectRouter<'session> {
         record_skip: bool,
         query_id: impl FnOnce() -> String,
     ) -> Option<&'static str> {
+        // The caches may lack a write the session was told had committed.
+        if write_tracker.write_state == WriteState::Unconfirmed {
+            if record_skip {
+                record_skip_cache(query_id(), cache_type, "unconfirmed_write");
+            }
+            return Some("unconfirmed_write");
+        }
         let had_write_in_txn = write_tracker.had_write_in_txn(proxy_state);
         let opportunistic_ryw_active = write_tracker.opportunistic_ryw_active();
         if !proxy_state.should_skip_cache_for(
@@ -531,74 +663,102 @@ impl<'session> SelectRouter<'session> {
         }
         Some(reason)
     }
+}
 
-    /// Helper function to process a query and determine if Readyset should handle it.
-    fn process_and_check(
-        &mut self,
-        q: &mut ViewCreateRequest,
-        rewrite_params: AdapterRewriteParams,
-        params: QueryParameters,
-        schema_generation: SchemaGeneration,
-        is_skip_cache: bool,
-    ) -> ShouldTrySelect {
-        match adapter_rewrites::rewrite_for_readyset(&mut q.statement, rewrite_params, params) {
+/// How a read arrives, which decides how [`rewrite_for_cache`] treats it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ReadKind {
+    /// An ad-hoc query.
+    AdHoc,
+    /// An execute of a prepared statement.
+    Prepared,
+}
+
+/// Rewrites `q` for Readyset into the form whose cache serves it. Returns that form's status and
+/// the parameters a read of it takes.
+///
+/// A query with a literal LIMIT has two forms. The first keeps the LIMIT, and a cache created with
+/// that same LIMIT serves it. The second drops the LIMIT, and a cache created with `LIMIT ?`
+/// serves it, with the adapter applying the query's own LIMIT to the rows. The first form whose
+/// cache exists is used. Both forms are recorded, which is how the views synchronizer finds
+/// either cache.
+///
+/// `kind` picks the form when neither has a cache yet. A prepared statement keeps the LIMIT, since
+/// its LIMIT never changes. An ad-hoc read drops it, since the same query arrives with different
+/// LIMITs and a cache without the LIMIT serves them all. An ad-hoc read also matches each form
+/// against the caches keeping their literals inline.
+pub(super) fn rewrite_for_cache(
+    q: &mut ViewCreateRequest,
+    mut rewrite_params: AdapterRewriteParams,
+    params: QueryParameters,
+    query_status_cache: &QueryStatusCache,
+    schema_generation: SchemaGeneration,
+    kind: ReadKind,
+) -> ReadySetResult<(QueryStatus, DfQueryParameters)> {
+    // The finished form is the shape a cache keeping its literals inline is filed under. On a hit
+    // the cache's own form, already finished, takes the read's place.
+    let with_inline_literal_cache =
+        |q: &mut ViewCreateRequest, params: DfQueryParameters| match (kind == ReadKind::AdHoc)
+            .then(|| inline_literal_cache_for(query_status_cache, q, &params))
+            .flatten()
+        {
+            Some((request, params)) => {
+                *q = request;
+                params
+            }
+            None => params,
+        };
+    let served = |status: &QueryStatus| {
+        matches!(
+            status.migration_state,
+            MigrationState::Successful(_) | MigrationState::Inlined(_)
+        )
+    };
+
+    let mut topk_form = None;
+    if rewrite_params.server_supports_topk && has_topk_literal_limit(&q.statement) {
+        let mut topk = q.clone();
+        match adapter_rewrites::rewrite_for_readyset(
+            &mut topk.statement,
+            rewrite_params,
+            params.clone(),
+        ) {
             Ok(params) => {
-                // The finished form is the shape a cache keeping its literals inline is filed
-                // under. On a hit the cache's own form, already finished, takes the read's place.
-                let params = match inline_literal_cache_for(self.query_status_cache, q, &params) {
-                    Some((request, params)) => {
-                        *q = request;
-                        params
-                    }
-                    None => params,
-                };
-                let status = self.query_status_cache.query_status(q, schema_generation);
-                let has_deep_cache = matches!(
-                    status.migration_state,
-                    MigrationState::Successful(CacheType::Deep)
-                );
-                let should_try = if is_skip_cache {
-                    if has_deep_cache {
-                        record_skip_cache(QueryId::from(&*q).to_string(), "deep", "hint");
-                    }
-                    false
-                } else {
-                    Self::cache_skip_reason(
-                        self.proxy_state,
-                        self.write_tracker,
-                        status.trx_cache_policy,
-                        "deep",
-                        has_deep_cache,
-                        || QueryId::from(&*q).to_string(),
-                    )
-                    .is_none()
-                };
-                if should_try {
-                    ShouldTrySelect::Yes {
-                        status,
-                        params,
-                        schema_generation,
-                    }
-                } else {
-                    ShouldTrySelect::No { error: None }
+                let params = with_inline_literal_cache(&mut topk, params);
+                let status = query_status_cache.query_status(&topk, schema_generation);
+                if served(&status) {
+                    *q = topk;
+                    return Ok((status, params));
                 }
+                topk_form = Some((topk, status, params));
             }
-            Err(error) => {
-                warn!(
-                    statement = %Sensitive(&q.statement.display(self.dialect)),
-                    %error,
-                    "This statement could not be rewritten by Readyset",
-                );
-                ShouldTrySelect::No { error: Some(error) }
-            }
+            Err(error) => warn!(
+                statement = %Sensitive(&q.statement.display(rewrite_params.dialect)),
+                %error,
+                "This statement could not be rewritten by Readyset",
+            ),
         }
+        trace!("No TopK cache for query, trying parameterized cache");
+        rewrite_params.server_supports_topk = false;
+    }
+
+    let params = adapter_rewrites::rewrite_for_readyset(&mut q.statement, rewrite_params, params)?;
+    let params = with_inline_literal_cache(q, params);
+    let status = query_status_cache.query_status(q, schema_generation);
+    match topk_form {
+        Some((topk, topk_status, topk_params))
+            if kind == ReadKind::Prepared && !served(&status) =>
+        {
+            *q = topk;
+            Ok((topk_status, topk_params))
+        }
+        _ => Ok((status, params)),
     }
 }
 
 /// Helper function to check if a query has literal LIMIT values that could be TopK candidates
 pub(super) fn has_topk_literal_limit(statement: &SelectStatement) -> bool {
-    statement.order.is_some()
-        && statement.limit_clause.is_topk()
+    statement.limit_clause.is_topk()
         && matches!(
             statement.limit_clause.limit(),
             Some(
@@ -624,10 +784,7 @@ fn inline_literal_cache_for(
         return None;
     }
     query_status_cache
-        .match_inline_literal_cache(
-            &QueryId::from_select(&shape.statement, &shape.schema_search_path),
-            read_params.slots(),
-        )
+        .match_inline_literal_cache(&QueryId::from(shape), read_params.slots())
         .map(|(request, cache_params, lookup)| {
             (
                 Arc::unwrap_or_clone(request),
@@ -640,11 +797,113 @@ fn inline_literal_cache_for(
 mod tests {
     use std::cell::Cell;
 
+    use replication_offset::GtidSet;
+
     use super::*;
 
     /// The verdict tracks [`ProxyState::should_skip_cache_for`], the reason tracks
     /// [`ProxyState::skip_reason_for`], and `query_id` is built only when there is a bypassed
     /// cache to report.
+    /// After an unconfirmed write every read skips the caches, under any policy, until a later
+    /// write is confirmed.
+    #[test]
+    fn unconfirmed_write_skips_the_caches_until_a_write_is_confirmed() {
+        let mut tracker = SessionWriteTracker::new(None);
+        let skip = |tracker: &mut SessionWriteTracker, state| {
+            SelectRouter::cache_skip_reason(
+                state,
+                tracker,
+                TrxCachePolicy::Always,
+                "deep",
+                true,
+                || "q1".to_string(),
+            )
+        };
+
+        tracker.on_write_ack(WriteAck::Unconfirmed);
+        assert_eq!(
+            skip(&mut tracker, ProxyState::Fallback),
+            Some("unconfirmed_write")
+        );
+        tracker.on_start_transaction();
+        assert_eq!(
+            skip(&mut tracker, ProxyState::InTransaction),
+            Some("unconfirmed_write")
+        );
+        tracker.on_rollback();
+        tracker.on_write_ack(WriteAck::NotHeld);
+        assert_eq!(
+            skip(&mut tracker, ProxyState::Fallback),
+            Some("unconfirmed_write")
+        );
+
+        tracker.on_write_ack(WriteAck::Applied);
+        assert_eq!(skip(&mut tracker, ProxyState::Fallback), None);
+
+        tracker.on_write_ack(WriteAck::Unconfirmed);
+        tracker.forget_unconfirmed_write();
+        assert_eq!(skip(&mut tracker, ProxyState::Fallback), None);
+    }
+
+    /// A write that is not confirmed replaces the read fence of the writes before it.
+    #[test]
+    fn the_latest_write_decides_the_read_fence() {
+        let mut tracker = SessionWriteTracker::new(None);
+        let skip = |tracker: &mut SessionWriteTracker, cache_type| {
+            SelectRouter::cache_skip_reason(
+                ProxyState::Fallback,
+                tracker,
+                TrxCachePolicy::Always,
+                cache_type,
+                true,
+                || "q1".to_string(),
+            )
+        };
+        let fence = |lsn: i64| WriteState::Fence(WritePosition::Lsn(lsn.into()), LIMIT);
+        const LIMIT: Duration = Duration::from_millis(100);
+
+        // A later write that is not confirmed outlasts the fence of an earlier one.
+        tracker.set_read_fence(WritePosition::Lsn(0x100.into()), LIMIT);
+        tracker.on_write_ack(WriteAck::Unconfirmed);
+        assert_eq!(skip(&mut tracker, "deep"), Some("unconfirmed_write"));
+
+        // The fence of a later write has the next deep cache read wait for it instead.
+        tracker.set_read_fence(WritePosition::Lsn(0x200.into()), LIMIT);
+        assert_eq!(skip(&mut tracker, "deep"), None);
+        assert_eq!(tracker.write_state, fence(0x200));
+
+        // A session that stops waiting still has its next read wait for the writes before.
+        tracker.forget_unconfirmed_write();
+        assert_eq!(tracker.write_state, fence(0x200));
+        tracker.on_write_ack(WriteAck::Applied);
+        assert_eq!(tracker.write_state, WriteState::Applied);
+    }
+
+    /// A fence of GTIDs keeps every write, as a replica can apply them out of order, and one that
+    /// grows too large sends reads upstream.
+    #[test]
+    fn a_read_fence_of_gtids_keeps_every_write() {
+        let mut tracker = SessionWriteTracker::new(None);
+        let limit = Duration::from_millis(100);
+        let gtid = |n: u64| {
+            let gtids = GtidSet::parse(&format!("3e11fa47-71ca-11e1-9e33-c80aa9429562:{n}"));
+            WritePosition::Gtids(gtids.unwrap())
+        };
+
+        // Each write of the session skips one of another session's.
+        for n in 0..MAX_FENCE_RANGES as u64 {
+            tracker.set_read_fence(gtid(2 * n + 1), limit);
+        }
+        let WriteState::Fence(fence, _) = &tracker.write_state else {
+            panic!("{:?} is not a fence", tracker.write_state);
+        };
+        assert!(fence.covers(&gtid(1)));
+        assert_eq!(fence_ranges(fence), MAX_FENCE_RANGES);
+
+        tracker.set_read_fence(gtid(2 * MAX_FENCE_RANGES as u64 + 1), limit);
+        assert_eq!(tracker.write_state, WriteState::Unconfirmed);
+    }
+
     #[test]
     fn cache_skip_reason_reports_the_skip_decision() {
         let mut tracker = SessionWriteTracker::new(None);
@@ -817,14 +1076,17 @@ mod tests {
     }
 
     #[test]
-    fn had_write_in_txn_reflects_field_presence() {
-        // Inside a txn, had_write_in_txn() returns true iff last_write_at is Some.
-        // (The state machine guarantees the field was None at txn start.)
+    fn had_write_in_txn_reflects_writes_since_boundary() {
+        // Inside a txn, had_write_in_txn() returns true iff the session wrote since BEGIN.
         let mut tracker = SessionWriteTracker::default();
         tracker.on_start_transaction();
         assert!(!tracker.had_write_in_txn(ProxyState::InTransaction));
         tracker.mark_write();
         assert!(tracker.had_write_in_txn(ProxyState::InTransaction));
+
+        // With autocommit off, COMMIT starts a new transaction with no write.
+        tracker.on_commit();
+        assert!(!tracker.had_write_in_txn(ProxyState::AutocommitOff));
 
         // Outside a txn, never true regardless of last_write_at.
         let mut tracker = SessionWriteTracker::default();
@@ -832,6 +1094,110 @@ mod tests {
         assert!(!tracker.had_write_in_txn(ProxyState::Fallback));
         assert!(!tracker.had_write_in_txn(ProxyState::ProxyAlways));
         assert!(!tracker.had_write_in_txn(ProxyState::Never));
+    }
+
+    #[test]
+    fn take_committed_write_reports_each_commit_once() {
+        // Outside a transaction a write commits with its statement.
+        let mut tracker = SessionWriteTracker::default();
+        assert!(!tracker.take_committed_write(ProxyState::Fallback));
+        tracker.mark_write();
+        assert!(tracker.take_committed_write(ProxyState::Fallback));
+        assert!(!tracker.take_committed_write(ProxyState::Fallback));
+
+        // Inside a transaction a write waits for COMMIT.
+        tracker.on_start_transaction();
+        tracker.mark_write();
+        assert!(!tracker.take_committed_write(ProxyState::InTransaction));
+        tracker.on_commit();
+        assert!(tracker.take_committed_write(ProxyState::Fallback));
+        assert!(!tracker.take_committed_write(ProxyState::Fallback));
+
+        // COMMIT AND CHAIN reports the commit although a new transaction is open.
+        tracker.on_start_transaction();
+        tracker.mark_write();
+        tracker.on_commit();
+        tracker.on_start_transaction();
+        assert!(tracker.take_committed_write(ProxyState::InTransaction));
+    }
+
+    #[test]
+    fn take_committed_write_ignores_commits_without_a_write() {
+        let mut tracker = SessionWriteTracker::default();
+        tracker.on_start_transaction();
+        tracker.on_commit();
+        assert!(!tracker.take_committed_write(ProxyState::Fallback));
+
+        // A rolled-back write never commits.
+        tracker.on_start_transaction();
+        tracker.mark_write();
+        tracker.on_rollback();
+        assert!(!tracker.take_committed_write(ProxyState::Fallback));
+    }
+
+    #[test]
+    fn possible_write_is_held_and_leaves_reads_alone() {
+        let mut tracker = SessionWriteTracker::new(Some(Duration::from_secs(60)));
+        tracker.mark_possible_write();
+        assert!(!tracker.opportunistic_ryw_active());
+        assert!(tracker.take_committed_write(ProxyState::Fallback));
+
+        // Inside a transaction it waits for COMMIT, and a rollback drops it.
+        tracker.on_start_transaction();
+        tracker.mark_possible_write();
+        assert!(!tracker.had_write_in_txn(ProxyState::InTransaction));
+        assert!(!tracker.take_committed_write(ProxyState::InTransaction));
+        tracker.on_commit();
+        assert!(tracker.take_committed_write(ProxyState::Fallback));
+        tracker.on_start_transaction();
+        tracker.mark_possible_write();
+        tracker.on_rollback();
+        assert!(!tracker.take_committed_write(ProxyState::Fallback));
+    }
+
+    /// A session that proxies every statement stays in `ProxyAlways` across its transactions.
+    #[test]
+    fn take_committed_write_follows_the_transactions_of_a_proxy_always_session() {
+        let state = ProxyState::ProxyAlways;
+        let mut tracker = SessionWriteTracker::default();
+
+        // A write after BEGIN waits for COMMIT.
+        tracker.on_start_transaction();
+        tracker.mark_write();
+        assert!(!tracker.take_committed_write(state));
+        tracker.on_commit();
+        assert!(tracker.take_committed_write(state));
+
+        // With autocommit off, each write waits for the next COMMIT.
+        tracker.on_set_autocommit(false);
+        for _ in 0..2 {
+            tracker.mark_write();
+            assert!(!tracker.take_committed_write(state));
+            tracker.on_commit();
+            assert!(tracker.take_committed_write(state));
+        }
+
+        // Turning autocommit back on commits the open transaction.
+        tracker.on_start_transaction();
+        tracker.mark_write();
+        tracker.on_set_autocommit(true);
+        assert!(tracker.take_committed_write(state));
+        tracker.mark_write();
+        assert!(tracker.take_committed_write(state));
+    }
+
+    #[test]
+    fn session_reset_ends_the_open_transaction() {
+        let state = ProxyState::ProxyAlways;
+        let mut tracker = SessionWriteTracker::default();
+        tracker.on_set_autocommit(false);
+        tracker.on_start_transaction();
+        tracker.mark_write();
+        tracker.on_session_reset();
+        // The write was rolled back, and the next one commits with its statement.
+        assert!(!tracker.take_committed_write(state));
+        tracker.mark_write();
+        assert!(tracker.take_committed_write(state));
     }
 
     #[test]

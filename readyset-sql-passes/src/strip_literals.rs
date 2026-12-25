@@ -35,7 +35,7 @@ impl SelectStatementSkeleton {
 }
 
 impl<'ast> VisitorMut<'ast> for StripLiteralsVisitor {
-    type Error = std::convert::Infallible;
+    type Error = !;
 
     fn visit_literal(&mut self, literal: &'ast mut Literal) -> Result<(), Self::Error> {
         self.literals.push(mem::replace(
@@ -56,7 +56,7 @@ pub trait StripLiterals {
 impl StripLiterals for SelectStatement {
     fn strip_literals(&mut self) -> Vec<Literal> {
         let mut visitor = StripLiteralsVisitor::new();
-        let Ok(()) = visitor.visit_select_statement(self);
+        visitor.visit_select_statement(self);
         visitor.literals
     }
 }

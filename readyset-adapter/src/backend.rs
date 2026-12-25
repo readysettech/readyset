@@ -74,13 +74,14 @@ use std::fmt::{self, Debug};
 use std::marker::PhantomData;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{
     Arc, OnceLock, PoisonError, RwLock as StdRwLock, RwLockReadGuard as StdRwLockReadGuard,
 };
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::cache_acl::{AclHandle, AclMessage, CacheCreator, Verdict};
-use crate::rls_coordinator::RlsCoordinator;
+use crate::rls_coordinator::{RlsCatalogs, RlsCoordinator};
 use crate::sampler::SampleSender;
 use crate::session_context::SessionContext;
 use crate::shallow_key::ShallowKey;
@@ -133,11 +134,13 @@ use readyset_util::logging::{ADAPTER_ACL_DECLINED, ADAPTER_SESSION_UPSTREAM_CONN
 use readyset_util::redacted::{RedactedString, Sensitive};
 use readyset_util::retry_with_exponential_backoff;
 use readyset_version::READYSET_VERSION;
+use replication_offset::WritePosition;
 use tokio::sync::{Notify, RwLock};
 use tracing::{debug, error, info, trace, warn};
 
 use crate::query_status_cache::{InlineLiteralRegistration, QueryStatusCache};
 use crate::status_reporter::ReadySetStatusReporter;
+use crate::upstream_database::CommittedWrite;
 pub use crate::upstream_database::UpstreamPrepare;
 use crate::utils::{create_dummy_column, time_or_null};
 use crate::{QueryHandler, UpstreamDatabase, UpstreamDestination, create_dummy_schema};
@@ -156,6 +159,7 @@ pub use self::noria_connector::NoriaConnector;
 use self::prepared::PreparedStatements;
 pub use self::routing::ProxyState;
 use self::routing::SessionWriteTracker;
+use self::set_handler::TransactionSettings;
 
 /// Reserved program/application name used by ReadySet components to identify internal connections
 pub const READYSET_QUERY_SAMPLER: &str = "READYSET_QUERY_SAMPLER";
@@ -192,14 +196,24 @@ const SHALLOW_CACHE_MISS: &str = "shallow cache miss";
 /// Unique identifier for a prepared statement, local to a single [`Backend`].
 type StatementId = u32;
 
+/// Identifies a client connection for the life of the process.
+pub type ConnectionId = u64;
+
+/// Source of [`ConnectionId`]s. Starts at 1 so 0 can mean a backend without one.
+static NEXT_CONNECTION_ID: AtomicU64 = AtomicU64::new(1);
+
 use crate::ROUTING_CHECK_INTERVAL;
+use crate::query_handler::{Hold, WaitOn};
 use crate::shallow_refresh_pool::ShallowRefreshPool;
 pub use crate::shallow_refresh_pool::ShallowRefreshRequest;
 use crate::upstream_servers::{self, PickedServer};
+use crate::write_ack::{SharedWriteAcks, WriteAcks};
 
 /// Information about an active connection
 #[derive(Debug, Clone, Eq, PartialEq, Hash, PartialOrd, Ord)]
 pub struct ConnectionInfo {
+    /// Process-wide unique id of the connection, first so the set orders by it
+    pub id: ConnectionId,
     /// The remote address of the connection
     pub addr: SocketAddr,
     /// The authenticated username for this connection
@@ -210,8 +224,9 @@ pub struct ConnectionInfo {
 }
 
 impl ConnectionInfo {
-    pub fn new(addr: SocketAddr, username: String) -> Self {
+    pub fn new(id: ConnectionId, addr: SocketAddr, username: String) -> Self {
         Self {
+            id,
             addr,
             username,
             upstream: None,
@@ -431,6 +446,7 @@ impl readyset_schema::virtual_relation::UsersInfo for AllowedUsers {
 pub struct BackendBuilder {
     client_addr: SocketAddr,
     slowlog: bool,
+    statement_logging: bool,
     dialect: Dialect,
     parsing_preset: ParsingPreset,
     users: Arc<AllowedUsers>,
@@ -462,22 +478,18 @@ pub struct BackendBuilder {
     /// caught up), so subsequent reads can flip back to a stale result.
     /// `None` (the default) disables the window.
     opportunistic_ryw_ms: Option<u64>,
+    /// How long a committed write, or the session's next read, waits while the replicator
+    /// applies the write, unless the session sets its own limit. `None` (the default) waits for
+    /// nothing.
+    wait_on_write: Option<Hold>,
+    /// The write acknowledgement task, started by the first session that holds a write and
+    /// shared by every session whose builder holds the same [`SharedWriteAcks`].
+    write_acks: Arc<OnceLock<WriteAcks>>,
     upstream_config: Option<Arc<RwLock<UpstreamConfig>>>,
     upstream_registry: Option<Arc<SharedUpstreamRegistry>>,
     readyset_schema: Option<Arc<ReadysetSchema>>,
     shallow_cache_eligibility: ShallowCacheEligibility,
     shallow_cache_allowlists: ShallowCacheAllowlists,
-    /// Process-shared RLS policy registry. The adapter binary
-    /// constructs one at startup, hands it to the catalog poller, and
-    /// passes it through here so every per-connection Backend
-    /// consults the same view of pg_policy / pg_class / pg_roles.
-    /// `None` disables RLS: the analyzer gate is skipped and every
-    /// shallow cache is created Plain. MySQL deployments and
-    /// Postgres setups without a catalog poller (no upstream URL,
-    /// test harnesses) run in this mode; `readyset::NoriaAdapter::run`
-    /// refuses to start a Postgres adapter whose RLS bootstrap
-    /// failed, so production Postgres always carries `Some`.
-    policy_registry: Option<Arc<readyset_rls::PolicyRegistry>>,
 }
 
 impl Default for BackendBuilder {
@@ -485,6 +497,7 @@ impl Default for BackendBuilder {
         BackendBuilder {
             client_addr: SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(0, 0, 0, 0), 0)),
             slowlog: false,
+            statement_logging: false,
             dialect: Dialect::MySQL,
             parsing_preset: ParsingPreset::for_prod(),
             users: AllowedUsers::empty(),
@@ -509,12 +522,13 @@ impl Default for BackendBuilder {
             default_ttl_ms: 10_000,
             default_coalesce_ms: 5_000,
             opportunistic_ryw_ms: None,
+            wait_on_write: None,
+            write_acks: Arc::default(),
             upstream_config: None,
             upstream_registry: None,
             readyset_schema: None,
             shallow_cache_eligibility: ShallowCacheEligibility::default(),
             shallow_cache_allowlists: ShallowCacheAllowlists::default(),
-            policy_registry: None,
         }
     }
 }
@@ -534,7 +548,7 @@ impl BackendBuilder {
         status_reporter: ReadySetStatusReporter<DB>,
         adapter_start_time: SystemTime,
         shallow: Arc<CacheManager<ShallowKey, DB::CacheEntry>>,
-        rls_coordinator: Option<Arc<RlsCoordinator<DB::CacheEntry>>>,
+        rls_catalogs: Option<Arc<RlsCatalogs<DB::CacheEntry>>>,
         shallow_refresh_pool: Option<Arc<ShallowRefreshPool<DB>>>,
     ) -> Backend<DB, Handler> {
         gauge!(metric::CONNECTED_CLIENTS).increment(1.0);
@@ -546,6 +560,15 @@ impl BackendBuilder {
         let upstream_configured = match &self.upstream_config {
             Some(config) => !config.read().await.upstream_db_url.is_empty(),
             None => false,
+        };
+        let url_database = match &self.upstream_config {
+            Some(config) => config
+                .read()
+                .await
+                .preferred_upstream_url()
+                .and_then(|url| url.connection_db_name())
+                .map(Into::into),
+            None => None,
         };
         let proxy_state = if upstream_configured && !self.admin {
             ProxyState::Fallback
@@ -561,8 +584,10 @@ impl BackendBuilder {
             readyset_schema_route_all = true;
         }
 
+        let connection_id = NEXT_CONNECTION_ID.fetch_add(1, Ordering::Relaxed);
         if let Some(connections) = &self.connections {
             connections.insert(ConnectionInfo::new(
+                connection_id,
                 self.client_addr,
                 UNAUTHENTICATED_USER.to_string(),
             ));
@@ -576,11 +601,14 @@ impl BackendBuilder {
                 session: None,
             },
             state: BackendState {
+                connection_id,
                 client_addr: self.client_addr,
                 proxy_state,
                 write_tracker: SessionWriteTracker::new(
                     self.opportunistic_ryw_ms.map(Duration::from_millis),
                 ),
+                write_acks: self.write_acks,
+                transaction_settings: TransactionSettings::new(self.wait_on_write),
                 last_query: None,
                 pending_proxy_reason: None,
                 preserve_last_query: false,
@@ -596,16 +624,19 @@ impl BackendBuilder {
                 telemetry_sender: self.telemetry_sender,
                 connections: self.connections,
                 client_username: None,
+                statement_texts: self.statement_logging.then(HashMap::new),
                 client_identity: None,
                 status_reporter,
                 sampler_tx: self.sampler_tx,
                 is_internal_connection: false,
                 shallow,
-                policy_registry: self.policy_registry.clone(),
-                rls_coordinator,
+                policy_registry: rls_catalogs.as_ref().map(|c| c.url_catalog().registry()),
+                rls_coordinator: OnceLock::new(),
+                rls_catalogs,
                 shallow_refresh_pool,
                 db_version: self.db_version,
                 upstream_config: self.upstream_config,
+                url_database,
                 upstream_registry: self.upstream_registry,
                 picked_server: None,
                 last_routing_check: Instant::now(),
@@ -646,6 +677,12 @@ impl BackendBuilder {
 
     pub fn slowlog(mut self, slowlog: bool) -> Self {
         self.slowlog = slowlog;
+        self
+    }
+
+    /// Whether to write this session's client statements to the statement log.
+    pub fn statement_logging(mut self, statement_logging: bool) -> Self {
+        self.statement_logging = statement_logging;
         self
     }
 
@@ -817,6 +854,26 @@ impl BackendBuilder {
         self
     }
 
+    /// Hold each committed write until the replicator has applied it, for at most this many
+    /// milliseconds. `None` (the default) and `Some(0)` acknowledge writes at once.
+    pub fn wait_on_write_ms(self, wait_on_write_ms: Option<u64>) -> Self {
+        self.wait_on(wait_on_write_ms.and_then(|ms| Hold::from_millis(ms, WaitOn::Write)))
+    }
+
+    /// Have a session wait as `wait_on` says for the replicator to apply each of its committed
+    /// writes, unless it sets its own wait. `None` (the default) waits for nothing.
+    pub fn wait_on(mut self, wait_on: Option<Hold>) -> Self {
+        self.wait_on_write = wait_on;
+        self
+    }
+
+    /// Share the write acknowledgement task with every other session given a clone of
+    /// `write_acks`.
+    pub fn write_acks(mut self, write_acks: SharedWriteAcks) -> Self {
+        self.write_acks = write_acks.0;
+        self
+    }
+
     pub fn upstream_config(mut self, upstream_config: Option<Arc<RwLock<UpstreamConfig>>>) -> Self {
         self.upstream_config = upstream_config;
         self
@@ -837,16 +894,6 @@ impl BackendBuilder {
 
     pub fn readyset_schema(mut self, readyset_schema: Arc<ReadysetSchema>) -> Self {
         self.readyset_schema = Some(readyset_schema);
-        self
-    }
-
-    /// Plumb a process-shared RLS policy registry into every Backend
-    /// the builder produces. Called by the adapter binary at startup
-    /// after it has spawned the catalog poller against the same
-    /// `Arc<PolicyRegistry>`; downstream connections then see policy
-    /// updates without per-connection state.
-    pub fn policy_registry(mut self, registry: Arc<readyset_rls::PolicyRegistry>) -> Self {
-        self.policy_registry = Some(registry);
         self
     }
 }
@@ -956,7 +1003,8 @@ where
             query,
             self.noria.schema_search_path().to_owned(),
             query_orig,
-        );
+        )
+        .with_database(self.noria.upstream_database().cloned());
         Some((shallow, params))
     }
 
@@ -976,7 +1024,8 @@ where
             "path",
             "trigger_type",
             "trigger_index",
-            "trigger_source_options"
+            "trigger_source_options",
+            "constants"
         );
 
         // Convert each ReplayPathInfo into a row
@@ -996,6 +1045,7 @@ where
                     info.trigger_type.into(),
                     info.trigger_index.unwrap_or_default().into(),
                     info.trigger_source_options.into(),
+                    info.constants.unwrap_or_default().into(),
                 ]
             })
             .collect();
@@ -1037,6 +1087,8 @@ struct BackendState<DB>
 where
     DB: UpstreamDatabase,
 {
+    /// Process-wide unique id of this connection.
+    connection_id: ConnectionId,
     /// Socket of the connected client.
     client_addr: SocketAddr,
     /// Tracks information related to our decision to proxy or not.
@@ -1044,6 +1096,11 @@ where
     /// Tracks when the last write on this session happened, driving
     /// [`TrxCachePolicy::UntilWrite`] (in-txn) and read-your-own-writes (cross-txn).
     write_tracker: SessionWriteTracker,
+    /// The write acknowledgement task shared by all sessions, once one of them has started it.
+    write_acks: Arc<OnceLock<WriteAcks>>,
+    /// Session settings the open transaction changed, and the ones to read back from upstream
+    /// after a rollback.
+    transaction_settings: TransactionSettings,
     /// Information regarding the last query sent over this connection. If None, then no queries
     /// have been handled using this connection (Backend) yet.
     last_query: Option<QueryInfo>,
@@ -1080,6 +1137,9 @@ where
     connections: Option<Arc<SkipSet<ConnectionInfo>>>,
     /// The authenticated username for this connection
     client_username: Option<String>,
+    /// Text of each prepared statement by id, so the statement log can name what an execute
+    /// runs. `None` when statement logging is off.
+    statement_texts: Option<HashMap<StatementId, String>>,
     /// The authenticated username as an identifier, cached so the per-query ACL lookup on
     /// upstreams without a session mirror (MySQL) never converts or allocates.
     client_identity: Option<SqlIdentifier>,
@@ -1090,24 +1150,22 @@ where
     is_internal_connection: bool,
     /// The adapter's shallow cache manager.
     shallow: Arc<CacheManager<ShallowKey, DB::CacheEntry>>,
-    /// Process-shared RLS policy registry. Populated by the catalog
-    /// poller; consulted by the analyzer at `CREATE CACHE` to decide
-    /// `Scoped` vs `Plain` backing and the set of GUCs to fold into
-    /// the lookup key. `None` disables RLS: the analyzer gate is
-    /// skipped and every shallow cache is created Plain.
+    /// RLS policy registry of the upstream URL's database, for the role attributes that all
+    /// databases on a server share. `None` disables RLS.
     policy_registry: Option<Arc<readyset_rls::PolicyRegistry>>,
-    /// RLS coordinator bridging the generic shallow cache to the policy
-    /// registry: owns the per-cache scoped descriptors and the
-    /// relation/role reverse indices, builds lookup keys, and serves as
-    /// the catalog poller's invalidation sink. `None` disables RLS
-    /// scoping (MySQL, or Postgres without a catalog poller).
-    rls_coordinator: Option<Arc<RlsCoordinator<DB::CacheEntry>>>,
+    /// RLS coordinator of the session's database, which builds the lookup keys of its caches. Set
+    /// by [`Self::rls_coordinator`] once that database's catalog is loaded.
+    rls_coordinator: OnceLock<Arc<RlsCoordinator<DB::CacheEntry>>>,
+    /// The RLS catalogs of the upstream databases. `None` disables RLS.
+    rls_catalogs: Option<Arc<RlsCatalogs<DB::CacheEntry>>>,
     /// Pool for shallow refresh workers
     shallow_refresh_pool: Option<Arc<ShallowRefreshPool<DB>>>,
     /// Memoized upstream database version.
     db_version: Option<String>,
     /// Shared upstream config, updated by ALTER READYSET CHANGE UPSTREAM.
     upstream_config: Option<Arc<RwLock<UpstreamConfig>>>,
+    /// The name of the database in the upstream URL.
+    url_database: Option<SqlIdentifier>,
     /// Shared health and connection counts for the upstream server list.
     upstream_registry: Option<Arc<SharedUpstreamRegistry>>,
     /// The server this session's upstream connection was picked from.
@@ -1150,6 +1208,22 @@ impl<DB> BackendState<DB>
 where
     DB: UpstreamDatabase,
 {
+    /// Return the RLS coordinator of the session's database, `database`, if that database's catalog
+    /// is loaded. A database's catalog is loaded before the first cache on that database is created.
+    fn rls_coordinator(
+        &self,
+        database: Option<&SqlIdentifier>,
+    ) -> Option<&Arc<RlsCoordinator<DB::CacheEntry>>> {
+        if let Some(coordinator) = self.rls_coordinator.get() {
+            return Some(coordinator);
+        }
+        let catalog = self
+            .rls_catalogs
+            .as_ref()?
+            .loaded(database.map(SqlIdentifier::as_str))?;
+        Some(self.rls_coordinator.get_or_init(|| catalog.coordinator()))
+    }
+
     /// The result set of `SHOW WARNINGS` for a statement Readyset served.
     fn show_warnings(&self, limit: Option<ShowLimit>) -> noria_connector::QueryResult<'static> {
         let column = |name: &str, column_type| ColumnSchema {
@@ -1199,6 +1273,7 @@ where
     /// This session's entry in the connection-tracking set.
     fn connection_info(&self) -> ConnectionInfo {
         ConnectionInfo {
+            id: self.connection_id,
             addr: self.client_addr,
             username: self
                 .client_username
@@ -1279,8 +1354,11 @@ where
         let info = self.shallow.drop_cache(name, query_id.as_ref())?;
         let query_id = info.query_id;
 
-        if let Some(coordinator) = &self.rls_coordinator {
-            coordinator.unregister(&query_id);
+        // The cache may be on a database other than the session's.
+        if let Some(rls_catalogs) = &self.rls_catalogs
+            && let Some(catalog) = rls_catalogs.loaded(info.request.database.as_deref())
+        {
+            catalog.coordinator().unregister(&query_id);
         }
         self.acl
             .send_lifecycle(AclMessage::CacheDropped { cache: query_id });
@@ -1367,6 +1445,17 @@ where
             schema: Cow::Owned(vec![
                 ColumnSchema {
                     column: ast::Column {
+                        name: "connection_id".into(),
+                        table: None,
+                    },
+                    column_type: DfType::UnsignedBigInt,
+                    nullable: false,
+                    base: None,
+                    zerofill: false,
+                    display_width: None,
+                },
+                ColumnSchema {
+                    column: ast::Column {
                         name: "client_addr".into(),
                         table: None,
                     },
@@ -1400,6 +1489,7 @@ where
                 },
             ]),
             columns: Cow::Owned(vec![
+                "connection_id".into(),
                 "client_addr".into(),
                 "username".into(),
                 "upstream".into(),
@@ -1412,6 +1502,7 @@ where
             .flat_map(|c| c.iter())
             .map(|conn| {
                 vec![
+                    DfValue::UnsignedInt(conn.id),
                     conn.addr.to_string().into(),
                     conn.username.clone().into(),
                     conn.upstream
@@ -1544,8 +1635,11 @@ where
             | SqlQuery::StartTransaction(_)
             | SqlQuery::Commit(_)
             | SqlQuery::Rollback(_)
+            | SqlQuery::Savepoint(_)
+            | SqlQuery::ReleaseSavepoint(_)
             | SqlQuery::Comment(_)
-            | SqlQuery::Discard(_),
+            | SqlQuery::Discard(_)
+            | SqlQuery::ResetAll,
         ) = query
         {
             return false;
@@ -1670,8 +1764,7 @@ impl FromRow for QueryInfo {
                 let dest = std::str::from_utf8(d).map_err(|_| FromRowError(row.clone()))?;
 
                 if c.name_str() == "Query_destination" {
-                    res.destination =
-                        QueryDestination::try_from(dest).map_err(|_| FromRowError(row.clone()))?;
+                    res.destination = dest.parse().map_err(|_| FromRowError(row.clone()))?;
                 } else if c.name_str() == "Readyset_reason" {
                     res.reason = std::str::from_utf8(d)
                         .map_err(|_| FromRowError(row.clone()))?
@@ -2007,7 +2100,9 @@ where
         if let Some(upstream) = &mut self.connectors.upstream {
             upstream.reset().await?;
             self.state.proxy_state = ProxyState::Fallback;
+            self.state.write_tracker.on_session_reset();
             self.seed_session_vars();
+            self.state.transaction_settings.reset_wait_on_write();
             Ok(())
         } else {
             // proxy_state is already Never when no upstream exists
@@ -2046,6 +2141,36 @@ where
         self.connectors
             .noria
             .set_schema_search_path(vec![db.into()]);
+        Ok(())
+    }
+
+    /// Connect this session to `db` on the upstream, for upstreams that bind each connection to
+    /// one database. Deep caches serve the databases that the controller replicates, so a session
+    /// on another database gets shallow caches only, or an error in deep cache mode.
+    pub async fn set_upstream_database(&mut self, db: &str) -> Result<(), DB::Error> {
+        let Some(config) = &self.state.upstream_config else {
+            return Ok(());
+        };
+        let Some(url_db) = config
+            .read()
+            .await
+            .preferred_upstream_url()
+            .map(|url| url.connection_db_name().map(str::to_owned))
+        else {
+            return Ok(());
+        };
+        if url_db.as_deref() == Some(db) {
+            return Ok(());
+        }
+        if !self.settings.cache_mode.is_shallow()
+            && !self.connectors.noria.replicates_database(db).await?
+        {
+            if self.settings.cache_mode.is_deep() {
+                unsupported!("Database {db} not replicated");
+            }
+            self.settings.cache_mode = CacheMode::Shallow;
+        }
+        self.connectors.noria.set_upstream_database(db.into());
         Ok(())
     }
 
@@ -2120,6 +2245,7 @@ where
         password: Option<RedactedString>,
         interactive: bool,
     ) -> Result<(), DB::Error> {
+        self.log_statement(format_args!("login: {user}@{}", self.state.client_addr));
         if password.is_some() {
             self.update_connection_username(user);
         }
@@ -2154,9 +2280,15 @@ where
         else {
             return Ok(());
         };
+        let database = self
+            .connectors
+            .noria
+            .upstream_database()
+            .map(|db| db.as_str());
         match upstream_servers::connect_picked::<DB>(
             &registry,
             &config,
+            database,
             username,
             password,
             interactive,
@@ -2205,7 +2337,9 @@ where
 
         if let Some(upstream) = &mut self.connectors.upstream {
             upstream.change_user(user, password, database).await?;
+            self.state.write_tracker.on_session_reset();
         }
+        self.state.transaction_settings.reset_wait_on_write();
         if !database.is_empty() {
             self.connectors
                 .noria
@@ -2335,9 +2469,13 @@ where
         // Snapshot the login role's default GUCs once, here at connection time:
         // Postgres applies `ALTER ROLE ... SET` defaults at login and does not
         // reprocess them on later SET ROLE / SET SESSION AUTHORIZATION, so the
-        // snapshot is frozen for the session's life.
-        let (role_default_gucs, role_defaults_available) = match self.state.policy_registry.as_ref()
-        {
+        // snapshot is frozen for the session's life. The defaults depend on the session's database,
+        // so a session on a database whose catalog is not loaded yet has no snapshot.
+        let registry = self.state.rls_catalogs.as_ref().and_then(|catalogs| {
+            let database = self.connectors.noria.upstream_database();
+            catalogs.loaded(database.map(SqlIdentifier::as_str))
+        });
+        let (role_default_gucs, role_defaults_available) = match registry.map(|c| c.registry()) {
             Some(registry) => (
                 registry
                     .role_default_gucs_for(startup_user)
@@ -2354,39 +2492,79 @@ where
         ));
     }
 
-    /// Should only be called with a SqlQuery that is of type StartTransaction, Commit, or
-    /// Rollback. Used to handle transaction boundary queries. Updates both the
-    /// `ProxyState` machine and the [`SessionWriteTracker`] timestamp lifecycle (BEGIN
-    /// clears, COMMIT refreshes-if-set, ROLLBACK clears).
+    /// Update session state for a transaction boundary statement, which must be a
+    /// StartTransaction, Commit, or Rollback. BEGIN starts a transaction in the `ProxyState`
+    /// machine and clears the [`SessionWriteTracker`] timestamp. COMMIT ends the transaction and
+    /// refreshes the timestamp if it is set. A ROLLBACK that ends the transaction, or a COMMIT
+    /// whose `result` shows it rolled back, clears the timestamp. When the transaction ends, the session drops its transaction-local settings and
+    /// role. A ROLLBACK, a COMMIT whose `result` shows it failed or rolled back, or a ROLLBACK TO
+    /// SAVEPOINT that succeeded makes Readyset read back the settings the transaction changed. A
+    /// COMMIT AND CHAIN or ROLLBACK AND CHAIN that succeeded then starts a transaction as BEGIN
+    /// does.
     fn update_transaction_boundaries(
         proxy_state: &mut ProxyState,
         write_tracker: &mut SessionWriteTracker,
+        transaction_settings: &mut TransactionSettings,
+        session: Option<&Arc<SessionContext>>,
         query: &SqlQuery,
+        result: &Result<QueryResult<'_, DB>, DB::Error>,
     ) {
         match query {
             SqlQuery::StartTransaction(_) => {
                 proxy_state.start_transaction();
                 write_tracker.on_start_transaction();
             }
-            SqlQuery::Commit(_) => {
+            SqlQuery::Commit(stmt) => {
                 proxy_state.end_transaction();
-                write_tracker.on_commit();
+                match result {
+                    Ok(QueryResult::Upstream(result, ..)) if DB::commit_rolled_back(result) => {
+                        write_tracker.on_rollback();
+                        transaction_settings.rollback()
+                    }
+                    Ok(_) => {
+                        write_tracker.on_commit();
+                        transaction_settings.commit()
+                    }
+                    Err(_) => {
+                        write_tracker.on_commit();
+                        transaction_settings.rollback()
+                    }
+                }
+                if let Some(session) = session {
+                    session.on_trx_end();
+                }
+                if stmt.chain && result.is_ok() {
+                    proxy_state.start_transaction();
+                    write_tracker.on_start_transaction();
+                }
             }
-            SqlQuery::Rollback(rollback_stmt) if rollback_stmt.ends_transaction() => {
+            SqlQuery::Rollback(stmt) if stmt.ends_transaction() => {
                 proxy_state.end_transaction();
                 write_tracker.on_rollback();
+                transaction_settings.rollback();
+                if let Some(session) = session {
+                    session.on_trx_end();
+                }
+                if stmt.chain && result.is_ok() {
+                    proxy_state.start_transaction();
+                    write_tracker.on_start_transaction();
+                }
             }
+            SqlQuery::Rollback(_) if result.is_ok() => transaction_settings.rollback_to_savepoint(),
             _ => (),
         }
     }
 
     /// Should only be called with a SqlQuery that is of type StartTransaction, Commit, or
-    /// Rollback. Used to handle transaction boundary queries. Updates both the
-    /// `ProxyState` machine and the [`SessionWriteTracker`] timestamp lifecycle.
+    /// Rollback. Used to handle transaction boundary queries. Updates the `ProxyState` machine,
+    /// the [`SessionWriteTracker`] timestamp lifecycle, and the settings to read back after a
+    /// ROLLBACK. A COMMIT AND CHAIN or ROLLBACK AND CHAIN that succeeded then starts a
+    /// transaction as BEGIN does.
     async fn handle_transaction_boundaries<'a>(
         upstream: Option<&'a mut DB>,
         proxy_state: &mut ProxyState,
         write_tracker: &mut SessionWriteTracker,
+        transaction_settings: &mut TransactionSettings,
         query: &SqlQuery,
         raw_query: &'a str,
     ) -> Result<QueryResult<'a, DB>, DB::Error> {
@@ -2402,23 +2580,44 @@ where
                 write_tracker.on_start_transaction();
                 Ok(result)
             }
-            SqlQuery::Commit(_) => {
-                let result = QueryResult::Upstream(upstream.commit().await?, None, None);
+            SqlQuery::Commit(stmt) => {
+                // A COMMIT ends the transaction even when it fails.
+                let result = upstream.commit(stmt).await;
+                let rolled_back = matches!(&result, Ok(result) if DB::commit_rolled_back(result));
+                match &result {
+                    Ok(_) if !rolled_back => transaction_settings.commit(),
+                    _ => transaction_settings.rollback(),
+                }
                 proxy_state.end_transaction();
-                write_tracker.on_commit();
-                Ok(result)
+                if rolled_back {
+                    write_tracker.on_rollback();
+                } else {
+                    write_tracker.on_commit();
+                }
+                let result = result?;
+                if stmt.chain {
+                    proxy_state.start_transaction();
+                    write_tracker.on_start_transaction();
+                }
+                Ok(QueryResult::Upstream(result, None, None))
             }
-            SqlQuery::Rollback(rollback_stmt) => {
-                if rollback_stmt.ends_transaction() {
-                    let result = QueryResult::Upstream(upstream.rollback().await?, None, None);
+            SqlQuery::Rollback(stmt) => {
+                if stmt.ends_transaction() {
+                    let result = QueryResult::Upstream(upstream.rollback(stmt).await?, None, None);
                     proxy_state.end_transaction();
                     write_tracker.on_rollback();
+                    transaction_settings.rollback();
+                    if stmt.chain {
+                        proxy_state.start_transaction();
+                        write_tracker.on_start_transaction();
+                    }
                     Ok(result)
                 } else {
                     // ROLLBACK TO SAVEPOINT does NOT end the transaction - it only rolls back
                     // to the savepoint. We must use query() to preserve the savepoint name.
                     let result =
                         QueryResult::Upstream(upstream.query(raw_query).await?, None, None);
+                    transaction_settings.rollback_to_savepoint();
                     Ok(result)
                 }
             }
@@ -2498,6 +2697,28 @@ where
         &self.state.users
     }
 
+    /// Process-wide unique id of this connection.
+    pub fn connection_id(&self) -> ConnectionId {
+        self.state.connection_id
+    }
+
+    /// Writes `msg` to the statement log, prefixed with this connection's id.
+    pub fn log_statement(&self, msg: fmt::Arguments<'_>) {
+        if self.state.statement_texts.is_some() {
+            info!(target: "client_statement", "conn={} {msg}", self.state.connection_id);
+        }
+    }
+
+    /// Writes an execute of prepared statement `id` to the statement log, with its text.
+    pub fn log_execute(&self, id: StatementId, params: &dyn Debug) {
+        if let Some(texts) = &self.state.statement_texts {
+            let query = texts.get(&id).map_or("<unknown>", String::as_str);
+            self.log_statement(format_args!(
+                "Execute: {{id: {id}, params: {params:?}, query: {query}}}"
+            ));
+        }
+    }
+
     /// Prettify queries above an arbitrary length.
     /// Don't do it for MySQL because the terminal client doesn't handle newlines.
     fn format_query_text(query: String) -> String {
@@ -2531,17 +2752,100 @@ where
         self.state.proxy_state.in_transaction_or_implicit()
     }
 
+    /// The wait under which the statement about to run holds the write it commits. A session
+    /// that turned its wait off with a `SET` or a reset reads from the caches again after an
+    /// unconfirmed write.
+    fn statement_wait_on_write(state: &mut BackendState<DB>) -> Option<Hold> {
+        if state.transaction_settings.take_stopped_waiting() {
+            state.write_tracker.forget_unconfirmed_write();
+        }
+        state.transaction_settings.wait_on_write()
+    }
+
+    /// Has the upstream report where the session's writes land, when the session holds them for
+    /// `wait_on_write`. Runs before every statement, so that a statement that commits a write
+    /// reports it.
+    async fn track_committed_writes(
+        connectors: &mut BackendConnectors<DB>,
+        wait_on_write: Option<Hold>,
+    ) {
+        if wait_on_write.is_some()
+            && let Some(upstream) = connectors.upstream.as_mut()
+        {
+            upstream.track_committed_writes().await;
+        }
+    }
+
+    /// Holds a write that has just committed until the replicator has applied it, or has the
+    /// session's next read from a deep cache wait for it, as `wait_on_write`, the wait in effect
+    /// when the statement started, says. Runs after every statement, with its `result`.
+    async fn hold_committed_write(
+        state: &mut BackendState<DB>,
+        wait_on_write: Option<Hold>,
+        result: &Result<QueryResult<'_, DB>, DB::Error>,
+    ) {
+        let committed = state.write_tracker.take_committed_write(state.proxy_state);
+        let Ok(result) = result else { return };
+        let (Some(Hold { limit, on }), Some(upstream_config)) =
+            (wait_on_write, &state.upstream_config)
+        else {
+            return;
+        };
+        let upstream_result = match result {
+            QueryResult::Upstream(result, ..) | QueryResult::UpstreamBufferedInMemory(result) => {
+                Some(result)
+            }
+            QueryResult::Noria(_)
+            | QueryResult::Shallow(_)
+            | QueryResult::Parser(_)
+            | QueryResult::ReadysetSchema(_) => None,
+        };
+        let position = match DB::committed_write(upstream_result) {
+            // The upstream reports a commit with the statement that made it, be it a COMMIT, a
+            // second BEGIN or a DDL, so its report is what decides.
+            CommittedWrite::At(position) => Some(position),
+            CommittedWrite::FollowWithMarker if committed => None,
+            CommittedWrite::FollowWithMarker | CommittedWrite::NotTracked => return,
+        };
+        let write_acks = state.write_acks.get_or_init(|| {
+            WriteAcks::spawn::<DB>(
+                Arc::clone(upstream_config),
+                state.upstream_registry.clone(),
+                Arc::clone(&state.authority),
+            )
+        });
+        let ack = match on {
+            WaitOn::Write => write_acks.hold_write(limit, position).await,
+            // The write is released once its position is known, and the next read waits for it.
+            WaitOn::Read => {
+                let position = match position {
+                    Some(position) => Ok(position),
+                    None => write_acks
+                        .marker_position(limit)
+                        .await
+                        .map(WritePosition::Lsn),
+                };
+                match position {
+                    Ok(position) => return state.write_tracker.set_read_fence(position, limit),
+                    Err(ack) => ack,
+                }
+            }
+        };
+        state.write_tracker.on_write_ack(ack);
+    }
+
     async fn rewrite_context(
         connectors: &BackendConnectors<DB>,
-        settings: &BackendSettings,
         state: &BackendState<DB>,
         search_path: Option<Vec<SqlIdentifier>>,
     ) -> ReadySetResult<RewriteContext> {
         Ok(RewriteContext::new(
-            settings.dialect.into(),
+            connectors.noria.dialect(),
             state.schema_handle.get_catalog_retrying().await?,
             search_path.unwrap_or_else(|| connectors.noria.schema_search_path().to_vec()),
-        ))
+            connectors.noria.upstream_database().cloned(),
+        )
+        .with_url_database(state.url_database.clone()))
     }
 }
 
@@ -2674,7 +2978,7 @@ pub(crate) fn inline_literal_cache_form<C: AdapterRewriteContext + Copy>(
         // produces on its own, so it needs no entry to be reached through.
         (canonical.slots().inline_positions() > 0).then(|| {
             (
-                QueryId::from_select(&shape, &search_path),
+                QueryId::from_select(&shape, &search_path, context.catalog()),
                 canonical.slots().clone(),
             )
         })
@@ -2682,7 +2986,8 @@ pub(crate) fn inline_literal_cache_form<C: AdapterRewriteContext + Copy>(
 
     let mut form = stmt.clone();
     let params = adapter_rewrites::rewrite_query(&mut form, rewrite_params, context)?;
-    let request = ViewCreateRequest::new(form, search_path);
+    let request =
+        ViewCreateRequest::new(form, search_path).with_catalog(context.catalog().cloned());
     let registration = shape.map(|(shape, slots)| InlineLiteralRegistration {
         shape,
         slots,
@@ -2704,6 +3009,7 @@ pub async fn recreate_inline_literal_caches(
     ddl_requests: Vec<CacheDDLRequest>,
     parsing_preset: ParsingPreset,
     rewrite_params: AdapterRewriteParams,
+    url_database: Option<SqlIdentifier>,
 ) -> ReadySetResult<()> {
     let (recovered, deferred) = match schema_handle.get_catalog_retrying().await {
         // Rewriting every persisted statement twice is heavy enough to keep off the reactor.
@@ -2716,6 +3022,7 @@ pub async fn recreate_inline_literal_caches(
                     parsing_preset,
                     rewrite_params,
                     &catalog,
+                    url_database.as_ref(),
                     &req,
                 ) {
                     Ok(true) => recovered += 1,
@@ -2760,9 +3067,16 @@ fn recover_inline_literal_cache(
     parsing_preset: ParsingPreset,
     rewrite_params: AdapterRewriteParams,
     catalog: &Arc<schema_catalog::SchemaCatalog>,
+    url_database: Option<&SqlIdentifier>,
     req: &CacheDDLRequest,
 ) -> ReadySetResult<bool> {
-    let context = RewriteContext::new(req.dialect, catalog.clone(), req.schema_search_path.clone());
+    let context = RewriteContext::new(
+        req.dialect,
+        catalog.clone(),
+        req.schema_search_path.clone(),
+        req.catalog.clone(),
+    )
+    .with_url_database(url_database.cloned());
     let parsed = readyset_sql_parsing::parse_query_with_config(
         parsing_preset,
         req.dialect.into(),
@@ -2837,19 +3151,28 @@ pub async fn recreate_shallow_caches<V>(
     default_ttl_ms: u64,
     default_coalesce_ms: u64,
     cache_mode: CacheMode,
-    policy_registry: Option<Arc<readyset_rls::PolicyRegistry>>,
-    coordinator: Option<Arc<RlsCoordinator<V>>>,
+    rls_catalogs: Option<Arc<RlsCatalogs<V>>>,
 ) -> ReadySetResult<()>
 where
     V: ContentHash + Debug + Send + Sync + SizeOf + 'static,
 {
     let mut deferred: Vec<CacheDDLRequest> = Vec::new();
+    let mut rls_failures = HashMap::new();
     for req in ddl_requests {
         let schema = req
             .schema_search_path
             .first()
             .map(|s| s.as_str().to_owned())
             .unwrap_or_default();
+        let (policy_registry, coordinator) =
+            match rls_for_request(rls_catalogs.as_ref(), &req, &mut rls_failures).await {
+                Ok(rls) => rls,
+                Err(e) => {
+                    warn!(schema = %schema, error = %e, "deferring recovery of shallow cache");
+                    deferred.push(req);
+                    continue;
+                }
+            };
         match handle_shallow_cache_statement(
             &shallow,
             coordinator.as_ref(),
@@ -2886,7 +3209,7 @@ where
         }
     }
 
-    if let Some(registry) = policy_registry.clone()
+    if let Some(rls_catalogs) = rls_catalogs
         && !deferred.is_empty()
     {
         let shallow = Arc::clone(&shallow);
@@ -2899,11 +3222,43 @@ where
             default_ttl_ms,
             default_coalesce_ms,
             cache_mode,
-            registry,
-            coordinator.clone(),
+            rls_catalogs,
         ));
     }
     Ok(())
+}
+
+/// Return the RLS registry and coordinator of the database `req` uses, or `None`s with RLS
+/// disabled. Record a database whose catalog fails to load in `failures`, and return its error
+/// for later requests on that database without loading it again.
+async fn rls_for_request<V>(
+    rls_catalogs: Option<&Arc<RlsCatalogs<V>>>,
+    req: &CacheDDLRequest,
+    failures: &mut HashMap<SqlIdentifier, ReadySetError>,
+) -> ReadySetResult<(
+    Option<Arc<readyset_rls::PolicyRegistry>>,
+    Option<Arc<RlsCoordinator<V>>>,
+)>
+where
+    V: Send + Sync + SizeOf + 'static,
+{
+    let Some(rls_catalogs) = rls_catalogs else {
+        return Ok((None, None));
+    };
+    if let Some(database) = &req.catalog
+        && let Some(e) = failures.get(database)
+    {
+        return Err(e.clone());
+    }
+    let catalog = rls_catalogs
+        .get(req.catalog.as_deref())
+        .await
+        .inspect_err(|e| {
+            if let Some(database) = &req.catalog {
+                failures.insert(database.clone(), e.clone());
+            }
+        })?;
+    Ok((Some(catalog.registry()), Some(catalog.coordinator())))
 }
 
 /// Interval between retry attempts for deferred recoveries.
@@ -2922,8 +3277,7 @@ async fn retry_deferred_recoveries<V>(
     default_ttl_ms: u64,
     default_coalesce_ms: u64,
     cache_mode: CacheMode,
-    policy_registry: Arc<readyset_rls::PolicyRegistry>,
-    coordinator: Option<Arc<RlsCoordinator<V>>>,
+    rls_catalogs: Arc<RlsCatalogs<V>>,
 ) where
     V: ContentHash + Debug + Send + Sync + SizeOf + 'static,
 {
@@ -2933,7 +3287,17 @@ async fn retry_deferred_recoveries<V>(
             return;
         }
         let mut still_pending = Vec::new();
+        let mut rls_failures = HashMap::new();
         for req in pending.drain(..) {
+            let (policy_registry, coordinator) =
+                match rls_for_request(Some(&rls_catalogs), &req, &mut rls_failures).await {
+                    Ok(rls) => rls,
+                    Err(e) => {
+                        warn!(attempt, error = %e, "deferred shallow cache recovery failed");
+                        still_pending.push(req);
+                        continue;
+                    }
+                };
             match handle_shallow_cache_statement(
                 &shallow,
                 coordinator.as_ref(),
@@ -2944,7 +3308,7 @@ async fn retry_deferred_recoveries<V>(
                 default_ttl_ms,
                 default_coalesce_ms,
                 cache_mode,
-                Some(&policy_registry),
+                policy_registry.as_ref(),
             )
             .await
             {
@@ -2975,8 +3339,8 @@ async fn retry_deferred_recoveries<V>(
         warn!(
             pending = pending.len(),
             attempts = RECOVERY_RETRY_MAX_ATTEMPTS,
-            "abandoning deferred shallow cache recoveries; referenced relations \
-             never reached the registry within the retry budget"
+            "abandoning deferred shallow cache recoveries; RLS catalogs or referenced \
+             relations were unavailable for the whole retry budget"
         );
     }
 }
@@ -3057,7 +3421,8 @@ where
 
     let query_orig = query.clone();
     rewrite_shallow(&mut query, rewrite_params)?;
-    let request = ShallowViewRequest::new(query, schema_search_path, query_orig);
+    let request = ShallowViewRequest::new(query, schema_search_path, query_orig)
+        .with_database(ddl_req.catalog.clone());
 
     let query_id = request.query_id();
     let name = stmt.name.unwrap_or_else(|| query_id.into());
@@ -3070,11 +3435,15 @@ where
         match analyze_recovered_cache(policy_registry, &request.query, &request.schema_search_path)
         {
             RecoveryDeps::Plain => None,
-            RecoveryDeps::PlainTracked { relations } => Some((relations, None)),
+            RecoveryDeps::PlainTracked {
+                relations,
+                functions,
+            } => Some((relations, functions, None)),
             RecoveryDeps::Scoped {
                 relations,
+                functions,
                 session_rls_inputs,
-            } => Some((relations, Some(session_rls_inputs))),
+            } => Some((relations, functions, Some(session_rls_inputs))),
             RecoveryDeps::WaitForPoll { unknown } => {
                 return Ok(RecoveryOutcome::Deferred {
                     unknown: unknown.iter().map(|u| u.qualified()).collect(),
@@ -3098,13 +3467,14 @@ where
         stmt.adaptive,
     )?;
 
-    if let (Some(coordinator), Some((relations, session_rls_inputs))) = (coordinator, registration)
+    if let (Some(coordinator), Some((relations, functions, session_rls_inputs))) =
+        (coordinator, registration)
     {
         match session_rls_inputs {
             Some(inputs) => {
-                coordinator.register_scoped(query_id, inputs, relations);
+                coordinator.register_scoped(query_id, inputs, relations, functions);
             }
-            None => coordinator.register_relations(query_id, relations),
+            None => coordinator.register_relations(query_id, relations, functions),
         }
     }
 
@@ -3121,12 +3491,18 @@ enum RecoveryDeps {
     /// RLS disabled: plain cache, not coordinator-tracked.
     Plain,
     /// Plain cache that references RLS-eligible relations. Register the
-    /// relations so an RLS flag flip on one of them later drops the cache.
-    PlainTracked { relations: Vec<readyset_rls::Oid> },
-    /// RLS-active: scoped cache keyed on `session_rls_inputs`.
+    /// relations so an RLS flag flip on one of them later drops the cache,
+    /// and the functions so a redefinition of one of them does.
+    PlainTracked {
+        relations: Vec<readyset_rls::Oid>,
+        functions: Vec<readyset_rls::Oid>,
+    },
+    /// RLS-active, or reads session inputs beneath a view: scoped cache keyed on
+    /// `session_rls_inputs`.
     Scoped {
         relations: Vec<readyset_rls::Oid>,
-        session_rls_inputs: Arc<[readyset_rls::SessionInputType]>,
+        functions: Vec<readyset_rls::Oid>,
+        session_rls_inputs: Arc<[readyset_rls::SessionInput]>,
     },
     /// Registry doesn't have the referenced relations yet (catalog
     /// poller hasn't observed them) but they may become resolvable
@@ -3162,23 +3538,30 @@ fn analyze_recovered_cache(
         }
     };
     let deps = readyset_rls::analyze_cache(registry, &referenced_relations);
-    // Include the analyzer's expanded RLS tables so invalidation keys on
-    // a view's underlying base tables, not just the query-referenced
-    // relation (the view itself).
+    // Include every relation the analyzer reached so invalidation keys on
+    // the views and base tables beneath a view, not just the
+    // query-referenced relation (the view itself).
     let mut relations: Vec<readyset_rls::Oid> = referenced_relations;
-    for &t in deps.rls_active_for_tables.iter() {
+    let functions = deps.visited_functions.to_vec();
+    for &t in deps.visited_relations.iter() {
         if !relations.contains(&t) {
             relations.push(t);
         }
     }
     match deps.cacheability {
-        readyset_rls::Cacheability::Cacheable if !deps.rls_active_for_tables.is_empty() => {
+        readyset_rls::Cacheability::Cacheable
+            if !deps.rls_active_for_tables.is_empty() || !deps.session_rls_inputs.is_empty() =>
+        {
             RecoveryDeps::Scoped {
                 relations,
+                functions,
                 session_rls_inputs: deps.session_rls_inputs,
             }
         }
-        readyset_rls::Cacheability::Cacheable => RecoveryDeps::PlainTracked { relations },
+        readyset_rls::Cacheability::Cacheable => RecoveryDeps::PlainTracked {
+            relations,
+            functions,
+        },
         readyset_rls::Cacheability::Refuse(reason) => RecoveryDeps::Skip {
             reason: reason.structured_display(),
         },

@@ -8,7 +8,7 @@ autotests = false
 
 [[test]]
 name = "tests"
-path = "tests.rs"
+path = "tests/main.rs"
 
 [build-dependencies]
 test-discovery = { path = "../test-discovery" }
@@ -17,7 +17,6 @@ test-discovery = { path = "../test-discovery" }
 anyhow = { workspace = true }
 antithesis_sdk = { workspace = true }
 async-trait = { workspace = true }
-atoi = { workspace = true }
 bit-vec = { workspace = true, features = ["serde"] }
 bytes = { workspace = true }
 chrono = { workspace = true }
@@ -26,15 +25,12 @@ fail = { workspace = true, optional = true }
 futures = { workspace = true }
 hex = { workspace = true }
 itertools = { workspace = true }
+itoa = { workspace = true }
 metrics = { workspace = true }
 mysql_async = { workspace = true }
 mysql_common = { workspace = true, features = ["binlog"] }
-native-tls = { workspace = true }
-nom_locate = { workspace = true }
 parking_lot = { workspace = true }
-paste = { workspace = true }
 pem = { workspace = true }
-postgres-native-tls = { workspace = true }
 postgres-protocol = { workspace = true }
 postgres-types = { workspace = true, features = [
     "with-chrono-0_4",
@@ -42,6 +38,7 @@ postgres-types = { workspace = true, features = [
 ] }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true, features = ["arbitrary_precision"] }
+sha2 = { workspace = true }
 strum = { workspace = true }
 tokio = { workspace = true, features = ["full"] }
 tokio-util = { workspace = true }
@@ -49,14 +46,15 @@ tokio-postgres = { workspace = true, features = [
     "with-chrono-0_4",
     "with-serde_json-1",
 ] }
+tokio-postgres-rustls = { workspace = true }
 tracing = { workspace = true, features = ["release_max_level_debug"] }
 tracing-futures = { workspace = true }
 database-utils = { path = "../database-utils" }
+readyset-tls = { path = "../readyset-tls" }
 failpoint-macros = { path = "../failpoint-macros" }
 metric = { path = "../metric" }
 mysql-srv = { path = "../mysql-srv" }
 mysql-time = { path = "../mysql-time" }
-nom-sql = { path = "../nom-sql" }
 readyset-client = { path = "../readyset-client" }
 readyset-data = { path = "../readyset-data" }
 readyset-errors = { path = "../readyset-errors" }
@@ -71,6 +69,7 @@ replication-offset = { path = "../replication-offset" }
 uuid = { workspace = true, features = ["v4", "serde"] }
 
 [dev-dependencies]
+criterion = { workspace = true }
 bincode = { workspace = true }
 pretty_assertions = { workspace = true }
 proptest = { workspace = true }
@@ -87,6 +86,7 @@ test-strategy = { workspace = true }
 test-utils = { path = "../test-utils" }
 
 [features]
+bench = []
 vertical_tests = []
 failure_injection = [
     "fail",
@@ -94,6 +94,11 @@ failure_injection = [
     "readyset-util/failure_injection",
     "readyset-server/failure_injection",
 ]
+
+[[bench]]
+name = "binlog_json"
+harness = false
+required-features = ["bench"]
 
 [lints]
 workspace = true

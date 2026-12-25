@@ -6,7 +6,7 @@ use postgres_types::Type as PGType;
 use proptest::arbitrary::{any, any_with, Arbitrary};
 use proptest::prop_oneof;
 use proptest::strategy::{BoxedStrategy, Just};
-use readyset_errors::{unsupported, unsupported_err, ReadySetError, ReadySetResult};
+use readyset_errors::{invalid_query, unsupported, unsupported_err, ReadySetError, ReadySetResult};
 use readyset_sql::ast::{EnumVariants, Relation, SqlIdentifier, SqlType};
 use serde::{Deserialize, Serialize};
 use test_strategy::Arbitrary;
@@ -229,9 +229,8 @@ pub enum DfType {
 
     /// [PostgreSQL `tsvector`](https://www.postgresql.org/docs/current/datatype-textsearch.html).
     ///
-    /// We do not currently support the data in upstream `tsvector` columns, nor do we
-    /// support `tsquery` operations over that data. Note that we replicate the column,
-    /// but discard the data (as we have no need for it, and users shouldn't directly select it, either).
+    /// Replicated and projected in canonical `tsvectorout` text form; full-text operators and
+    /// `tsvector` ordering fall back to upstream PostgreSQL.
     Tsvector,
 }
 
@@ -259,15 +258,14 @@ impl DfType {
     /// - `DECIMAL(prec, scale)` input → `DECIMAL(min(prec+incr, 65), min(scale+incr, 30))`
     /// - Float/Double/Text input → `DOUBLE`
     ///
-    /// The `decimal_precision` for each integer type is the number of decimal
-    /// digits needed to represent the type's maximum value
-    /// (`floor(log10(max_value)) + 1`):
+    /// The `decimal_precision` for each integer type is its display width without
+    /// the sign:
     ///
     /// | Type       | Signed | Unsigned |
     /// |------------|--------|----------|
     /// | TINYINT    |      3 |        3 |
     /// | SMALLINT   |      5 |        5 |
-    /// | MEDIUMINT  |      7 |        8 |
+    /// | MEDIUMINT  |      8 |        8 |
     /// | INT        |     10 |       10 |
     /// | BIGINT     |     19 |       20 |
     ///
@@ -294,13 +292,13 @@ impl DfType {
     }
 
     /// Returns the decimal precision for MySQL integer types, or `None` for non-integer types.
-    /// This is the number of decimal digits needed to represent the type's maximum value.
+    /// This is the type's display width without the sign, so a MEDIUMINT, shown as `mediumint(9)`,
+    /// has 8 digits although its largest value has 7.
     pub fn mysql_decimal_precision(&self) -> Option<u16> {
         match self {
             Self::TinyInt | Self::UnsignedTinyInt => Some(3),
             Self::SmallInt | Self::UnsignedSmallInt => Some(5),
-            Self::MediumInt => Some(7),
-            Self::UnsignedMediumInt => Some(8),
+            Self::MediumInt | Self::UnsignedMediumInt => Some(8),
             Self::Int | Self::UnsignedInt => Some(10),
             Self::BigInt => Some(19),
             Self::UnsignedBigInt => Some(20),
@@ -368,6 +366,12 @@ impl DfType {
             // `varchar` by itself is an error in MySQL but synonymous with `text` in PostgreSQL.
             Text | TinyText | MediumText | LongText | VarChar(None) => {
                 Self::Text(Collation::unwrap_or_default(collation, dialect))
+            }
+            Char(Some(0)) if dialect.engine() == SqlEngine::PostgreSQL => {
+                invalid_query!("length for type char must be at least 1")
+            }
+            VarChar(Some(0)) if dialect.engine() == SqlEngine::PostgreSQL => {
+                invalid_query!("length for type varchar must be at least 1")
             }
             VarChar(Some(len)) => {
                 Self::VarChar(len, Collation::unwrap_or_default(collation, dialect))
@@ -635,6 +639,12 @@ impl DfType {
         matches!(*self, Self::Numeric { .. })
     }
 
+    /// Returns `true` if this is any integer, floating-point, decimal or numeric type.
+    #[inline]
+    pub fn is_any_number(&self) -> bool {
+        self.is_any_int() || self.is_any_float() || self.is_numeric()
+    }
+
     /// Returns `true` if this is DATE/TIMESTAMP/TIMESTAMPTZ/DATETIME type.
     #[inline]
     pub fn is_any_temporal(&self) -> bool {
@@ -716,6 +726,35 @@ impl DfType {
             current = ty;
         }
         current
+    }
+
+    /// Returns whether this type is `tsvector` or nests one inside an array or composite row.
+    /// PostgreSQL compares `tsvector` values by size before content, whereas
+    /// [`DfValue`](crate::DfValue) holds them in canonical text form.
+    pub fn contains_tsvector(&self) -> bool {
+        match self {
+            Self::Tsvector => true,
+            Self::Array(inner) => inner.contains_tsvector(),
+            Self::Row(fields) => fields.iter().any(Self::contains_tsvector),
+            _ => false,
+        }
+    }
+
+    /// Returns whether [`Array::parse_as`](crate::Array::parse_as) can coerce PostgreSQL text array
+    /// elements into this type.
+    pub fn supports_text_array_coercion(&self) -> bool {
+        match self {
+            Self::Array(inner) => inner.supports_text_array_coercion(),
+            Self::Blob
+            | Self::Bit(_)
+            | Self::VarBit(_)
+            | Self::Row(_)
+            | Self::Point
+            | Self::PostgisPoint
+            | Self::PostgisPolygon
+            | Self::Tsvector => false,
+            _ => true,
+        }
     }
 
     /// Returns this type by value if not [`DfType::Unknown`], otherwise returns `other`.
@@ -1036,5 +1075,44 @@ mod tests {
     ) {
         DfType::from_sql_type(&sql_type, Dialect::DEFAULT_POSTGRESQL, |_| None, None)
             .expect("Unsupported type generated");
+    }
+
+    #[test]
+    fn postgres_rejects_zero_length_char_and_varchar() {
+        for ty in [SqlType::Char(Some(0)), SqlType::VarChar(Some(0))] {
+            let err = DfType::from_sql_type(&ty, Dialect::DEFAULT_POSTGRESQL, |_| None, None)
+                .unwrap_err();
+            assert!(err.is_invalid_query(), "{err:?}");
+            assert!(err.to_string().contains("must be at least 1"), "{err}");
+        }
+    }
+
+    #[test]
+    fn mysql_accepts_zero_length_char() {
+        assert_eq!(
+            DfType::from_sql_type(
+                &SqlType::Char(Some(0)),
+                Dialect::DEFAULT_MYSQL,
+                |_| None,
+                None
+            )
+            .unwrap(),
+            DfType::Char(
+                0,
+                Collation::unwrap_or_default(None, Dialect::DEFAULT_MYSQL)
+            )
+        );
+    }
+
+    #[test]
+    fn postgres_accepts_positive_char_length_and_bare_varchar() {
+        let pg = Dialect::DEFAULT_POSTGRESQL;
+        let char1 = DfType::from_sql_type(&SqlType::Char(Some(1)), pg, |_| None, None).unwrap();
+        assert_eq!(
+            char1,
+            DfType::Char(1, Collation::unwrap_or_default(None, pg))
+        );
+        let bare = DfType::from_sql_type(&SqlType::VarChar(None), pg, |_| None, None).unwrap();
+        assert_eq!(bare, DfType::Text(Collation::unwrap_or_default(None, pg)));
     }
 }

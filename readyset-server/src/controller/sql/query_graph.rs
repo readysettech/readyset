@@ -896,7 +896,7 @@ fn extract_having_aggregates(
     }
 
     impl<'ast> VisitorMut<'ast> for AggregateFinder {
-        type Error = std::convert::Infallible;
+        type Error = !;
 
         fn visit_expr(&mut self, expr: &'ast mut Expr) -> Result<(), Self::Error> {
             if matches!(expr, Expr::Call(fun) if is_aggregate(fun)) {
@@ -932,7 +932,7 @@ fn extract_having_aggregates(
         dialect,
     };
     for pred in having_predicates.iter_mut() {
-        let _ = af.visit_expr(pred);
+        af.visit_expr(pred);
     }
     aggregates.extend(af.result);
 
@@ -1009,7 +1009,7 @@ fn replace_aggregate_defaults(expr: &mut Expr) {
     struct Visitor;
 
     impl<'ast> VisitorMut<'ast> for Visitor {
-        type Error = std::convert::Infallible;
+        type Error = !;
 
         fn visit_expr(&mut self, expr: &'ast mut Expr) -> Result<(), Self::Error> {
             match expr {
@@ -1028,7 +1028,7 @@ fn replace_aggregate_defaults(expr: &mut Expr) {
         }
     }
 
-    let Ok(()) = Visitor.visit_expr(expr);
+    Visitor.visit_expr(expr);
 }
 
 /// Replace aggregate function calls with their empty-input default values (COUNT gets 0, all
@@ -1388,6 +1388,16 @@ pub fn to_query_graph(stmt: SelectStatement, dialect: Dialect) -> ReadySetResult
                     unsupported!("more than 2 tables mentioned in join condition!");
                 };
 
+                if let Some(missing) = [&left_table, &right_table]
+                    .into_iter()
+                    .find(|t| !relations.contains_key(*t))
+                {
+                    invalid_query!(
+                        "Table {} in join condition is not in the query",
+                        missing.display_unquoted()
+                    );
+                }
+
                 for pred in join_preds.iter_mut() {
                     // the condition tree might specify tables in opposite order to
                     // their join order in the query; if so, flip them
@@ -1407,27 +1417,18 @@ pub fn to_query_graph(stmt: SelectStatement, dialect: Dialect) -> ReadySetResult
 
                 (join_preds, extra_preds)
             }
-            JoinConstraint::Using(cols) => {
-                invariant_eq!(cols.len(), 1);
-                #[allow(clippy::unwrap_used)] // cols.len() == 1
-                let col = cols.first().unwrap();
-
-                left_table = prev_table.clone();
-                right_table = rhs_relation;
-
-                (
-                    vec![JoinPredicate {
-                        left: Column {
-                            table: Some(left_table.clone()),
-                            name: col.name.clone(),
-                        },
-                        right: Column {
-                            table: Some(right_table.clone()),
-                            name: col.name.clone(),
-                        },
-                    }],
-                    vec![],
-                )
+            JoinConstraint::Using(_) => {
+                // `expand_join_on_using` desugars `USING` into `ON`, and only the adapter
+                // pipeline runs it, so a statement arriving by the server path still carries
+                // the `USING` as written.  Declined rather than lowered: `USING` coalesces the
+                // joined column into one, and nothing on this path does that, so an unmatched
+                // left-join row would carry the right relation's NULL where the left value
+                // belongs.  Declined rather than `internal!`ed because the server path can
+                // legitimately see this -- it is a shape we do not handle, not a broken
+                // invariant.
+                unsupported!(
+                    "JOIN ... USING cannot be lowered directly; write the join condition as ON"
+                );
             }
             JoinConstraint::Empty => {
                 left_table = prev_table.clone();
@@ -1626,7 +1627,8 @@ pub fn to_query_graph(stmt: SelectStatement, dialect: Dialect) -> ReadySetResult
                             to: SqlIdentifier,
                         }
                         impl<'ast> VisitorMut<'ast> for RenameColumn {
-                            type Error = std::convert::Infallible;
+                            type Error = !;
+
                             fn visit_column(
                                 &mut self,
                                 column: &'ast mut Column,
@@ -1654,8 +1656,7 @@ pub fn to_query_graph(stmt: SelectStatement, dialect: Dialect) -> ReadySetResult
                                         from: new_name,
                                         to: canonical,
                                     };
-                                    // Infallible — unwrap is safe.
-                                    let _ = renamer.visit_expr(expr);
+                                    renamer.visit_expr(expr);
                                 }
                             }
                         };
@@ -2292,6 +2293,35 @@ mod tests {
         )
         .unwrap();
         to_query_graph(query, readyset_data::Dialect::DEFAULT_MYSQL).unwrap_err();
+    }
+
+    #[test]
+    fn join_condition_table_not_in_query() {
+        for sql in [
+            "SELECT COUNT(*) FROM t1 LEFT JOIN t2 ON t2.id = no_table.id",
+            "SELECT COUNT(*) FROM t1 JOIN t2 ON no_table.a = no_table.b",
+        ] {
+            let err = query_graph_postgres(sql).unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains("no_table in join condition is not in the query"),
+                "{sql}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn join_using_is_declined() {
+        // Lowering `USING` here would answer it with the projection of the equivalent `ON`,
+        // so the server path declines it rather than desugaring it itself.
+        let query = parse_select(
+            Dialect::MySQL,
+            "SELECT t1.x, t2.y FROM t1 JOIN t2 USING (x);",
+        )
+        .unwrap();
+        let err = to_query_graph(query, readyset_data::Dialect::DEFAULT_MYSQL)
+            .expect_err("JOIN ... USING must be declined on the server path");
+        assert!(err.is_unsupported(), "got {err:?}");
     }
 
     #[test]

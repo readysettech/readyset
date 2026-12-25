@@ -19,8 +19,8 @@ use readyset_client_metrics::{
 };
 use readyset_errors::{ReadySetError, internal_err, invalid_query_err, unsupported};
 use readyset_sql::ast::{
-    CacheType, DeallocateStatement, DiscardObject, ReadysetHintDirective, SetStatement,
-    ShowStatement, SqlQuery, StatementIdentifier, TrxCachePolicy, UseStatement,
+    CacheType, DeallocateStatement, DiscardObject, ReadysetHintDirective, ShowStatement, SqlQuery,
+    StatementIdentifier, TrxCachePolicy, UseStatement,
 };
 use readyset_sql_passes::adapter_rewrites::{self, DfQueryParameters, QueryParameters};
 use readyset_telemetry_reporter::{TelemetryBuilder, TelemetryEvent};
@@ -84,7 +84,10 @@ where
                 )
                 .await
             }
-            ShouldTrySelect::No { error } => {
+            ShouldTrySelect::No { error, skip_reason } => {
+                if skip_reason.is_some() {
+                    state.pending_proxy_reason = skip_reason;
+                }
                 if connectors.upstream.is_none() {
                     Err(error
                         .unwrap_or(ReadySetError::InvalidUpstreamDatabase)
@@ -143,6 +146,15 @@ where
                     &status.execution_info.unwrap().last_transition_time,
                 );
             }
+            return Self::query_fallback(connectors.upstream.as_mut(), original_query, event, None)
+                .await;
+        }
+        let query_id = || QueryId::from(&view_request).to_string();
+        if let Some(reason) = (state.write_tracker)
+            .wait_for_read_fence(state.write_acks.get(), query_id)
+            .await
+        {
+            state.pending_proxy_reason = Some(reason);
             return Self::query_fallback(connectors.upstream.as_mut(), original_query, event, None)
                 .await;
         }
@@ -330,24 +342,17 @@ where
                             }
                             UpstreamSetRewrite::Skip => None,
                         };
-                        // Mirror session state only if the upstream accepted the statement.
-                        pending_set_state.apply(&mut connectors.noria);
-                        if let Some(session) = connectors.session.as_ref() {
-                            match &set {
-                                SetStatement::SessionAuthorization(auth) => {
-                                    Self::mirror_session_authorization(
-                                        session,
-                                        state.policy_registry.as_ref(),
-                                        auth,
-                                    );
-                                }
-                                _ => Self::mirror_set_role(
-                                    session,
-                                    state.policy_registry.as_ref(),
-                                    &set,
-                                ),
-                            }
-                        }
+                        Self::apply_set(
+                            pending_set_state,
+                            &mut connectors.noria,
+                            connectors.session.as_deref(),
+                            settings,
+                            state,
+                            &set,
+                        );
+                        state
+                            .transaction_settings
+                            .record::<Handler>(state.proxy_state, &set);
                         match result {
                             Some(result) => Ok(QueryResult::Upstream(result, None, None)),
                             None => Ok(QueryResult::Noria(noria_connector::QueryResult::Empty)),
@@ -356,6 +361,9 @@ where
                     SqlQuery::CompoundSelect(_)
                     | SqlQuery::Show(_)
                     | SqlQuery::Discard(_)
+                    | SqlQuery::ResetAll
+                    | SqlQuery::Savepoint(_)
+                    | SqlQuery::ReleaseSavepoint(_)
                     | SqlQuery::Comment(_) => {
                         event.sql_type = SqlQueryType::Other;
                         upstream
@@ -369,6 +377,7 @@ where
                             Some(upstream),
                             &mut state.proxy_state,
                             &mut state.write_tracker,
+                            &mut state.transaction_settings,
                             &query,
                             raw_query,
                         )
@@ -422,16 +431,26 @@ where
                     // messages are dropped - we do not support transactions in noria standalone.
                     // We return an empty result set instead of an error to support test
                     // applications.
-                    SqlQuery::Set(_) => {
-                        pending_set_state.apply(&mut connectors.noria);
+                    SqlQuery::Set(set) => {
+                        Self::apply_set(
+                            pending_set_state,
+                            &mut connectors.noria,
+                            connectors.session.as_deref(),
+                            settings,
+                            state,
+                            set,
+                        );
                         Ok(noria_connector::QueryResult::Empty)
                     }
                     SqlQuery::StartTransaction(_)
                     | SqlQuery::Commit(_)
                     | SqlQuery::Rollback(_)
+                    | SqlQuery::Savepoint(_)
+                    | SqlQuery::ReleaseSavepoint(_)
                     | SqlQuery::Use(_)
                     | SqlQuery::Comment(_)
-                    | SqlQuery::Discard(_) => Ok(noria_connector::QueryResult::Empty),
+                    | SqlQuery::Discard(_)
+                    | SqlQuery::ResetAll => Ok(noria_connector::QueryResult::Empty),
                     q => {
                         error!(query = ?q, "unsupported query");
                         unsupported!("query type unsupported: {q:?}");
@@ -508,34 +527,20 @@ where
             convert_or_parse_query(settings, deep_ast, query)
         };
 
-        // Mirror full-session resets into the SessionContext before the query
-        // runs. `DISCARD ALL` / `RESET ALL` fully reset run-time state. A `SET
-        // [LOCAL] SESSION AUTHORIZATION` identity change is mirrored separately,
-        // *after* upstream accepts it (see `query_adhoc_non_select`), so a
-        // rejected statement cannot leave the mirror pointing at an identity
-        // upstream never adopted.
-        if let Some(session) = connectors.session.as_ref() {
-            match &parsed {
-                Ok(SqlQuery::Discard(d)) if d.object_type == DiscardObject::All => {
-                    session.discard_all()
-                }
-                _ => {}
+        // `DISCARD ALL` / `RESET ALL` reset the SessionContext only after upstream accepts them.
+        // Upstream rejects `DISCARD ALL` inside a transaction.
+        let discard_all_session = match &parsed {
+            Ok(SqlQuery::Discard(d)) if d.object_type == DiscardObject::All => {
+                connectors.session.clone()
             }
-        }
-
-        // Mirror a simple-protocol `set_config(...)` batch into the session.
-        // The extended protocol recognizes it at prepare and applies it at
-        // execute with the bound parameters; the simple path carries no bound
-        // params, so the literal-valued form is recognized and applied here
-        // (an empty parameter vector resolves the literal sources, and any
-        // stray `$N` source resolves to nothing and fails the batch closed).
-        if let Some(session) = connectors.session.as_ref()
-            && let Some(registry) = state.policy_registry.as_ref()
-            && let Ok(q) = &parsed
-            && let Some(template) = session_mutation::recognize(q)
-        {
-            session_mutation::apply(&template, &[], session, registry);
-        }
+            _ => None,
+        };
+        let reset_all_session = match &parsed {
+            Ok(SqlQuery::ResetAll) => connectors.session.clone(),
+            _ => None,
+        };
+        let resets_settings = matches!(&parsed, Ok(SqlQuery::ResetAll))
+            || matches!(&parsed, Ok(SqlQuery::Discard(d)) if d.object_type == DiscardObject::All);
 
         if let Some(result) = Self::check_readyset_schema_routing(settings, state, &parsed)? {
             return Ok(result);
@@ -559,10 +564,31 @@ where
             Err(_) if state.proxy_state.in_transaction_or_implicit() => {
                 state.write_tracker.mark_write()
             }
+            // Outside a transaction too, a statement Readyset cannot parse may be a write.
+            Err(_) => state.write_tracker.mark_possible_write(),
             _ => {}
         }
 
-        match parsed {
+        // A simple-protocol `set_config(...)` batch goes upstream and updates the SessionContext
+        // once upstream accepts it. The simple path has no bound parameters, so an empty parameter
+        // vector resolves the literal sources, and a stray `$N` source resolves to nothing and
+        // fails the batch closed.
+        if let (Some(session), Some(registry), Ok(q)) =
+            (&connectors.session, &state.policy_registry, &parsed)
+            && let Some(template) = session_mutation::recognize(q)
+        {
+            let result =
+                Self::query_fallback(connectors.upstream.as_mut(), query, event, None).await;
+            if result.is_ok() {
+                session_mutation::apply(&template, &[], session, registry);
+                state
+                    .transaction_settings
+                    .record_set_config(state.proxy_state, &template);
+            }
+            return result;
+        }
+
+        let result = match parsed {
             // Parse error, but no fallback exists
             Err(e) if !connectors.has_fallback() => {
                 event.set_noria_error(&e);
@@ -643,26 +669,9 @@ where
                     .map(Into::into)
                     .map_err(Into::into)
             }
-            // SET autocommit=1 needs to be handled explicitly or it will end up getting proxied in
-            // most cases.
-            Ok(SqlQuery::Set(s))
-                if Handler::handle_set_statement(&s).set_autocommit == Some(true) =>
-            {
-                Self::query_adhoc_non_select(
-                    connectors,
-                    settings,
-                    state,
-                    query,
-                    event,
-                    SqlQuery::Set(s),
-                )
-                .await
-            }
-            // SET [LOCAL] SESSION AUTHORIZATION must reach `query_adhoc_non_select`
-            // even inside a transaction (where the proxy path would otherwise
-            // forward it without mirroring), so the identity is mirrored into the
-            // session after upstream accepts it.
-            Ok(SqlQuery::Set(s @ SetStatement::SessionAuthorization(_))) => {
+            // A SET is checked and applied to Readyset's copy of the session state in every proxy
+            // state, including inside a transaction.
+            Ok(SqlQuery::Set(s)) => {
                 Self::query_adhoc_non_select(
                     connectors,
                     settings,
@@ -681,9 +690,11 @@ where
                     if let SqlQuery::Select(stmt) = parsed_query {
                         event.sql_type = SqlQueryType::Read;
                         event.query = Some(Arc::new(parsed_query.clone()));
+                        event.catalog = connectors.noria.upstream_database().cloned();
                         event.query_id = Some(QueryId::from_select(
                             stmt,
                             connectors.noria.schema_search_path(),
+                            connectors.noria.upstream_database(),
                         ));
                     }
 
@@ -705,8 +716,7 @@ where
                         .await;
                 }
 
-                let rewrite_context =
-                    Self::rewrite_context(connectors, settings, state, None).await?;
+                let rewrite_context = Self::rewrite_context(connectors, state, None).await?;
                 let params = match adapter_rewrites::rewrite_equivalent_deep(
                     &mut stmt,
                     connectors.noria.rewrite_params(),
@@ -733,10 +743,12 @@ where
                 }
 
                 let view_request =
-                    ViewCreateRequest::new(stmt, connectors.noria.schema_search_path().to_owned());
+                    ViewCreateRequest::new(stmt, connectors.noria.schema_search_path().to_owned())
+                        .with_catalog(connectors.noria.upstream_database().cloned());
 
                 if let Some(QueryLogMode::Verbose) = state.query_log_mode {
                     event.query = Some(Arc::new(SqlQuery::Select(view_request.statement.clone())));
+                    event.catalog.clone_from(&view_request.catalog);
                 }
                 event.query_id = event.query_id.or(Some(QueryId::from(&view_request)));
 
@@ -754,10 +766,31 @@ where
                 .await
             }
             Ok(SqlQuery::Deallocate(stmt)) => Ok(Self::handle_deallocate_statement(stmt)),
-            Ok(_) if state.proxy_state.should_proxy() => {
-                Self::query_fallback(connectors.upstream.as_mut(), query, event, None).await
+            Ok(parsed_query) if state.proxy_state.should_proxy() => {
+                let result =
+                    Self::query_fallback(connectors.upstream.as_mut(), query, event, None).await;
+                // `ProxyAlways` stays as it is across a transaction, so the write tracker is
+                // what learns that one started.
+                if result.is_ok()
+                    && state.proxy_state.is_proxy_always()
+                    && matches!(parsed_query, SqlQuery::StartTransaction(_))
+                {
+                    state.write_tracker.on_start_transaction();
+                }
+                result
             }
             Ok(parsed_query) => {
+                // The upstream resolves the tables of `DROP TABLE` in the session's catalog.
+                let dropped_tables: Vec<_> = match &parsed_query {
+                    SqlQuery::DropTable(drop_stmt) => {
+                        let catalog = connectors.noria.upstream_database();
+                        let tables = drop_stmt.tables.iter().cloned();
+                        tables
+                            .map(|table| table.with_catalog(catalog.cloned()))
+                            .collect()
+                    }
+                    _ => Vec::new(),
+                };
                 let result = Self::query_adhoc_non_select(
                     connectors,
                     settings,
@@ -768,16 +801,34 @@ where
                 )
                 .await;
 
-                if let SqlQuery::DropTable(drop_stmt) = &parsed_query
-                    && result.is_ok()
-                {
+                if result.is_ok() {
                     state
                         .query_status_cache
-                        .invalidate_queries_referencing_tables(&drop_stmt.tables);
+                        .invalidate_queries_referencing_tables(&dropped_tables);
                 }
                 result
             }
+        };
+
+        if result.is_ok()
+            && let Some(session) = discard_all_session
+        {
+            session.discard_all();
         }
+        if result.is_ok()
+            && let Some(session) = reset_all_session
+        {
+            state
+                .transaction_settings
+                .record_reset_all(state.proxy_state, &session);
+            session.reset_all();
+        }
+        if result.is_ok() && resets_settings {
+            state
+                .transaction_settings
+                .record_reset::<Handler>(state.proxy_state);
+        }
+        result
     }
 
     /// Executes `query` using the reader/writer belonging to the calling `Backend` struct.
@@ -786,6 +837,9 @@ where
         query: &'a str,
     ) -> Result<(QueryResult<'a, DB>, ProxyState), DB::Error> {
         Self::check_routing(&self.connectors, &mut self.state).await?;
+        Self::reread_settings(&mut self.connectors, &self.settings, &mut self.state).await;
+        let wait_on_write = Self::statement_wait_on_write(&mut self.state);
+        Self::track_committed_writes(&mut self.connectors, wait_on_write).await;
 
         let mut query_shallow = None;
         let mut event = QueryExecutionEvent::new(EventType::Query);
@@ -820,6 +874,7 @@ where
             self.settings.dialect,
         );
 
+        Self::hold_committed_write(&mut self.state, wait_on_write, &result).await;
         result.map(|r| (r, self.state.proxy_state))
     }
 }

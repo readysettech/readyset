@@ -11,7 +11,7 @@ use ps::{PsqlValue, TransferFormat};
 use psql_srv as ps;
 use readyset_adapter::backend as cl;
 use readyset_adapter_types::{DeallocateId, PreparedStatementType};
-use readyset_data::{DfValue, format_box, format_path, format_point};
+use readyset_data::{DfValue, format_box, format_interval, format_path, format_point};
 use readyset_util::redacted::RedactedString;
 use thiserror::Error;
 use tokio_postgres::SimpleQueryMessage;
@@ -150,11 +150,12 @@ impl ps::PsqlBackend for Backend {
     }
 
     async fn on_init(&mut self, database: &str) -> Result<ps::CredentialsNeeded, ps::Error> {
-        // The readyset schema is selectable as the session's database; any other name keeps
-        // binding the session to the upstream URL's database, except on admin sessions, where
-        // `set_database` rejects it.
+        // The readyset schema is selectable as the session's database, and admin sessions reject
+        // any other. Other sessions connect to the named database on the upstream.
         if self.inner.readyset_schema_name() == Some(database) || self.inner.is_admin() {
             self.inner.set_database(database).await?;
+        } else {
+            self.inner.set_upstream_database(database).await?;
         }
         if self.does_require_authentication() {
             match self.authentication_method {
@@ -167,6 +168,7 @@ impl ps::PsqlBackend for Backend {
     }
 
     async fn on_query(&mut self, query: &str) -> Result<ps::QueryResponse<Resultset>, ps::Error> {
+        self.inner.log_statement(format_args!("Query: {query}"));
         self.query(query).await?.try_into()
     }
 
@@ -182,6 +184,7 @@ impl ps::PsqlBackend for Backend {
         parameter_data_types: &[Type],
         statement_type: PreparedStatementType,
     ) -> Result<ps::PrepareResponse, ps::Error> {
+        self.inner.log_statement(format_args!("Prepare: {query}"));
         self.prepare(query, parameter_data_types, statement_type)
             .await?
             .try_into_ps()
@@ -197,6 +200,7 @@ impl ps::PsqlBackend for Backend {
             .iter()
             .map(|p| ParamRef(p).try_into())
             .collect::<Result<Vec<DfValue>, ps::Error>>()?;
+        self.inner.log_execute(statement_id, &params);
         self.execute(statement_id, &params, result_transfer_formats)
             .await?
             .try_into()
@@ -209,6 +213,10 @@ impl ps::PsqlBackend for Backend {
 
     fn in_transaction(&self) -> bool {
         self.inner.in_transaction()
+    }
+
+    fn connection_id(&self) -> u64 {
+        self.inner.connection_id()
     }
 
     /// Loads any extended types from the upstream postgres, returning a map of Oid to typelen
@@ -258,7 +266,8 @@ impl TryFrom<ParamRef<'_>> for DfValue {
             PsqlValue::BpChar(v)
             | PsqlValue::VarChar(v)
             | PsqlValue::Name(v)
-            | PsqlValue::Text(v) => Ok(v.as_str().into()),
+            | PsqlValue::Text(v)
+            | PsqlValue::TsVector(v) => Ok(v.as_str().into()),
             PsqlValue::Char(v) => Ok((*v).into()),
             PsqlValue::Int(v) => Ok((*v).into()),
             PsqlValue::BigInt(v) => Ok((*v).into()),
@@ -284,6 +293,7 @@ impl TryFrom<ParamRef<'_>> for DfValue {
             PsqlValue::Point(point) => Ok(DfValue::from(format_point(*point))),
             PsqlValue::Box(rect) => Ok(DfValue::from(format_box(*rect))),
             PsqlValue::Path(path) => Ok(DfValue::from(format_path(path))),
+            PsqlValue::Interval(interval) => Ok(DfValue::from(format_interval(interval))),
             PsqlValue::Array(arr, _) => Ok(DfValue::from(arr.clone())),
             // Records are only ever built on the way out to a client; the decoder resolves an
             // inbound `record` parameter to a passthrough instead.

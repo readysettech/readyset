@@ -30,7 +30,7 @@ fn create_event(
             _ => panic!("Error parsing query"),
         };
         let query_id = if with_query_id {
-            Some(QueryId::from_select(&query, &schema_search_path))
+            Some(QueryId::from_select(&query, &schema_search_path, None))
         } else {
             None
         };
@@ -55,6 +55,7 @@ fn create_event(
         event: EventType::Query,
         sql_type: SqlQueryType::Read,
         query,
+        catalog: None,
         query_id,
         parse_duration: if with_parse_duration {
             Some(Duration::from_millis(100))
@@ -85,6 +86,7 @@ fn event_logging_bench(c: &mut Criterion, mode: QueryLogMode, rt: &tokio::runtim
         DIALECT,
         search_path,
         schema_catalog,
+        None,
     );
 
     let test_cases = vec![

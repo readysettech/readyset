@@ -18,9 +18,9 @@ const PARALLEL_ROW_CREATION_THRESHOLD: usize = 100;
 use crate::keyed_state::KeyedState;
 use crate::single_state::SingleState;
 use crate::{
-    AllRecords, EvictBytesResult, EvictKeysResult, EvictRandomResult, IndexBuildStatus,
-    LookupResult, PersistencePoint, PointKey, RangeKey, RangeLookupResult, RecordResult, Row, Rows,
-    State,
+    panic_missing_index, AllRecords, EvictBytesResult, EvictKeysResult, EvictRandomResult,
+    IndexBuildStatus, LookupResult, PersistencePoint, PointKey, RangeKey, RangeLookupResult,
+    RecordResult, Row, Rows, State,
 };
 
 #[derive(Default)]
@@ -250,19 +250,23 @@ impl State for MemoryState {
     fn mark_hole(&mut self, key: &KeyComparison, tag: Tag) {
         debug_assert!(!self.state.is_empty(), "filling uninitialized index");
         let index = self.by_tag[&tag];
-        let freed_bytes = self.state[index].mark_hole(key);
-        self.mem_size = self
-            .mem_size
-            .saturating_sub(freed_bytes + base_row_bytes_from_comparison(key));
+        // Every copy of a removed row leaves the weak indices too, unless another strict index
+        // still holds it.
+        let (key_was_present, rows) = self.state[index].mark_hole(key);
+        let mut freed_bytes = 0;
+        for (row, count) in rows {
+            for _ in 0..count {
+                freed_bytes += self.handle_evicted_row(&row, index);
+            }
+        }
+        if key_was_present {
+            freed_bytes += base_row_bytes_from_comparison(key);
+        }
+        self.release_evicted_bytes(freed_bytes, "mark_hole");
     }
 
     fn lookup<'a>(&'a self, columns: &[usize], key: &PointKey) -> LookupResult<'a> {
-        debug_assert!(!self.state.is_empty(), "lookup on uninitialized index");
-        let index = self
-            .state_for(columns, IndexType::HashMap)
-            .or_else(|| self.state_for(columns, IndexType::BTreeMap))
-            .expect("lookup on non-indexed column set");
-        let ret = self.state[index].lookup(key);
+        let ret = self.lookup_in_index(columns, key);
         if ret.is_some() {
             return ret;
         }
@@ -315,7 +319,7 @@ impl State for MemoryState {
         );
         let index = self
             .state_for(columns, IndexType::BTreeMap)
-            .expect("lookup on non-indexed column set");
+            .unwrap_or_else(|| panic_missing_index(columns));
         self.state[index].lookup_range(key)
     }
 
@@ -357,7 +361,7 @@ impl State for MemoryState {
             return None;
         }
 
-        self.mem_size = self.mem_size.saturating_sub(bytes_freed);
+        self.release_evicted_bytes(bytes_freed, "evict_bytes");
         Some(EvictBytesResult {
             index: self.state[state_index].index(),
             keys_evicted,
@@ -371,24 +375,22 @@ impl State for MemoryState {
         // this can happen if an upstream domain issues an eviction for a replay path that we have
         // been told about, but that has not yet been finalized.
         self.by_tag.get(&tag).cloned().map(move |state_index| {
-            let (key_was_present, rows_evicted) = self.state[state_index].evict_keys(keys);
             let mut bytes_freed = 0;
-
-            rows_evicted
-                .iter()
-                .for_each(|row| bytes_freed += self.handle_evicted_row(row, state_index));
-
-            let key_bytes = keys
-                .iter()
-                .map(base_row_bytes_from_comparison)
-                .sum::<usize>();
-
-            // If we actually evicted a key, include this to the bytes freed.
-            // This will cause downstream nodes to propagate the eviction.
-            if key_was_present {
-                bytes_freed += key_bytes;
+            for key in keys {
+                let (key_was_present, rows_evicted) =
+                    self.state[state_index].evict_keys(std::slice::from_ref(key));
+                rows_evicted
+                    .iter()
+                    .for_each(|row| bytes_freed += self.handle_evicted_row(row, state_index));
+                // A present point key frees the bytes `mark_filled` charged for it (ranges and
+                // point keys inside a range fill were charged nothing). A nonzero result makes
+                // downstream nodes propagate the eviction.
+                if key_was_present {
+                    bytes_freed += base_row_bytes_from_comparison(key);
+                }
             }
-            self.mem_size = self.mem_size.saturating_sub(bytes_freed);
+
+            self.release_evicted_bytes(bytes_freed, "evict_keys");
 
             EvictKeysResult {
                 index: self.state[state_index].index(),
@@ -410,9 +412,9 @@ impl State for MemoryState {
                     let mut bytes_freed = 0;
                     rows.iter()
                         .for_each(|row| bytes_freed += self.handle_evicted_row(row, state_index));
-                    let key_bytes = key.deep_size_of();
+                    let key_bytes = base_row_bytes(&key);
                     bytes_freed += key_bytes;
-                    self.mem_size = self.mem_size.saturating_sub(bytes_freed);
+                    self.release_evicted_bytes(bytes_freed, "evict_random");
 
                     EvictRandomResult {
                         index: self.state[state_index].index(),
@@ -476,6 +478,21 @@ impl State for MemoryState {
 }
 
 impl MemoryState {
+    /// Looks `key` up in the index on `columns` alone, so a hole there is a miss even where an
+    /// index on a subset of `columns` holds the key's rows.
+    pub(crate) fn lookup_in_index<'a>(
+        &'a self,
+        columns: &[usize],
+        key: &PointKey,
+    ) -> LookupResult<'a> {
+        debug_assert!(!self.state.is_empty(), "lookup on uninitialized index");
+        let index = self
+            .state_for(columns, IndexType::HashMap)
+            .or_else(|| self.state_for(columns, IndexType::BTreeMap))
+            .unwrap_or_else(|| panic_missing_index(columns));
+        self.state[index].lookup(key)
+    }
+
     /// Returns the index in `self.state` of the index keyed on `cols` and with the given
     /// `index_type`, or None if no such index exists.
     fn state_for(&self, cols: &[usize], index_type: IndexType) -> Option<usize> {
@@ -565,6 +582,32 @@ impl MemoryState {
 
     /// Removes a `Row` that was evicted from `self::state` from `self::weak_indices`, and returns
     /// the number of bytes freed if the last reference to the `Row` was dropped.
+    /// Subtracts the bytes an eviction freed from the recorded size. Range fills charge no key
+    /// bytes, so the recorded size bounds the bytes freed only when every index is a hash map.
+    fn release_evicted_bytes(&mut self, bytes_freed: usize, site: &str) {
+        if self
+            .state
+            .iter()
+            .all(|s| s.index_type() == IndexType::HashMap)
+        {
+            let within = bytes_freed <= self.mem_size;
+            antithesis_sdk::assert_always!(
+                within,
+                "an eviction frees no more bytes than the partial state recorded",
+                &if within {
+                    serde_json::Value::Null
+                } else {
+                    serde_json::json!({
+                        "site": site,
+                        "bytes_freed": bytes_freed,
+                        "recorded_size": self.mem_size,
+                    })
+                }
+            );
+        }
+        self.mem_size = self.mem_size.saturating_sub(bytes_freed);
+    }
+
     fn handle_evicted_row(&mut self, row: &Row, evicted_index: usize) -> usize {
         if !self.weak_indices.is_empty() {
             // Mirror of the insert_row dedup logic: only remove the row from weak
@@ -1170,6 +1213,73 @@ mod tests {
             );
         }
 
+        /// An evicted key whose rows repeat leaves no copy of them in the weak index, so filling
+        /// the key again holds each copy once. The key is evicted as a point and as a range.
+        #[test]
+        fn evict_keys_takes_every_copy_out_of_the_weak_index() {
+            let mut state = MemoryState::default();
+            state.add_index(Index::btree_map(vec![0]), Some(vec![Tag::new(0)]));
+            state.add_weak_index(Index::hash_map(vec![1]));
+            let key = KeyComparison::Equal(vec1![1.into()]);
+            let range = KeyComparison::Range((
+                Bound::Included(vec1![1.into()]),
+                Bound::Included(vec1![1.into()]),
+            ));
+            let row: Vec<DfValue> = vec![1.into(), "A".into()];
+            let weak_rows = |state: &MemoryState| -> Vec<Vec<DfValue>> {
+                state
+                    .lookup_weak(&[1], &PointKey::Single(DfValue::from("A")))
+                    .map(|rows| rows.into_iter().map(|row| row.to_vec()).collect())
+                    .unwrap_or_default()
+            };
+            for evicted in [&key, &range, &key] {
+                state.mark_filled(key.clone(), Tag::new(0));
+                let mut records: Records = vec![(row.clone(), true), (row.clone(), true)].into();
+                state
+                    .process_records(&mut records, Some(Tag::new(0)), None)
+                    .unwrap();
+                assert_eq!(weak_rows(&state), vec![row.clone(), row.clone()]);
+
+                state.evict_keys(Tag::new(0), std::slice::from_ref(evicted));
+                assert_eq!(weak_rows(&state), Vec::<Vec<DfValue>>::new(), "{evicted:?}");
+            }
+        }
+
+        /// A key marked a hole again leaves no copy of its rows in the weak index, except a row
+        /// another strict index still holds.
+        #[test]
+        fn mark_hole_takes_every_copy_out_of_the_weak_index() {
+            let mut state = MemoryState::default();
+            state.add_index(Index::hash_map(vec![0]), Some(vec![Tag::new(0)]));
+            state.add_index(Index::hash_map(vec![1]), Some(vec![Tag::new(1)]));
+            state.add_weak_index(Index::hash_map(vec![0]));
+            let x = KeyComparison::Equal(vec1![DfValue::from("x")]);
+            state.mark_filled(KeyComparison::Equal(vec1![2.into()]), Tag::new(0));
+            state.mark_filled(x.clone(), Tag::new(1));
+            let weak_rows = |state: &MemoryState, k: i32| -> Vec<Vec<DfValue>> {
+                state
+                    .lookup_weak(&[0], &PointKey::Single(k.into()))
+                    .map(|rows| rows.into_iter().map(|row| row.to_vec()).collect())
+                    .unwrap_or_default()
+            };
+            let only_x: Vec<DfValue> = vec![1.into(), "x".into()];
+            let also_2: Vec<DfValue> = vec![2.into(), "x".into()];
+            let mut records: Records = vec![
+                (only_x.clone(), true),
+                (only_x.clone(), true),
+                (also_2.clone(), true),
+            ]
+            .into();
+            state.process_records(&mut records, None, None).unwrap();
+            assert_eq!(weak_rows(&state, 1), vec![only_x.clone(), only_x]);
+
+            state.mark_hole(&x, Tag::new(1));
+            let at_x = state.lookup(&[1], &PointKey::Single("x".into()));
+            assert!(matches!(at_x, LookupResult::Missing));
+            assert_eq!(weak_rows(&state, 1), Vec::<Vec<DfValue>>::new());
+            assert_eq!(weak_rows(&state, 2), vec![also_2]);
+        }
+
         /// Regression test for REA-3336: when multiple strict indexes have overlapping rows and
         /// distinct rows that share the same weak index key, the weak index must contain all
         /// unique rows without duplicates.
@@ -1372,6 +1482,8 @@ mod tests {
             InsertRow(TestRow),
             DeleteRow(TestRow),
             ReplayKey(Tag, Vec<u8>),
+            EvictKey(Tag, Vec<u8>),
+            MarkHole(Tag, Vec<u8>),
             CreateStrictIndex(Vec<usize>, Tag),
             CreateWeakIndex(Vec<usize>),
         }
@@ -1407,6 +1519,22 @@ mod tests {
                               tag in Just(tag))
                              -> Operation {
                 Operation::ReplayKey(tag, key)
+            }
+        }
+
+        prop_compose! {
+            fn gen_evict_key(filled: Vec<(Tag, Vec<u8>)>)
+                            ((tag, key) in sample::select(filled))
+                            -> Operation {
+                Operation::EvictKey(tag, key)
+            }
+        }
+
+        prop_compose! {
+            fn gen_mark_hole(filled: Vec<(Tag, Vec<u8>)>)
+                            ((tag, key) in sample::select(filled))
+                            -> Operation {
+                Operation::MarkHole(tag, key)
             }
         }
 
@@ -1469,6 +1597,22 @@ mod tests {
                     ops.push(replay_key_strat);
                 }
 
+                let filled: Vec<(Tag, Vec<u8>)> = self
+                    .strict_indexes
+                    .iter()
+                    .flat_map(|(tag, index)| {
+                        self.filled_holes
+                            .get(index)
+                            .into_iter()
+                            .flatten()
+                            .map(move |key| (*tag, key.clone()))
+                    })
+                    .collect();
+                if !filled.is_empty() {
+                    ops.push(gen_evict_key(filled.clone()).boxed());
+                    ops.push(gen_mark_hole(filled).boxed());
+                }
+
                 ops
             }
 
@@ -1489,6 +1633,13 @@ mod tests {
                         })
                     }
                     Operation::DeleteRow(row) => self.rows.contains(row),
+                    Operation::EvictKey(tag, key) | Operation::MarkHole(tag, key) => {
+                        self.strict_indexes.get(tag).is_some_and(|index| {
+                            self.filled_holes
+                                .get(index)
+                                .is_some_and(|filled| filled.contains(key))
+                        })
+                    }
                 }
             }
 
@@ -1507,6 +1658,12 @@ mod tests {
                             .entry(index)
                             .or_default()
                             .push(key.clone());
+                    }
+                    Operation::EvictKey(tag, key) | Operation::MarkHole(tag, key) => {
+                        let index = &self.strict_indexes[tag];
+                        if let Some(filled) = self.filled_holes.get_mut(index) {
+                            filled.retain(|k| k != key);
+                        }
                     }
                     Operation::CreateStrictIndex(columns, tag) => {
                         self.strict_indexes.insert(*tag, columns.clone());
@@ -1555,6 +1712,24 @@ mod tests {
 
                         ctxt.process_records(&mut records, Some(*tag), None)
                             .unwrap();
+                    }
+                    Operation::EvictKey(tag, key) => {
+                        let key_comparison = KeyComparison::Equal(
+                            Vec1::try_from_vec(
+                                key.iter().map(|v| DfValue::Int(*v as i64)).collect(),
+                            )
+                            .unwrap(),
+                        );
+                        ctxt.evict_keys(*tag, &[key_comparison]);
+                    }
+                    Operation::MarkHole(tag, key) => {
+                        let key_comparison = KeyComparison::Equal(
+                            Vec1::try_from_vec(
+                                key.iter().map(|v| DfValue::Int(*v as i64)).collect(),
+                            )
+                            .unwrap(),
+                        );
+                        ctxt.mark_hole(&key_comparison, *tag);
                     }
                     Operation::CreateStrictIndex(columns, tag) => {
                         let index = Index::new(IndexType::HashMap, columns.clone());
@@ -1656,5 +1831,48 @@ mod tests {
         let result = state.evict_keys(tag, &[KeyComparison::Equal(vec1![1.into()])]);
         assert!(result.is_some());
         assert!(result.unwrap().bytes_freed > 0);
+    }
+
+    #[test]
+    fn mark_hole_of_absent_key_keeps_size() {
+        let mut state = MemoryState::default();
+        let tag = Tag::new(1);
+        state.add_index(Index::hash_map(vec![0]), Some(vec![tag]));
+        state.mark_filled(KeyComparison::Equal(vec1![1.into()]), tag);
+        let size_before = state.deep_size_of();
+
+        state.mark_hole(&KeyComparison::Equal(vec1![2.into()]), tag);
+        assert_eq!(state.deep_size_of(), size_before);
+        state.mark_hole(&KeyComparison::Equal(vec1![1.into()]), tag);
+        assert_eq!(state.deep_size_of(), 0);
+    }
+
+    #[test]
+    fn evict_keys_charges_only_present_keys() {
+        let fill = |state: &mut MemoryState, tag: Tag, k: i64| {
+            state.mark_filled(KeyComparison::Equal(vec1![k.into()]), tag);
+            state.insert(vec![k.into(), (k * 100).into()], Some(tag));
+        };
+        let tag = Tag::new(1);
+        let mut state = MemoryState::default();
+        state.add_index(Index::hash_map(vec![0]), Some(vec![tag]));
+        fill(&mut state, tag, 1);
+        fill(&mut state, tag, 2);
+        let mut expected = MemoryState::default();
+        expected.add_index(Index::hash_map(vec![0]), Some(vec![tag]));
+        fill(&mut expected, tag, 2);
+
+        let size_before = state.deep_size_of();
+
+        let keys: Vec<_> = std::iter::once(1)
+            .chain(3..=100)
+            .map(|k: i64| KeyComparison::Equal(vec1![k.into()]))
+            .collect();
+        let bytes_freed = state
+            .evict_keys(tag, &keys)
+            .expect("tag is indexed")
+            .bytes_freed;
+        assert_eq!(bytes_freed, size_before - expected.deep_size_of());
+        assert_eq!(state.deep_size_of(), expected.deep_size_of());
     }
 }

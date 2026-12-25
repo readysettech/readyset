@@ -6,16 +6,16 @@
     clippy::unreachable
 )]
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::iter;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
-use database_utils::tls::ServerCertVerification;
 use database_utils::{UpstreamConfig, UpstreamFailure, UpstreamServer, UpstreamServers};
 use dataflow::DomainIndex;
-use failpoint_macros::failpoint;
+use failpoint_macros::{failpoint, set_failpoint};
 use futures::future::Fuse;
 use futures::{Future, FutureExt};
 use http::Method;
@@ -27,13 +27,16 @@ use readyset_client::query::QueryId;
 use readyset_client::recipe::changelist::Change;
 use readyset_client::recipe::{ChangeList, ExtendRecipeResult, ExtendRecipeSpec, MigrationStatus};
 use readyset_client::replay_path::ReplayPathInfo;
-use readyset_client::status::{CurrentStatus, ReadySetControllerStatus, ReplicationStatus};
+use readyset_client::status::{
+    CurrentStatus, ReadySetControllerStatus, ReplicationChannelStatus, ReplicationStatus,
+};
 use readyset_client::{GraphvizOptions, TableStatus, ViewCreateRequest, WorkerDescriptor};
 use readyset_errors::{internal_err, ReadySetError, ReadySetResult};
-use readyset_sql::ast::Relation;
+use readyset_sql::ast::{Relation, SqlIdentifier};
 use readyset_sql::Dialect;
 use readyset_sql_parsing::ParsingPreset;
 use readyset_telemetry_reporter::TelemetrySender;
+use readyset_tls::ServerCertVerification;
 #[cfg(feature = "failure_injection")]
 use readyset_util::failpoints;
 use readyset_util::futures::abort_on_panic;
@@ -43,15 +46,16 @@ use readyset_version::RELEASE_VERSION;
 use replication_offset::ReplicationOffset;
 use replicators::replication_lag_reporter::SharedLagStatus;
 use replicators::table_filter::TableFilter;
+use replicators::write_watermark::WriteWatermark;
 use replicators::{ControllerMessage, ReplicatorMessage};
 use reqwest::Url;
 use slotmap::{DefaultKey, Key, KeyData, SlotMap};
 use tokio::select;
-use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
-use tokio::sync::{watch, Mutex};
+use tokio::sync::mpsc::{self, UnboundedSender};
+use tokio::sync::{watch, Mutex, Semaphore};
 use tokio::task::JoinHandle;
 use tokio::time::sleep;
-use tracing::{debug, error, info, info_span, warn};
+use tracing::{debug, error, info, info_span, warn, Instrument};
 
 use crate::controller::events::EventsHandle;
 use crate::controller::state::{DfState, DfStateHandle};
@@ -67,6 +71,14 @@ const EXTEND_RECIPE_MAX_SYNC_TIME: Duration = Duration::from_secs(5);
 
 /// Timeout for logging slow `external_request` handling
 const SLOW_REQUEST_THRESHOLD: Duration = Duration::from_secs(1);
+
+/// Domain recovery gives up after this many failed attempts, which fails the controller.
+const MAX_DOMAIN_RECOVERY_ATTEMPTS: u32 = 15;
+/// The wait before the first retry of domain recovery. It doubles with each retry, up to
+/// [`DOMAIN_RECOVERY_MAX_RETRY_DELAY`].
+const DOMAIN_RECOVERY_RETRY_DELAY: Duration = Duration::from_millis(100);
+/// The longest wait between two attempts.
+const DOMAIN_RECOVERY_MAX_RETRY_DELAY: Duration = Duration::from_secs(5);
 
 /// A handle to a migration running in the background. Used as part of
 /// [`Leader::running_migrations`].
@@ -108,25 +120,70 @@ pub struct Leader {
     /// A channel that will be notified if a background task for the controller fails
     pub(super) background_task_failed: mpsc::Sender<ReadySetError>,
     pub(super) running_recovery: Option<watch::Receiver<ReadySetResult<()>>>,
-    /// This channel is for sending events to the replicator.
-    pub(super) replicator_tx: UnboundedSender<ReplicatorMessage>,
     /// This channel is for sending events to the controller.
     pub(super) controller_tx: UnboundedSender<ControllerMessage>,
     /// The currently known state for all tables.
     table_statuses: TableStatusState,
     /// Any TableStatus updates sent here will update this controller's state machine.
-    table_status_tx: UnboundedSender<(Relation, TableStatus)>,
-    /// Handle to the running replicator task, used to stop it for failover.
-    pub(super) replicator_handle: Option<JoinHandle<()>>,
-    /// Dedicated stop signal for the replicator task (separate from process shutdown).
-    pub(super) replicator_stop_tx: Option<tokio::sync::watch::Sender<bool>>,
-    /// Shared replication lag status, written by the replicator's background task.
-    pub(super) replication_lag_status: SharedLagStatus,
+    pub(super) table_status_tx: UnboundedSender<(Relation, TableStatus)>,
+    /// The running replication task of each replicated catalog. Empty while replication is
+    /// stopped or disabled.
+    pub(super) replication_channels: BTreeMap<Option<SqlIdentifier>, ReplicationChannel>,
     /// The CDC server list the replication task walks. Replaced in place by CHANGE CDC so a
     /// running task sees the new failover candidates.
     pub(super) cdc_server_list: Arc<RwLock<Option<UpstreamServers>>>,
+    /// The permits to snapshot a table, which all replication tasks share.
+    snapshot_permits: Arc<Semaphore>,
+    /// Advanced by the replicator as it applies the writes that writers wait for.
+    write_watermark: WriteWatermark,
+}
+
+/// A running replication task and the state it shares with the leader.
+#[derive(Debug)]
+pub(super) struct ReplicationChannel {
+    /// This channel is for sending events to the replicator.
+    tx: UnboundedSender<ReplicatorMessage>,
+    /// Handle to the running replicator task, used to stop it for failover.
+    handle: JoinHandle<()>,
+    /// Dedicated stop signal for the replicator task (separate from process shutdown).
+    stop_tx: watch::Sender<bool>,
+    /// Shared replication lag status, written by the replicator's background task.
+    lag_status: SharedLagStatus,
     /// The `host:port` of the CDC server replication is currently using.
-    pub(super) active_cdc_server: Arc<RwLock<Option<String>>>,
+    task_active_cdc_server: Arc<RwLock<Option<String>>>,
+}
+
+impl ReplicationChannel {
+    /// Return the `host:port` of the CDC server replication is currently using.
+    pub(super) fn active_cdc_server(&self) -> Option<String> {
+        self.task_active_cdc_server
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Signal the task to stop and wait up to `timeout` for it to finish. Abort the task if it
+    /// is still running after `timeout`.
+    pub(super) async fn stop(self, timeout: Duration) -> ReadySetResult<()> {
+        let _ = self.stop_tx.send(true);
+
+        let abort = self.handle.abort_handle();
+        match tokio::time::timeout(timeout, self.handle).await {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(e)) => {
+                error!(%e, "Replicator task panicked during shutdown");
+                Err(ReadySetError::Internal(format!(
+                    "replicator panicked during shutdown: {e}"
+                )))
+            }
+            Err(_) => {
+                abort.abort();
+                Err(ReadySetError::Internal(
+                    "replicator did not stop within timeout; aborted".into(),
+                ))
+            }
+        }
+    }
 }
 
 impl Leader {
@@ -135,7 +192,6 @@ impl Leader {
     pub(super) async fn start(
         &mut self,
         controller_tx: UnboundedSender<ControllerMessage>,
-        replicator_rx: UnboundedReceiver<ReplicatorMessage>,
         telemetry_sender: TelemetrySender,
         shutdown_rx: ShutdownReceiver,
     ) {
@@ -160,14 +216,112 @@ impl Leader {
 
         // When the controller becomes the leader, we need to read updates
         // from the binlog.
-        self.start_replication_task(
-            controller_tx,
-            replicator_rx,
-            telemetry_sender,
-            shutdown_rx,
-            true, // server_startup: resnapshot to capture config changes
-        )
-        .await;
+        for catalog in self.replicated_catalogs().collect::<Vec<_>>() {
+            if let Some(channel) = self
+                .spawn_replicator(
+                    catalog.clone(),
+                    controller_tx.clone(),
+                    telemetry_sender.clone(),
+                    shutdown_rx.clone(),
+                    true, // server_startup: resnapshot to capture config changes
+                )
+                .await
+            {
+                self.replication_channels.insert(catalog, channel);
+            }
+        }
+    }
+
+    /// Return the replicated catalogs: `None` for the URL's catalog, then the others.
+    pub(super) fn replicated_catalogs(&self) -> impl Iterator<Item = Option<SqlIdentifier>> + '_ {
+        let others = self.replicator_config.replication_catalogs.iter();
+        iter::once(None).chain(others.map(|catalog| Some(catalog.as_str().into())))
+    }
+
+    /// Return the catalog of the replication channel `channel`. The URL's catalog is channel
+    /// `''`, and its name also refers to it.
+    pub(super) fn channel_catalog(&self, channel: &str) -> ReadySetResult<Option<SqlIdentifier>> {
+        if channel.is_empty() || self.replicator_config.cdc_servers()?.db_name() == Some(channel) {
+            return Ok(None);
+        }
+        if self
+            .replicator_config
+            .replication_catalogs
+            .iter()
+            .any(|c| c == channel)
+        {
+            return Ok(Some(channel.into()));
+        }
+        Err(ReadySetError::BadRequest(format!(
+            "unknown replication channel '{channel}'"
+        )))
+    }
+
+    /// Return the catalog for the database in the name of `table`.
+    pub(super) fn table_catalog(&self, table: &Relation) -> ReadySetResult<Option<SqlIdentifier>> {
+        match &table.catalog {
+            Some(database) => self.channel_catalog(database).map_err(|error| match error {
+                ReadySetError::BadRequest(_) => {
+                    ReadySetError::BadRequest(format!("database {database} is not replicated"))
+                }
+                error => error,
+            }),
+            None => Ok(None),
+        }
+    }
+
+    /// Return the catalog of the replication channel `channel`, or all replicated catalogs if
+    /// `channel` is `None`.
+    pub(super) fn channel_catalogs(
+        &self,
+        channel: Option<&str>,
+    ) -> ReadySetResult<Vec<Option<SqlIdentifier>>> {
+        match channel {
+            Some(channel) => Ok(vec![self.channel_catalog(channel)?]),
+            None => Ok(self.replicated_catalogs().collect()),
+        }
+    }
+
+    /// Return whether replication is enabled and `catalog` has no running replication channel.
+    pub(super) fn channel_stopped(&self, catalog: &Option<SqlIdentifier>) -> bool {
+        self.replicator_config.replication_enabled
+            && !self.replication_channels.contains_key(catalog)
+    }
+
+    /// Return the status of the replication channel of `catalog`.
+    async fn replication_channel_status(
+        &self,
+        ds: &DfState,
+        catalog: Option<SqlIdentifier>,
+    ) -> ReadySetResult<ReplicationChannelStatus> {
+        let replication_offsets = if ds.all_domains_placed() {
+            Some(ds.published_replication_offsets(catalog.as_ref()).await?)
+        } else {
+            None
+        };
+
+        Ok(ReplicationChannelStatus {
+            replication_status: if !self.replicator_config.replication_enabled {
+                ReplicationStatus::Disabled
+            } else if self.channel_stopped(&catalog) {
+                ReplicationStatus::Stopped
+            } else {
+                ReplicationStatus::Running
+            },
+
+            cdc_server: self
+                .replication_channels
+                .get(&catalog)
+                .and_then(ReplicationChannel::active_cdc_server),
+
+            max_replication_offset: replication_offsets
+                .as_ref()
+                .and_then(|offs| offs.max_offset().ok().flatten().cloned()),
+            min_replication_offset: replication_offsets
+                .as_ref()
+                .and_then(|offs| offs.min_present_offset().ok().flatten().cloned()),
+            catalog: catalog.map(|catalog| catalog.to_string()),
+        })
     }
 
     /// Start replication/binlog synchronization in an infinite loop
@@ -176,20 +330,20 @@ impl Leader {
     /// connect again, and catch up from the binlog
     ///
     /// TODO: how to handle the case where we need a full new replica
-    /// Returns `true` if a replication task was actually spawned, `false` if
-    /// replication was skipped due to configuration (disabled, no URL, etc.).
-    pub(super) async fn start_replication_task(
-        &mut self,
+    /// Return the spawned replication task of `catalog`, or `None` if replication was skipped
+    /// due to configuration (disabled, no URL, etc.).
+    pub(super) async fn spawn_replicator(
+        &self,
+        catalog: Option<SqlIdentifier>,
         controller_tx: UnboundedSender<ControllerMessage>,
-        mut replicator_rx: UnboundedReceiver<ReplicatorMessage>,
         telemetry_sender: TelemetrySender,
         mut shutdown_rx: ShutdownReceiver,
         server_startup: bool,
-    ) -> bool {
+    ) -> Option<ReplicationChannel> {
         if !self.replicator_config.replication_enabled {
-            let _ = controller_tx.send(ControllerMessage::SnapshotDone);
+            let _ = controller_tx.send(ControllerMessage::SnapshotDone { catalog });
             info!("Replication disabled; skipping snapshotting and replication");
-            return false;
+            return None;
         }
 
         if self.replicator_config.cdc_db_url.is_empty()
@@ -200,9 +354,9 @@ impl Leader {
             // upstream.
             // Ignore the result since we will not error unless we have somehow dropped the rx half
             // of the channel
-            let _ = controller_tx.send(ControllerMessage::SnapshotDone);
+            let _ = controller_tx.send(ControllerMessage::SnapshotDone { catalog });
             info!("No primary instance specified");
-            return false;
+            return None;
         }
         let servers = match self.replicator_config.cdc_servers() {
             Ok(servers) => servers,
@@ -211,7 +365,7 @@ impl Leader {
                 if let Err(e) = controller_tx.send(ControllerMessage::UnrecoverableError(e)) {
                     error!("Failed to notify controller of replication config error: {e}");
                 }
-                return false;
+                return None;
             }
         };
         let dialect: Dialect = servers.database_type().into();
@@ -230,7 +384,7 @@ impl Leader {
                 if let Err(e) = controller_tx.send(ControllerMessage::UnrecoverableError(e)) {
                     error!("Failed to notify controller of replication filter config error: {e}");
                 }
-                return false;
+                return None;
             }
         };
 
@@ -240,14 +394,21 @@ impl Leader {
         let replicator_statement_logging = self.replicator_statement_logging;
         let parsing_preset = self.parsing_preset;
         let table_status_tx = self.table_status_tx.clone();
-        let replication_lag_status = self.replication_lag_status.clone();
+        let snapshot_permits = self.snapshot_permits.clone();
+        let lag_status = SharedLagStatus::default();
+        let replication_lag_status = lag_status.clone();
+        let write_watermark = self.write_watermark.clone();
         *self
             .cdc_server_list
             .write()
             .unwrap_or_else(|e| e.into_inner()) = Some(servers);
         let cdc_server_list = self.cdc_server_list.clone();
-        let active_cdc_server = self.active_cdc_server.clone();
+        let active_cdc_server = Arc::new(RwLock::new(None));
+        let task_active_cdc_server = active_cdc_server.clone();
 
+        let span = info_span!("replicator", catalog = catalog.as_ref().map(|c| c.as_str()));
+
+        let (tx, mut replicator_rx) = mpsc::unbounded_channel();
         let (stop_tx, mut stop_rx) = watch::channel(false);
 
         // The replication task ideally won't panic, but if it does and we arent replicating, that
@@ -261,7 +422,7 @@ impl Leader {
                 // resnapshot to capture changes made to replication-tables.
                 let mut server_startup = server_startup;
                 let mut selector = CdcServerSelector::new(config.upstream_connect_retries);
-                let verification = match ServerCertVerification::from(&config).await {
+                let verification = match config.server_cert_verification().await {
                     Ok(verification) => verification,
                     Err(error) => {
                         error!(%error, "Invalid TLS configuration for the CDC connection");
@@ -280,9 +441,12 @@ impl Leader {
                     };
                     let server = selector.current(&servers).clone();
                     *active_cdc_server.write().unwrap_or_else(|e| e.into_inner()) = None;
+                    let mut url = server.url().clone();
+                    if let Some(catalog) = &catalog {
+                        url.set_db_name(catalog.to_string());
+                    }
 
-                    if let Err(error) = server
-                        .url()
+                    if let Err(error) = url
                         .connect_bounded(&verification, config.upstream_connect_timeout)
                         .await
                     {
@@ -304,12 +468,13 @@ impl Leader {
                             timeout_sec = replicator_restart_timeout.as_secs(),
                             "Could not connect to the CDC server, will retry after timeout"
                         );
-                        let _ = controller_tx.send(ControllerMessage::RecoverableError(
-                            ReadySetError::ReplicationFailed(format!(
+                        let _ = controller_tx.send(ControllerMessage::RecoverableError {
+                            catalog: catalog.clone(),
+                            error: ReadySetError::ReplicationFailed(format!(
                                 "could not connect to CDC server {}: {error}",
                                 server.display()
                             )),
-                        ));
+                        });
                         tokio::time::sleep(replicator_restart_timeout).await;
                         continue;
                     }
@@ -320,7 +485,6 @@ impl Leader {
                         server = %server.display(),
                         "Connecting the replicator to the CDC server"
                     );
-                    let url = server.url().clone();
                     // The list this iteration selected from, including edits made while running.
                     let config = UpstreamConfig {
                         cdc_db_url: servers.clone().into_vec(),
@@ -339,6 +503,7 @@ impl Leader {
                         noria,
                         &config,
                         &url,
+                        catalog.clone(),
                         &mut table_filter,
                         &controller_tx,
                         &mut replicator_rx,
@@ -348,13 +513,15 @@ impl Leader {
                         parsing_preset,
                         table_status_tx.clone(),
                         replication_lag_status.clone(),
+                        write_watermark.clone(),
                         &stream_started,
+                        &snapshot_permits,
                     )
                     .await
                     {
                         // Unrecoverable errors, propagate the error the controller and kill the
                         // loop.
-                        Err(err @ ReadySetError::RecipeInvariantViolated(_)) => {
+                        Err(err) if err.caused_by_recipe_invariant_violation() => {
                             if let Err(e) =
                                 controller_tx.send(ControllerMessage::UnrecoverableError(err))
                             {
@@ -380,7 +547,10 @@ impl Leader {
                             };
                             // Send the error to the controller so that we can update the replicator
                             // status
-                            let _ = controller_tx.send(ControllerMessage::RecoverableError(error));
+                            let _ = controller_tx.send(ControllerMessage::RecoverableError {
+                                catalog: catalog.clone(),
+                                error,
+                            });
                             if !failover {
                                 tokio::time::sleep(replicator_restart_timeout).await;
                             }
@@ -398,17 +568,26 @@ impl Leader {
             *stopped_cdc_server
                 .write()
                 .unwrap_or_else(|e| e.into_inner()) = None;
-        }));
+        }
+        .instrument(span)));
 
-        self.replicator_handle = Some(handle);
-        self.replicator_stop_tx = Some(stop_tx);
-        true
+        Some(ReplicationChannel {
+            tx,
+            handle,
+            stop_tx,
+            lag_status,
+            task_active_cdc_server,
+        })
     }
 
     fn log_incoming_create_cache_stmts(&self, changelist: &ChangeList) {
         changelist.changes().for_each(|c| {
             if let Change::CreateCache(cc) = c {
-                let query_id = QueryId::from_select(&cc.statement, &changelist.schema_search_path);
+                let query_id = QueryId::from_select(
+                    &cc.statement,
+                    &changelist.schema_search_path,
+                    changelist.catalog.as_ref(),
+                );
                 info!(
                     query_id = %query_id,
                     name = cc.name.as_ref().map(|n| n.display_unquoted().to_string()),
@@ -430,7 +609,6 @@ impl Leader {
         authority: &Arc<Authority>,
         leader_ready: bool,
         maintenance_mode: bool,
-        replication_stopped: bool,
     ) -> ReadySetResult<Vec<u8>> {
         macro_rules! return_serialized {
             ($expr:expr) => {{
@@ -461,10 +639,7 @@ impl Leader {
             }
             (&Method::GET, path) if path.starts_with("/graph/") => {
                 #[allow(clippy::unwrap_used)]
-                let query_name = Relation {
-                    schema: None,
-                    name: path.get("/graph/".len()..).unwrap().into(),
-                };
+                let query_name = Relation::new(None, path.get("/graph/".len()..).unwrap().into());
                 let ds = self.dataflow_state_handle.read().await;
                 let node_sizes = ds.node_sizes().await?;
                 Ok(ds
@@ -574,17 +749,46 @@ impl Leader {
                 return_serialized!(())
             }
             (&Method::POST, "/resnapshot_table") => {
-                let table: Relation = bincode::deserialize(&body)?;
-                let _ = self
-                    .replicator_tx
-                    .send(ReplicatorMessage::ResnapshotTable { table });
+                let mut table: Relation = bincode::deserialize(&body)?;
+                table.catalog = self.table_catalog(&table)?;
+                if !self.dataflow_state_handle.read().await.has_table(&table) {
+                    return Err(ReadySetError::TableNotFound {
+                        name: table.name.into(),
+                        schema: table.schema.map(Into::into),
+                    });
+                }
+                if let Some(channel) = self.replication_channels.get(&table.catalog) {
+                    let _ = channel
+                        .tx
+                        .send(ReplicatorMessage::ResnapshotTable { table });
+                }
                 return_serialized!(());
             }
             (&Method::POST, "/add_filter_tables") => {
-                let tables: Vec<Relation> = bincode::deserialize(&body)?;
-                let _ = self
-                    .replicator_tx
-                    .send(ReplicatorMessage::AddTables { tables });
+                let mut tables: Vec<Relation> = bincode::deserialize(&body)?;
+                for table in &mut tables {
+                    table.catalog = self.table_catalog(table)?;
+                }
+                let ds = self.dataflow_state_handle.read().await;
+                if let Some(table) = tables.iter().find(|table| ds.has_table(table)) {
+                    return Err(ReadySetError::TableAlreadyExists {
+                        name: table.name.to_string(),
+                        schema: table.schema.clone().map(Into::into),
+                    });
+                }
+                let mut tables_by_catalog: HashMap<Option<SqlIdentifier>, Vec<Relation>> =
+                    HashMap::new();
+                for table in tables {
+                    tables_by_catalog
+                        .entry(table.catalog.clone())
+                        .or_default()
+                        .push(table);
+                }
+                for (catalog, tables) in tables_by_catalog {
+                    if let Some(channel) = self.replication_channels.get(&catalog) {
+                        let _ = channel.tx.send(ReplicatorMessage::AddTables { tables });
+                    }
+                }
                 return_serialized!(());
             }
             (&Method::POST, "/non_replicated_relations") => {
@@ -674,31 +878,40 @@ impl Leader {
                 return_serialized!(ds.get_info()?)
             }
             (&Method::POST, "/min_persisted_replication_offset") => {
+                let catalog: Option<SqlIdentifier> = bincode::deserialize(&body)?;
                 let res = {
                     let ds = self.dataflow_state_handle.read().await;
-                    ds.min_persisted_replication_offset().await
+                    ds.min_persisted_replication_offset(catalog.as_ref()).await
                 }?;
                 return_serialized!(res);
             }
             (&Method::POST, "/replication_server") => {
                 let server = self
-                    .active_cdc_server
-                    .read()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .clone();
+                    .replication_channels
+                    .get(&None)
+                    .and_then(ReplicationChannel::active_cdc_server);
                 return_serialized!(server);
             }
+            (&Method::POST, "/replication_catalogs") => {
+                return_serialized!(&self.replicator_config.replication_catalogs);
+            }
             (&Method::POST, "/replication_lag_status") => {
-                let status = self
-                    .replication_lag_status
-                    .read()
-                    .map_err(|e| {
-                        ReadySetError::Internal(format!(
-                            "Failed to read replication lag status: {e}"
-                        ))
-                    })?
-                    .clone();
-                return_serialized!(status);
+                let mut statuses = Vec::new();
+                for (catalog, channel) in &self.replication_channels {
+                    let status = channel
+                        .lag_status
+                        .read()
+                        .map_err(|e| {
+                            ReadySetError::Internal(format!(
+                                "Failed to read replication lag status: {e}"
+                            ))
+                        })?
+                        .clone();
+                    if let Some(status) = status {
+                        statuses.push((catalog.clone(), status));
+                    }
+                }
+                return_serialized!(statuses);
             }
             (&Method::POST, "/replication_offsets") => {
                 // During recovery, domains are not yet placed so we can't query replication
@@ -706,9 +919,10 @@ impl Leader {
                 if self.running_recovery.is_some() {
                     return Err(ReadySetError::ControllerRecovering);
                 }
+                let catalog: Option<SqlIdentifier> = bincode::deserialize(&body)?;
                 let res = {
                     let ds = self.dataflow_state_handle.read().await;
-                    ds.replication_offsets().await
+                    ds.replication_offsets(catalog.as_ref()).await
                 }?;
                 return_serialized!(res);
             }
@@ -738,51 +952,24 @@ impl Leader {
             }
             (&Method::POST, "/status") => {
                 let ds = self.dataflow_state_handle.read().await;
-                let replication_offsets = if ds.all_domains_placed() {
-                    Some(ds.replication_offsets().await?)
+                let mut channels = Vec::new();
+                // Report each replicated catalog, whether or not its channel is running.
+                for catalog in self.replicated_catalogs() {
+                    channels.push(self.replication_channel_status(&ds, catalog).await?);
+                }
+
+                // Use whether the leader is ready or not as a proxy for if we have
+                // completed snapshotting.
+                let current_status = if leader_ready {
+                    if maintenance_mode {
+                        CurrentStatus::MaintenanceMode
+                    } else {
+                        CurrentStatus::Online
+                    }
                 } else {
-                    None
+                    CurrentStatus::SnapshotInProgress
                 };
-
-                let status = ReadySetControllerStatus {
-                    // Use whether the leader is ready or not as a proxy for if we have
-                    // completed snapshotting.
-                    current_status: if leader_ready {
-                        if maintenance_mode {
-                            CurrentStatus::MaintenanceMode
-                        } else {
-                            CurrentStatus::Online
-                        }
-                    } else {
-                        CurrentStatus::SnapshotInProgress
-                    },
-                    replication_status: if !self.replicator_config.replication_enabled {
-                        ReplicationStatus::Disabled
-                    } else if replication_stopped {
-                        ReplicationStatus::Stopped
-                    } else {
-                        ReplicationStatus::Running
-                    },
-
-                    cdc_server: if self.replicator_config.replication_enabled
-                        && !replication_stopped
-                    {
-                        self.active_cdc_server
-                            .read()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .clone()
-                    } else {
-                        None
-                    },
-
-                    max_replication_offset: replication_offsets
-                        .as_ref()
-                        .and_then(|offs| offs.max_offset().ok().flatten().cloned()),
-                    min_replication_offset: replication_offsets
-                        .as_ref()
-                        .and_then(|offs| offs.min_present_offset().ok().flatten().cloned()),
-                };
-                return_serialized!(status);
+                return_serialized!(ReadySetControllerStatus::new(current_status, channels));
             }
             (&Method::POST, "/dry_run") => {
                 let body: ExtendRecipeSpec = bincode::deserialize(&body)?;
@@ -842,6 +1029,11 @@ impl Leader {
                 let ds = self.dataflow_state_handle.read().await;
                 let key = ds.evict_single(body).await?;
                 return_serialized!(key);
+            }
+            (&Method::POST, "/evict_key") => {
+                let (node, key) = bincode::deserialize(&body)?;
+                let ds = self.dataflow_state_handle.read().await;
+                return_serialized!(ds.evict_key(node, key).await?);
             }
             (&Method::POST, "/flush_partial") => {
                 let ret = {
@@ -955,9 +1147,12 @@ impl Leader {
                 return_serialized!(ReadySetResult::Ok(()));
             }
             (&Method::POST, "/set_schema_replication_offset") => {
-                let body: Option<ReplicationOffset> = bincode::deserialize(&body)?;
+                let (catalog, offset): (Option<SqlIdentifier>, Option<ReplicationOffset>) =
+                    bincode::deserialize(&body)?;
                 let mut writer = self.dataflow_state_handle.write().await;
-                writer.as_mut().set_schema_replication_offset(body);
+                writer
+                    .as_mut()
+                    .set_schema_replication_offset(catalog, offset);
                 self.dataflow_state_handle.commit(writer, authority).await?;
                 return_serialized!(ReadySetResult::Ok(()));
             }
@@ -984,7 +1179,6 @@ impl Leader {
             let WorkerDescriptor {
                 worker_uri,
                 reader_addr,
-                domain_scheduling_config,
                 ..
             } = desc;
 
@@ -994,11 +1188,7 @@ impl Leader {
                 return Err(internal_err!("worker {worker_uri} already registered"));
             }
 
-            let ws = Worker::new(
-                worker_uri.clone(),
-                domain_scheduling_config,
-                self.worker_tx.clone(),
-            );
+            let ws = Worker::new(worker_uri.clone(), self.worker_tx.clone());
 
             // Clean up any potential stale domains that may have been running on that worker
             if let Err(e) = ws.clear_domains().await {
@@ -1158,12 +1348,6 @@ impl Leader {
     }
 
     pub(super) async fn handle_failed_domain(&self, addr: DomainIndex) -> ReadySetResult<()> {
-        // It's important that this happens in the background not just for parallelism /
-        // performance, but because the worker thread blocks on this RPC completing before it can
-        // accept any additional domain requests from us - both the "run this domain" request that
-        // gets sent by the eventual recovery, and other domain requests which might already be
-        // holding on to a lock of the dataflow state handle (eg as part of a migration)
-
         let dataflow_state_handle = Arc::clone(&self.dataflow_state_handle);
         let authority = Arc::clone(&self.authority);
         self.spawn_background_task(async move {
@@ -1178,54 +1362,68 @@ impl Leader {
             };
             dh.clear_assignment();
 
-            let mut domains_to_recover = vec![addr];
+            // 2. Recover it and the domains downstream of it. Recovery holds the lock from the
+            // failure through the first attempt, so a migration can't change the graph under a
+            // plan or see the domains unplaced. A failed attempt commits the domains as unplaced
+            // and releases the lock before the next one.
+            let mut domains_to_recover = HashSet::from([addr]);
+            let mut attempt = 1;
+            loop {
+                set_failpoint!(failpoints::DOMAIN_RECOVERY_PLAN);
+                let ds = writer.as_mut();
+                // Skip domains that were placed or removed since they failed.
+                domains_to_recover.retain(|d| {
+                    ds.domains.get(d).is_some_and(|dh| !dh.is_placed())
+                        && ds.domain_nodes.contains_key(d)
+                });
 
-            // 2. Kill and clean up any downstream domains
-            let downstream_domains = ds.downstream_domains(addr)?;
-            if !downstream_domains.is_empty() {
-                info!(
-                    num_downstream_domains = downstream_domains.len(),
-                    "Killing domains downstream of failed domain"
-                );
-                domains_to_recover.extend(downstream_domains.iter().copied());
-                ds.kill_domains(downstream_domains).await?;
-            }
+                // Kill the domains downstream, so they are rebuilt and connected with the ones
+                // they read from. A migration between attempts can place new ones.
+                let mut downstream = HashSet::new();
+                for &domain in &domains_to_recover {
+                    downstream.extend(ds.downstream_domains(domain)?);
+                }
+                downstream.retain(|d| ds.domains.get(d).is_some_and(|dh| dh.is_placed()));
+                if !downstream.is_empty() {
+                    info!(
+                        num_downstream_domains = downstream.len(),
+                        "Killing domains downstream of failed domain"
+                    );
+                    domains_to_recover.extend(&downstream);
+                    ds.kill_domains(downstream).await?;
+                }
 
-            // 3. Try to recover all now-non-running domains. Skip any domain whose
-            //    `domain_nodes` entry has already been purged — that means it was reclaimed
-            //    by `reclaim_orphaned_domains` (the recipe no longer references it, so
-            //    there's nothing to re-place).
-            info!(?domains_to_recover, "Recovering domains");
-            let domain_nodes: HashMap<_, HashSet<_>> = domains_to_recover
-                .into_iter()
-                .filter_map(|d| {
-                    ds.domain_nodes
-                        .get(&d)
-                        .map(|nm| (d, nm.values().copied().collect()))
-                })
-                .collect();
-            info!(num_domains = %domain_nodes.len(), "Recovering domains");
-            let dmp = ds.plan_recovery(&domain_nodes).await?;
+                info!(?domains_to_recover, "Recovering domains");
+                let unplaced = writer.as_ref().clone();
+                let result = if domains_to_recover.is_empty() {
+                    Ok(())
+                } else {
+                    recover_domains(writer.as_mut(), &domains_to_recover).await
+                };
 
-            if dmp.failed_placement().is_empty() {
-                info!("Finished planning recovery with all domains placed");
-            } else {
-                info!(
-                    num_unplaced_domains = dmp.failed_placement().len(),
-                    "Finished planning recovery with some domains unplaced"
-                );
-            }
+                match result {
+                    Ok(()) => return dataflow_state_handle.commit(writer, &authority).await,
+                    Err(error) if attempt == MAX_DOMAIN_RECOVERY_ATTEMPTS => {
+                        error!(%error, attempts = attempt, "Domain recovery exhausted retries");
+                        return Err(ReadySetError::Context {
+                            context: format!("domain recovery failed after {attempt} attempts"),
+                            error: Box::new(error),
+                        });
+                    }
+                    Err(error) => {
+                        antithesis_sdk::assert_reachable!(
+                            "domain recovery retried after a failed attempt"
+                        );
+                        warn!(%error, attempt, "Domain recovery failed, retrying");
+                    }
+                }
 
-            dataflow_state_handle.commit(writer, &authority).await?;
-
-            // 4. Apply the plan for recovery.
-            let mut writer = dataflow_state_handle.write().await;
-            if let Err(error) = dmp.apply(writer.as_mut()).await {
-                error!(%error, "Error applying domain migration plan");
-                Err(error)
-            } else {
+                *writer.as_mut() = unplaced;
                 dataflow_state_handle.commit(writer, &authority).await?;
-                Ok(())
+                let delay = DOMAIN_RECOVERY_RETRY_DELAY * 2u32.pow(attempt - 1);
+                sleep(delay.min(DOMAIN_RECOVERY_MAX_RETRY_DELAY)).await;
+                writer = dataflow_state_handle.write().await;
+                attempt += 1;
             }
         })
         .await;
@@ -1267,16 +1465,17 @@ impl Leader {
         worker_tx: mpsc::Sender<crate::worker::WorkerRequest>,
         background_recovery_interval: Duration,
         parsing_preset: ParsingPreset,
-        replicator_tx: UnboundedSender<ReplicatorMessage>,
         controller_tx: UnboundedSender<ControllerMessage>,
         table_statuses: TableStatusState,
         table_status_tx: UnboundedSender<(Relation, TableStatus)>,
         events_handle: EventsHandle,
+        write_watermark: WriteWatermark,
     ) -> Self {
         let dataflow_state_handle = Arc::new(DfStateHandle::new(
             state.dataflow_state,
             Some(events_handle),
         ));
+        let max_parallel_snapshot_tables = replicator_config.max_parallel_snapshot_tables().max(1);
 
         Leader {
             dataflow_state_handle,
@@ -1291,17 +1490,59 @@ impl Leader {
             running_migrations: Default::default(),
             background_task_failed,
             running_recovery: None,
-            replicator_tx,
             controller_tx,
             table_statuses,
             table_status_tx,
-            replicator_handle: None,
-            replicator_stop_tx: None,
-            replication_lag_status: Arc::new(RwLock::new(None)),
+            replication_channels: BTreeMap::new(),
             cdc_server_list: Arc::new(RwLock::new(None)),
-            active_cdc_server: Arc::new(RwLock::new(None)),
+            snapshot_permits: Arc::new(Semaphore::new(max_parallel_snapshot_tables)),
+            write_watermark,
         }
     }
+}
+
+/// Plan and apply the recovery of `domains`. If a request fails, stop the domains the plan placed,
+/// so that the caller can retry from the state before the plan.
+async fn recover_domains(ds: &mut DfState, domains: &HashSet<DomainIndex>) -> ReadySetResult<()> {
+    let domain_nodes: HashMap<_, HashSet<_>> = domains
+        .iter()
+        .filter_map(|d| {
+            ds.domain_nodes
+                .get(d)
+                .map(|nm| (*d, nm.values().copied().collect()))
+        })
+        .collect();
+    let dmp = ds.plan_recovery(&domain_nodes).await?;
+    if dmp.failed_placement().is_empty() {
+        info!("Finished planning recovery with all domains placed");
+    } else {
+        info!(
+            num_unplaced_domains = dmp.failed_placement().len(),
+            "Finished planning recovery with some domains unplaced"
+        );
+    }
+
+    let placed_before = placed_domains(ds);
+    let Err(error) = dmp.apply(ds).await else {
+        return Ok(());
+    };
+
+    warn!(%error, "Recovery plan failed, stopping the domains it placed");
+    let placed = placed_domains(ds);
+    for &domain in placed.difference(&placed_before) {
+        if let Err(kill_error) = ds.kill_domains([domain]).await {
+            warn!(%kill_error, %domain, "Could not stop a domain placed by a failed recovery plan");
+        }
+    }
+    Err(error)
+}
+
+fn placed_domains(ds: &DfState) -> HashSet<DomainIndex> {
+    ds.domains
+        .iter()
+        .filter(|(_, dh)| dh.is_placed())
+        .map(|(di, _)| *di)
+        .collect()
 }
 
 /// Count a failed attempt against `server`. When that moves replication to the next server, log

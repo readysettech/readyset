@@ -5,15 +5,16 @@ use std::time::Duration;
 use clap::ValueEnum;
 use readyset_errors::ReadySetError;
 use readyset_sql::ast::{
-    AddTablesStatement, AddUserStatement, AlterReadysetStatement, AlterTableStatement,
-    AutoparamControl, CacheInner, CacheType, ChangeCdcStatement, ChangeUpstreamStatement,
-    CreateCacheOptions, CreateCacheStatement, CreateTableStatement, CreateViewStatement,
-    DropCacheStatement, DropUserStatement, EvictionPolicy, Expr, FlushAllShallowCachesStatement,
-    FlushCacheStatement, ModifyUserAction, ModifyUserStatement, ReadysetHintDirective,
-    ResnapshotTableStatement, SelectStatement, SessionAuthorizationValue, SetEviction,
-    SetReplicationPositionStatement, SetSessionAuthorization, SetStatement,
-    ShallowCacheAllowlistChange, ShallowCacheAllowlistKind, ShallowCacheQuery, ShowLimit,
-    ShowStatement, ShutdownStatement, SqlQuery, SqlType, TableKey, TrxCachePolicy,
+    AddDatabasesStatement, AddTablesStatement, AddUserStatement, AlterReadysetStatement,
+    AlterTableStatement, AutoparamControl, CacheInner, CacheType, ChangeCdcStatement,
+    ChangeUpstreamStatement, CreateCacheOptions, CreateCacheStatement, CreateTableStatement,
+    CreateViewStatement, DropCacheStatement, DropDatabasesStatement, DropUserStatement,
+    EvictionPolicy, Expr, FlushAllShallowCachesStatement, FlushCacheStatement, ModifyUserAction,
+    ModifyUserStatement, ReadysetHintDirective, Relation, ResnapshotTableStatement,
+    SelectStatement, SessionAuthorizationValue, SetEviction, SetReplicationPositionStatement,
+    SetSessionAuthorization, SetStatement, ShallowCacheAllowlistChange, ShallowCacheAllowlistKind,
+    ShallowCacheQuery, ShowLimit, ShowStatement, ShutdownStatement, SqlIdentifier, SqlQuery,
+    SqlType, TableKey, TrxCachePolicy,
 };
 use readyset_sql::{Dialect, IntoDialect, TryIntoDialect};
 use readyset_util::logging::{PARSING_LOG_PARSING_MISMATCH_SQLPARSER_FAILED, rate_limit};
@@ -366,6 +367,8 @@ fn parse_readyset_keywords(parser: &mut Parser, keywords: &[ReadysetKeyword]) ->
 ///
 /// ALTER READYSET
 ///     | ADD TABLES
+///     | ADD DATABASES
+///     | DROP DATABASES
 ///     | RESNAPSHOT TABLE
 ///     | SHUTDOWN [RESET]
 ///     | {ENTER | EXIT} MAINTENANCE MODE
@@ -393,6 +396,24 @@ fn parse_alter(parser: &mut Parser, dialect: Dialect) -> Result<SqlQuery, Readys
             Ok(SqlQuery::AlterReadySet(AlterReadysetStatement::AddTables(
                 AddTablesStatement { tables },
             )))
+        } else if parser.parse_keywords(&[Keyword::ADD, Keyword::DATABASES]) {
+            let databases = parser.parse_comma_separated(|p| p.parse_identifier())?;
+            let databases = databases
+                .into_iter()
+                .map(|id| id.into_dialect(dialect))
+                .collect();
+            Ok(SqlQuery::AlterReadySet(
+                AlterReadysetStatement::AddDatabases(AddDatabasesStatement { databases }),
+            ))
+        } else if parser.parse_keywords(&[Keyword::DROP, Keyword::DATABASES]) {
+            let databases = parser.parse_comma_separated(|p| p.parse_identifier())?;
+            let databases = databases
+                .into_iter()
+                .map(|id| id.into_dialect(dialect))
+                .collect();
+            Ok(SqlQuery::AlterReadySet(
+                AlterReadysetStatement::DropDatabases(DropDatabasesStatement { databases }),
+            ))
         } else if parse_readyset_keyword(parser, ReadysetKeyword::SHUTDOWN) {
             let reset = parse_readyset_keyword(parser, ReadysetKeyword::Standard(Keyword::RESET));
             Ok(SqlQuery::AlterReadySet(AlterReadysetStatement::Shutdown(
@@ -481,8 +502,9 @@ fn parse_alter(parser: &mut Parser, dialect: Dialect) -> Result<SqlQuery, Readys
                 ReadysetKeyword::Standard(Keyword::REPLICATION),
             ],
         ) {
+            let channel = parse_for_channel(parser)?;
             Ok(SqlQuery::AlterReadySet(
-                AlterReadysetStatement::StopReplication,
+                AlterReadysetStatement::StopReplication { channel },
             ))
         } else if parse_readyset_keywords(
             parser,
@@ -491,8 +513,9 @@ fn parse_alter(parser: &mut Parser, dialect: Dialect) -> Result<SqlQuery, Readys
                 ReadysetKeyword::Standard(Keyword::REPLICATION),
             ],
         ) {
+            let channel = parse_for_channel(parser)?;
             Ok(SqlQuery::AlterReadySet(
-                AlterReadysetStatement::StartReplication,
+                AlterReadysetStatement::StartReplication { channel },
             ))
         } else if parse_readyset_keywords(
             parser,
@@ -503,9 +526,11 @@ fn parse_alter(parser: &mut Parser, dialect: Dialect) -> Result<SqlQuery, Readys
         ) {
             parser.expect_keyword(Keyword::POSITION)?;
             let position = parser.parse_literal_string()?;
+            let channel = parse_for_channel(parser)?;
             Ok(SqlQuery::AlterReadySet(
                 AlterReadysetStatement::SetReplicationPosition(SetReplicationPositionStatement {
                     position,
+                    channel,
                 }),
             ))
         } else if parse_readyset_keywords(
@@ -602,6 +627,15 @@ fn parse_alter(parser: &mut Parser, dialect: Dialect) -> Result<SqlQuery, Readys
         parse_alter_mcp_token_body(parser)
     } else {
         Ok(parser.parse_alter()?.try_into_dialect(dialect)?)
+    }
+}
+
+/// Parse an optional `FOR CHANNEL '<name>'` clause.
+fn parse_for_channel(parser: &mut Parser) -> Result<Option<String>, ReadysetParsingError> {
+    if parser.parse_keywords(&[Keyword::FOR, Keyword::CHANNEL]) {
+        Ok(Some(parser.parse_literal_string()?))
+    } else {
+        Ok(None)
     }
 }
 
@@ -1191,6 +1225,44 @@ pub fn parse_hint_directive(
     Ok(directive)
 }
 
+fn parse_table_name_component(
+    parser: &mut Parser,
+    dialect: Dialect,
+) -> Result<SqlIdentifier, sqlparser::parser::ParserError> {
+    if parser.consume_token(&Token::Mul) {
+        Ok(SqlIdentifier::from("*"))
+    } else {
+        Ok(parser.parse_identifier()?.into_dialect(dialect))
+    }
+}
+
+fn parse_table_list_one(
+    parser: &mut Parser,
+    dialect: Dialect,
+) -> Result<Relation, sqlparser::parser::ParserError> {
+    let first = parse_table_name_component(parser, dialect)?;
+    if parser.consume_token(&Token::Period) {
+        let name = parse_table_name_component(parser, dialect)?;
+        Ok(Relation::new(Some(first), name))
+    } else {
+        Ok(Relation::new(None, first))
+    }
+}
+
+/// Parse a comma-separated list of optionally schema-qualified tables.
+pub fn parse_table_list(
+    dialect: Dialect,
+    input: &str,
+) -> Result<Vec<Relation>, ReadysetParsingError> {
+    let sqlparser_dialect = sqlparser_dialect_from_readyset_dialect(dialect);
+    let mut parser = Parser::new(sqlparser_dialect.as_ref())
+        .try_with_sql(input)
+        .map_err(ReadysetParsingError::SqlparserError)?;
+    let tables = parser.parse_comma_separated(|p| parse_table_list_one(p, dialect))?;
+    parser.expect_token(&Token::EOF)?;
+    Ok(tables)
+}
+
 fn peek_create_cache(parser: &mut Parser) -> bool {
     let backup = |parser: &mut Parser<'_>, n| {
         for _ in 0..n {
@@ -1428,9 +1500,14 @@ fn parse_explain(
             readyset_sql::ast::ExplainStatement::Domains,
         ));
     }
+    let all = parser.parse_keyword(Keyword::ALL);
     if parse_readyset_keyword(parser, ReadysetKeyword::CACHES) {
         return Ok(SqlQuery::Explain(
-            readyset_sql::ast::ExplainStatement::Caches,
+            readyset_sql::ast::ExplainStatement::Caches { all },
+        ));
+    } else if all {
+        return Err(ReadysetParsingError::ReadysetParsingError(
+            "expected CACHES after ALL".into(),
         ));
     }
     Ok(parser
@@ -2127,7 +2204,7 @@ where
 
 macro_rules! export_parser {
     ($(#[doc = $doc:expr])+ $parser:ident, $ty:ty) => {
-        paste::paste! {
+        pastey::paste! {
             $(
                 #[doc = $doc]
             )+
@@ -2281,6 +2358,19 @@ pub fn parse_query(
     parse_query_with_config(ParsingPreset::for_tests(), dialect, input)
 }
 
+/// Parse a sequence of `;`-separated SQL statements, and return one [`SqlQuery`] per statement.
+pub fn parse_queries(
+    dialect: Dialect,
+    input: impl AsRef<str>,
+) -> Result<Vec<SqlQuery>, ReadysetParsingError> {
+    let sqlparser_dialect = sqlparser_dialect_from_readyset_dialect(dialect);
+    Parser::parse_sql(sqlparser_dialect.as_ref(), input.as_ref())
+        .map_err(ReadysetParsingError::SqlparserError)?
+        .into_iter()
+        .map(|stmt| Ok(stmt.try_into_dialect(dialect)?))
+        .collect()
+}
+
 export_parser!(
     /// Parse a single SQL expression.
     expr,
@@ -2321,6 +2411,8 @@ export_parser!(
 
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
+
     use super::*;
     use readyset_sql::ast::SqlQuery;
     use readyset_sql::{Dialect, DialectDisplay, TryFromDialect};
@@ -2399,19 +2491,10 @@ mod tests {
     }
 
     #[test]
-    fn reset_all_models_as_full_discard() {
-        use readyset_sql::ast::{DiscardObject, DiscardStatement};
-
-        // `RESET ALL` is modeled as the session reset it triggers so the
-        // adapter mirrors it the same way as `DISCARD ALL`; the original text
-        // is still proxied upstream verbatim.
+    fn reset_all_round_trips() {
         let query = parse_pg_sqlparser("RESET ALL");
-        assert_eq!(
-            query,
-            SqlQuery::Discard(DiscardStatement {
-                object_type: DiscardObject::All
-            })
-        );
+        assert_eq!(query, SqlQuery::ResetAll);
+        assert_eq!(query.display(Dialect::PostgreSQL).to_string(), "RESET ALL");
     }
 
     #[test]
@@ -2623,5 +2706,73 @@ mod tests {
             "display should emit the RECURSIVE marker, got {}",
             recursive.display(Dialect::PostgreSQL)
         );
+    }
+
+    fn rel(schema: Option<&str>, name: &str) -> Relation {
+        Relation::new(schema.map(SqlIdentifier::from), SqlIdentifier::from(name))
+    }
+
+    #[test]
+    fn replicator_table_list_parses_names_schemas_and_wildcards() {
+        // Bare names, schema-qualified names, and wildcards, with arbitrary surrounding
+        // whitespace, in a single comma-separated list.
+        let tables = parse_table_list(Dialect::MySQL, "t1, noria.t2 , readyset.* , t3").unwrap();
+        assert_eq!(
+            tables,
+            vec![
+                rel(None, "t1"),
+                rel(Some("noria"), "t2"),
+                rel(Some("readyset"), "*"),
+                rel(None, "t3"),
+            ]
+        );
+    }
+
+    #[test]
+    fn replicator_table_list_parses_quoted_identifiers() {
+        let tables = parse_table_list(Dialect::MySQL, "`my db`.`my table`").unwrap();
+        assert_eq!(tables, vec![rel(Some("my db"), "my table")]);
+        let tables = parse_table_list(Dialect::PostgreSQL, r#""My DB"."My Table""#).unwrap();
+        assert_eq!(tables, vec![rel(Some("My DB"), "My Table")]);
+    }
+
+    #[test]
+    fn replicator_table_list_unescapes_doubled_quotes() {
+        let tables = parse_table_list(Dialect::MySQL, "`my``db`.`my``table`").unwrap();
+        assert_eq!(tables, vec![rel(Some("my`db"), "my`table")]);
+        let tables = parse_table_list(Dialect::PostgreSQL, r#""my""db"."my""table""#).unwrap();
+        assert_eq!(tables, vec![rel(Some(r#"my"db"#), r#"my"table"#)]);
+    }
+
+    #[test]
+    fn replicator_table_list_postgres_quoting_controls_case() {
+        let insensitive = parse_table_list(Dialect::PostgreSQL, "MySchema.MyTable").unwrap();
+        assert_eq!(insensitive, vec![rel(Some("myschema"), "mytable")]);
+
+        let sensitive = parse_table_list(Dialect::PostgreSQL, r#""MySchema"."MyTable""#).unwrap();
+        assert_eq!(sensitive, vec![rel(Some("MySchema"), "MyTable")]);
+
+        let mixed = parse_table_list(Dialect::PostgreSQL, r#"MySchema."MyTable""#).unwrap();
+        assert_eq!(mixed, vec![rel(Some("myschema"), "MyTable")]);
+    }
+
+    #[test]
+    fn replicator_table_list_rejects_trailing_garbage() {
+        assert!(parse_table_list(Dialect::MySQL, "t1 t2").is_err());
+        assert!(parse_table_list(Dialect::MySQL, "t1,").is_err());
+        assert!(parse_table_list(Dialect::MySQL, "").is_err());
+    }
+
+    #[test]
+    fn parse_queries_splits_semicolon_separated_statements() {
+        let queries = parse_queries(
+            Dialect::MySQL,
+            "CREATE TABLE t (a INT); DROP TABLE t; SELECT 1;",
+        )
+        .unwrap();
+        assert_eq!(queries.len(), 3);
+        assert_matches!(queries[0], SqlQuery::CreateTable(_));
+        assert_matches!(queries[1], SqlQuery::DropTable(_));
+        assert_matches!(queries[2], SqlQuery::Select(_));
     }
 }

@@ -52,7 +52,7 @@ pub enum DecodeError {
     InvalidTextIpAddressValue(cidr::errors::NetworkParseError),
 
     #[error("invalid text uuid value: {0}")]
-    InvalidTextUuidValue(uuid::Error),
+    InvalidTextUuidValue(String),
 
     #[error("invalid text json value: {0}")]
     InvalidTextJsonValue(serde_json::Error),
@@ -68,6 +68,9 @@ pub enum DecodeError {
 
     #[error("invalid text path value: {0}")]
     InvalidTextPathValue(String),
+
+    #[error("invalid text interval value: {0}")]
+    InvalidTextIntervalValue(String),
 
     #[error("invalid array value: {0}")]
     InvalidArrayValue(String),

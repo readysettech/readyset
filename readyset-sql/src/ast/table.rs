@@ -1,6 +1,7 @@
 use std::fmt;
 use std::hash::{Hash, Hasher};
 
+use proptest::prelude::Just;
 use readyset_util::fmt::fmt_with;
 use serde::{Deserialize, Serialize};
 use test_strategy::Arbitrary;
@@ -15,8 +16,15 @@ use crate::{
 ///
 /// This type is (perhaps surprisingly) quite pervasive - it's used as not only the names for tables
 /// and views, but also all nodes in the graph (both MIR and dataflow).
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, Arbitrary)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, Arbitrary)]
+#[non_exhaustive]
 pub struct Relation {
+    /// The Postgres database of the relation, or `None` for the database in the upstream URL.
+    /// Always `None` for MySQL, whose databases are schemas.
+    #[serde(default)]
+    #[strategy(Just(None))]
+    pub catalog: Option<SqlIdentifier>,
+
     /// The optional schema for the relation.
     ///
     /// Note that this name is maximally general - what MySQL calls a "database" is actually much
@@ -27,36 +35,42 @@ pub struct Relation {
     pub name: SqlIdentifier,
 }
 
+/// Hash the catalog only when it is set, so a relation in the upstream URL's database hashes as it
+/// did before relations had a catalog, and query IDs derived from it stay the same.
+impl Hash for Relation {
+    fn hash<H>(&self, state: &mut H)
+    where
+        H: Hasher,
+    {
+        if self.catalog.is_some() {
+            self.catalog.hash(state);
+        }
+        self.schema.hash(state);
+        self.name.hash(state);
+    }
+}
+
 impl From<SqlIdentifier> for Relation {
     fn from(name: SqlIdentifier) -> Self {
-        Relation { name, schema: None }
+        Relation::new(None, name)
     }
 }
 
 impl From<&SqlIdentifier> for Relation {
     fn from(name: &SqlIdentifier) -> Self {
-        Relation {
-            name: name.clone(),
-            schema: None,
-        }
+        Relation::new(None, name.clone())
     }
 }
 
 impl From<&'_ str> for Relation {
     fn from(t: &str) -> Relation {
-        Relation {
-            name: t.into(),
-            schema: None,
-        }
+        Relation::new(None, t.into())
     }
 }
 
 impl From<String> for Relation {
     fn from(t: String) -> Self {
-        Relation {
-            name: t.into(),
-            schema: None,
-        }
+        Relation::new(None, t.into())
     }
 }
 
@@ -72,24 +86,25 @@ impl TryFromDialect<sqlparser::ast::ObjectName> for Relation {
         dialect: Dialect,
     ) -> Result<Self, AstConversionError> {
         use sqlparser::ast::ObjectNamePart;
-        let mut identifiers = value.0.into_iter().map(|part| match part {
+        match (dialect, value.0.len()) {
+            (Dialect::PostgreSQL, 4..) => {
+                unsupported!("relation name with more than three parts: {value}")?
+            }
+            (Dialect::MySQL, 3..) => {
+                unsupported!("relation name with more than two parts: {value}")?
+            }
+            _ => {}
+        }
+        let mut identifiers = value.0.into_iter().rev().map(|part| match part {
             ObjectNamePart::Identifier(ident) => Ok(ident.into_dialect(dialect)),
             ObjectNamePart::Function(_) => unsupported!("identifier constructor in relation name"),
         });
-        let first = identifiers
+        let name = identifiers
             .next()
             .ok_or_else(|| failed_err!("Expected at least one identifier in relation name"))??;
-        match identifiers.next() {
-            Some(Ok(second)) => Ok(Self {
-                name: second,
-                schema: Some(first),
-            }),
-            Some(Err(err)) => Err(err),
-            None => Ok(Self {
-                name: first,
-                schema: None,
-            }),
-        }
+        let schema = identifiers.next().transpose()?;
+        let catalog = identifiers.next().transpose()?;
+        Ok(Self::new(schema, name).with_catalog(catalog))
     }
 }
 
@@ -133,6 +148,21 @@ impl DialectDisplay for Relation {
 }
 
 impl Relation {
+    /// Return a relation with the given schema and name.
+    pub fn new(schema: Option<SqlIdentifier>, name: SqlIdentifier) -> Self {
+        Self {
+            catalog: None,
+            schema,
+            name,
+        }
+    }
+
+    /// Return this relation in `catalog`.
+    pub fn with_catalog(mut self, catalog: Option<SqlIdentifier>) -> Self {
+        self.catalog = catalog;
+        self
+    }
+
     /// Like [`display()`](Self::display) except the schema and table name will not be quoted.
     ///
     /// This should not be used to emit SQL code and instead should mostly be for error messages.
@@ -246,10 +276,6 @@ impl TryFromDialect<sqlparser::ast::TableFactor> for TableExpr {
         use sqlparser::ast::{SetExpr, TableAlias, TableFactor};
         match value {
             TableFactor::Table {
-                alias: Some(TableAlias { columns, .. }),
-                ..
-            } if !columns.is_empty() => unsupported!("Table alias with column renaming")?,
-            TableFactor::Table {
                 name,
                 alias,
                 sample,
@@ -266,10 +292,20 @@ impl TryFromDialect<sqlparser::ast::TableFactor> for TableExpr {
                 if !partitions.is_empty() {
                     unsupported!("PARTITION clause")?;
                 }
+                let (table_alias, column_aliases) = match alias {
+                    Some(TableAlias { name, columns, .. }) => (
+                        Some(name.into_dialect(dialect)),
+                        columns
+                            .into_iter()
+                            .map(|c| c.name.into_dialect(dialect))
+                            .collect(),
+                    ),
+                    None => (None, Vec::new()),
+                };
                 Ok(Self {
                     inner: TableExprInner::Table(name.try_into_dialect(dialect)?),
-                    alias: alias.map(|table_alias| table_alias.name.into_dialect(dialect)),
-                    column_aliases: Vec::new(),
+                    alias: table_alias,
+                    column_aliases,
                 })
             }
             // VALUES clause: (VALUES ('a'), ('b')) AS t(col1)
@@ -481,3 +517,111 @@ impl PartialEq for NonReplicatedRelation {
 }
 
 impl Eq for NonReplicatedRelation {}
+
+#[cfg(test)]
+mod tests {
+    use std::assert_matches;
+    use std::hash::DefaultHasher;
+
+    use sqlparser::ast::{Ident, ObjectName};
+
+    use super::*;
+
+    fn object_name(parts: &[&str]) -> ObjectName {
+        let idents: Vec<_> = parts.iter().map(|part| Ident::new(*part)).collect();
+        ObjectName::from(idents)
+    }
+
+    fn hash(relation: &Relation) -> u64 {
+        let mut hasher = DefaultHasher::new();
+        relation.hash(&mut hasher);
+        hasher.finish()
+    }
+
+    #[test]
+    fn a_recorded_relation_without_a_catalog_loads() {
+        let relation = Relation::new(Some("s".into()), "t".into());
+        let mut recorded = serde_json::to_value(&relation).expect("relation should serialize");
+        recorded
+            .as_object_mut()
+            .expect("relation serializes as an object")
+            .remove("catalog")
+            .expect("catalog should have been there to remove");
+
+        let loaded: Relation =
+            serde_json::from_value(recorded).expect("relation without catalog should load");
+        assert_eq!(loaded, relation);
+    }
+
+    #[test]
+    fn relation_hash_includes_catalog() {
+        let relation = Relation::new(Some("s".into()), "t".into());
+        let mut in_catalog = relation.clone();
+        in_catalog.catalog = Some("d".into());
+        assert_ne!(hash(&in_catalog), hash(&relation));
+    }
+
+    #[test]
+    fn relation_from_object_name() {
+        let relation = Relation::try_from_dialect(object_name(&["t"]), Dialect::PostgreSQL);
+        assert_eq!(relation.unwrap(), Relation::from("t"));
+
+        let relation = Relation::try_from_dialect(object_name(&["s", "t"]), Dialect::PostgreSQL);
+        let relation = relation.unwrap();
+        assert_eq!(relation.schema, Some("s".into()));
+        assert_eq!(relation.name, "t");
+    }
+
+    #[test]
+    fn relation_from_three_part_object_name() {
+        let relation =
+            Relation::try_from_dialect(object_name(&["d", "s", "t"]), Dialect::PostgreSQL);
+        assert_eq!(
+            relation.unwrap(),
+            Relation::new(Some("s".into()), "t".into()).with_catalog(Some("d".into()))
+        );
+
+        let result = Relation::try_from_dialect(object_name(&["d", "s", "t"]), Dialect::MySQL);
+        assert_matches!(
+            result,
+            Err(AstConversionError::Unsupported(msg)) if msg.contains("more than two parts")
+        );
+    }
+
+    #[test]
+    fn relation_from_four_part_object_name_is_unsupported() {
+        let result =
+            Relation::try_from_dialect(object_name(&["a", "d", "s", "t"]), Dialect::PostgreSQL);
+        assert_matches!(
+            result,
+            Err(AstConversionError::Unsupported(msg)) if msg.contains("more than three parts")
+        );
+    }
+
+    #[test]
+    fn column_from_four_part_name() {
+        let idents = ["d", "s", "t", "c"].map(Ident::new).to_vec();
+        let column = Column::try_from_dialect(idents.clone(), Dialect::PostgreSQL).unwrap();
+        assert_eq!(column.name, "c");
+        assert_eq!(
+            column.table,
+            Some(Relation::new(Some("s".into()), "t".into()).with_catalog(Some("d".into())))
+        );
+
+        let result = Column::try_from_dialect(idents, Dialect::MySQL);
+        assert_matches!(
+            result,
+            Err(AstConversionError::Unsupported(msg)) if msg.contains("more than three parts")
+        );
+    }
+
+    #[test]
+    fn column_from_five_part_name_is_unsupported() {
+        let idents = ["a", "d", "s", "t", "c"].map(Ident::new).to_vec();
+        let result = Column::try_from_dialect(idents, Dialect::PostgreSQL);
+        assert_matches!(
+            result,
+            Err(AstConversionError::Unsupported(msg)) if msg.contains("more than four parts")
+        );
+    }
+}

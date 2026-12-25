@@ -4,10 +4,9 @@ use std::convert::{TryFrom, TryInto};
 
 use itertools::Itertools;
 use readyset_client::{KeyComparison, ReplayKeys};
-use readyset_data::Bound;
+use readyset_data::{Bound, hash_row, rows_identical};
 use readyset_errors::{ReadySetResult, invariant};
 use readyset_util::Indices;
-use readyset_util::hash::hash;
 use readyset_util::intervals::{cmp_endbound, cmp_startbound};
 use readyset_util::ranges::RangeBounds;
 use serde::{Deserialize, Serialize};
@@ -97,7 +96,9 @@ impl BagUnionState {
     /// Process a single record through the bag union state, and return whether that record should
     /// be emitted
     fn process(&mut self, from_side: Side, record: &Record) -> bool {
-        let row_hash = hash(record.row());
+        // Equal rows share a count, because a parent can delete a row with a record spelled
+        // differently from the one it inserted.
+        let row_hash = hash_row(record.row());
         match self.state.entry(row_hash) {
             hash_map::Entry::Occupied(mut entry) => {
                 // If we already have state for this row, just update the size accordingly
@@ -144,6 +145,36 @@ impl BagUnionState {
             }
         }
     }
+
+    /// Processes a batch of records from one side and keeps only the ones to emit.
+    ///
+    /// An update between equal values with different spelling, such as a change of letter case
+    /// under a case-insensitive collation, arrives as a delete and an insert of equal rows. When
+    /// the union holds both back, it emits them anyway so the new spelling reaches the reader.
+    /// Counting the pair leaves the state as it was.
+    fn process_batch(&mut self, from_side: Side, records: &mut Records) {
+        let mut keep = Vec::with_capacity(records.len());
+        let mut held_deletes: HashMap<u64, Vec<usize>> = HashMap::new();
+        for (i, rec) in records.iter().enumerate() {
+            keep.push(self.process(from_side, rec));
+            if keep[i] {
+                continue;
+            }
+            let row = rec.row();
+            if !rec.is_positive() {
+                held_deletes.entry(hash_row(row)).or_default().push(i);
+            } else if let Some(deletes) = held_deletes.get_mut(&hash_row(row)) {
+                let is_respelling =
+                    |&j: &usize| records[j].row() == row && !rows_identical(records[j].row(), row);
+                if let Some(n) = deletes.iter().position(is_respelling) {
+                    keep[deletes.remove(n)] = true;
+                    keep[i] = true;
+                }
+            }
+        }
+        let mut keep = keep.into_iter();
+        records.retain(|_| keep.next() == Some(true));
+    }
 }
 
 fn process_records(
@@ -181,7 +212,7 @@ fn process_records(
         } else {
             Side::Right
         };
-        results.retain(|rec| bus.process(parent, rec));
+        bus.process_batch(parent, &mut results);
     }
 
     Ok(results)
@@ -1445,6 +1476,7 @@ mod tests {
     mod bag_union {
         use std::cmp::max;
 
+        use readyset_data::Collation;
         use test_strategy::{Arbitrary, proptest};
         use test_utils::tags;
 
@@ -1510,6 +1542,22 @@ mod tests {
             assert_eq!(u.one_row(r, right_row.clone(), false), Default::default());
             assert_eq!(u.one_row(r, right_row.clone(), false), Default::default());
             assert_eq!(u.one_row(r, right_row, false), vec![left_row].into());
+        }
+
+        #[test]
+        fn bag_union_passes_on_an_update_between_equal_values() {
+            let (mut u, l, r) = setup(DuplicateMode::BagUnion);
+            let ci = |s| DfValue::from_str_and_collation(s, Collation::Utf8AiCi);
+            let left = |s| vec![1.into(), ci(s)];
+            let right = |s| vec![1.into(), "skipped".into(), ci(s)];
+            let (old, new) = ("cafe", "Café");
+            let update = vec![Record::Negative(left(old)), Record::Positive(left(new))];
+
+            assert_eq!(u.one_row(l, left(old), false), vec![left(old)].into());
+            assert_eq!(u.one_row(r, right(old), false), Default::default());
+            assert_eq!(u.one(l, update.clone(), false), update.clone().into());
+            let right_update = vec![Record::Negative(right(old)), Record::Positive(right(new))];
+            assert_eq!(u.one(r, right_update, false), update.into());
         }
     }
 }

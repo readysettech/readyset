@@ -3,6 +3,8 @@
 //! for some queries for which we don't otherwise have coverage. Likely, these should be replaced by
 //! tests of actual relevant cache functionality.
 
+use std::assert_matches;
+
 use readyset_sql::{
     Dialect, DialectDisplay,
     ast::{
@@ -225,6 +227,47 @@ fn mysql_create_table_with_mixed_functional_index() {
 }
 
 #[test]
+fn limit_offset_non_integer_bounds() {
+    for value in ["2.5", "-1.5", "0.0", "-0.0", "NULL"] {
+        for statement in [
+            format!("SELECT * FROM t LIMIT {value}"),
+            format!("SELECT * FROM t LIMIT 5 OFFSET {value}"),
+        ] {
+            check_parse_postgres!(&statement);
+            check_parse_fails!(Dialect::MySQL, &statement, "");
+        }
+        check_parse_fails!(
+            Dialect::MySQL,
+            &format!("SELECT * FROM t LIMIT {value}, 10"),
+            ""
+        );
+    }
+}
+
+#[test]
+fn limit_offset_quoted_bounds() {
+    for value in ["'5'", "'2.5'", "'-1.5'", "'0.0'", "'-0.0'"] {
+        for statement in [
+            format!("SELECT * FROM t LIMIT {value}"),
+            format!("SELECT * FROM t LIMIT 5 OFFSET {value}"),
+        ] {
+            parse_query_with_config(
+                ParsingPreset::OnlySqlparser,
+                Dialect::PostgreSQL,
+                &statement,
+            )
+            .unwrap_or_else(|e| panic!("Failed to parse PostgreSQL query: {statement}: {e}"));
+            check_parse_fails!(Dialect::MySQL, &statement, "");
+        }
+        check_parse_fails!(
+            Dialect::MySQL,
+            &format!("SELECT * FROM t LIMIT {value}, 10"),
+            ""
+        );
+    }
+}
+
+#[test]
 fn union() {
     check_parse_both!("SELECT a FROM b UNION SELECT c FROM d;");
     check_parse_both!("SELECT a FROM b UNION DISTINCT SELECT c FROM d;");
@@ -266,6 +309,39 @@ fn mysql_variable_scope() {
     check_mysql_variable_scope("SET GLOBAL var = 1;", &[VariableScope::Global]);
 }
 
+/// Readyset's own `readyset.` settings parse as one dotted variable name. Only sqlparser
+/// accepts them.
+#[test]
+fn mysql_readyset_variables() {
+    for (sql, scope) in [
+        ("SET readyset.wait_on_write_ms = 1", VariableScope::Local),
+        (
+            "SET SESSION readyset.wait_on_write_ms = 1",
+            VariableScope::Session,
+        ),
+        (
+            "SET @@session.readyset.wait_on_write_ms = 1",
+            VariableScope::Session,
+        ),
+        (
+            "SET @@global.readyset.wait_on_write_ms = 1",
+            VariableScope::Global,
+        ),
+    ] {
+        let query = parse_query_with_config(ParsingPreset::OnlySqlparser, Dialect::MySQL, sql);
+        let Ok(SqlQuery::Set(SetStatement::Variable(SetVariables { variables }))) = query else {
+            panic!("{sql:?} parsed as {query:?}");
+        };
+        let [(variable, _)] = &variables[..] else {
+            panic!("{sql:?} set {variables:?}");
+        };
+        assert_eq!(variable.name, "readyset.wait_on_write_ms", "{sql:?}");
+        assert_eq!(variable.scope, scope, "{sql:?}");
+    }
+    let other = "SET validate_password.length = 1";
+    assert!(parse_query_with_config(ParsingPreset::OnlySqlparser, Dialect::MySQL, other).is_err());
+}
+
 #[test]
 fn mysql_multiple_variables() {
     let sql = "SET @var1 = 1, @@global.var2 = 2, @@session.var3 = 3, @@local.var4 = 4, LOCAL var5 = 5, SESSION var6 = 6, GLOBAL var7 = 7;";
@@ -298,6 +374,14 @@ fn postgres_variable_scope() {
         "SET SESSION var = 1;",
         Some(PostgresParameterScope::Session),
     );
+}
+
+#[test]
+fn postgres_negative_parameter_value() {
+    for value in ["-8", "-0.0", "-0.5", "-99.5"] {
+        check_parse_postgres!(&format!("SET timezone = {value}"));
+        check_parse_postgres!(&format!("SET timezone TO {value}"));
+    }
 }
 
 #[test]
@@ -336,10 +420,7 @@ fn select_limit_without_table() {
 fn alter_drop_foreign_key() {
     assert_eq!(
         SqlQuery::AlterTable(AlterTableStatement {
-            table: readyset_sql::ast::Relation {
-                schema: None,
-                name: "orderitem".into()
-            },
+            table: readyset_sql::ast::Relation::new(None, "orderitem".into()),
             definitions: Ok(vec![AlterTableDefinition::DropForeignKey {
                 name: SqlIdentifier::from("orderitem_ibfk_1"),
             }]),
@@ -347,6 +428,15 @@ fn alter_drop_foreign_key() {
         }),
         check_parse_mysql!("ALTER TABLE `orderitem` DROP FOREIGN KEY `orderitem_ibfk_1`")
     );
+
+    let plain = check_parse_mysql!("ALTER TABLE orderitem DROP FOREIGN KEY orderitem_ibfk_1");
+    for sql in [
+        "ALTER TABLE orderitem DROP FOREIGN KEY orderitem_ibfk_1 CASCADE",
+        "ALTER TABLE orderitem DROP FOREIGN KEY orderitem_ibfk_1 RESTRICT",
+    ] {
+        let query = parse_query_with_config(ParsingPreset::OnlySqlparser, Dialect::MySQL, sql);
+        assert_eq!(query.unwrap(), plain, "{sql}");
+    }
 }
 
 #[test]
@@ -653,6 +743,30 @@ fn compound_select_cases() {
     check_parse_both!(
         "WITH cte AS (SELECT id FROM users) SELECT id FROM cte UNION SELECT id FROM admins;"
     );
+    check_parse_both!(
+        "WITH cte AS (SELECT id FROM users) SELECT id FROM cte UNION SELECT id FROM admins ORDER BY id LIMIT 5;"
+    );
+    check_parse_both!(
+        "WITH cte AS (SELECT id FROM users) SELECT id FROM cte UNION SELECT id FROM t2 UNION SELECT id FROM t3;"
+    );
+    check_parse_both!(
+        "WITH cte AS (SELECT id FROM users) SELECT id FROM cte INTERSECT SELECT id FROM admins;"
+    );
+    check_parse_fails!(
+        Dialect::MySQL,
+        "WITH RECURSIVE cte AS (SELECT id FROM users) SELECT id FROM cte UNION SELECT id FROM admins;",
+        "WITH RECURSIVE in a compound SELECT"
+    );
+    check_parse_fails!(
+        Dialect::MySQL,
+        "WITH cte(id) AS (SELECT id FROM users) SELECT id FROM cte UNION SELECT id FROM admins;",
+        "CTE column list"
+    );
+    check_parse_fails!(
+        Dialect::PostgreSQL,
+        "WITH cte AS MATERIALIZED (SELECT id FROM users) SELECT id FROM cte UNION SELECT id FROM admins;",
+        "MATERIALIZED in a compound SELECT"
+    );
     check_parse_fails!(
         Dialect::PostgreSQL,
         "(SELECT a FROM t1 INTERSECT SELECT a FROM t2) ORDER BY a;",
@@ -801,12 +915,8 @@ fn explain_materialization_roundtrip() {
 
 #[test]
 fn values_clause_in_join() {
-    check_parse_postgres!(
-        "SELECT v.a FROM (VALUES (1), (2)) AS v(a) CROSS JOIN categories c"
-    );
-    check_parse_mysql!(
-        "SELECT v.a FROM (VALUES ROW(1), ROW(2)) AS v(a) CROSS JOIN categories c"
-    );
+    check_parse_postgres!("SELECT v.a FROM (VALUES (1), (2)) AS v(a) CROSS JOIN categories c");
+    check_parse_mysql!("SELECT v.a FROM (VALUES ROW(1), ROW(2)) AS v(a) CROSS JOIN categories c");
     check_parse_postgres!(
         "SELECT v.a, v.b FROM (VALUES (1, 'x'), (2, 'y')) AS v(a, b) CROSS JOIN categories c"
     );
@@ -817,12 +927,8 @@ fn values_clause_in_join() {
 
 #[test]
 fn values_clause_roundtrip() {
-    check_rt_postgres!(
-        "SELECT v.a FROM (VALUES (1), (2)) AS v(a) CROSS JOIN categories c"
-    );
-    check_rt_mysql!(
-        "SELECT v.a FROM (VALUES ROW(1), ROW(2)) AS v(a) CROSS JOIN categories c"
-    );
+    check_rt_postgres!("SELECT v.a FROM (VALUES (1), (2)) AS v(a) CROSS JOIN categories c");
+    check_rt_mysql!("SELECT v.a FROM (VALUES ROW(1), ROW(2)) AS v(a) CROSS JOIN categories c");
     check_rt_postgres!(
         "SELECT v.a, v.b FROM (VALUES (1, 'x'), (2, 'y')) AS v(a, b) CROSS JOIN categories c"
     );
@@ -895,18 +1001,19 @@ fn key_part_expression() {
         }
         stmt => panic!("expected CreateTableStatement, got {stmt:?}"),
     }
-    // We should throw away the unsupported part and succeed overall
-    match check_parse_mysql!(
-        r#"ALTER TABLE blobs ADD INDEX index_blobs_on_id ((CAST(jsonblob->>"$.id" AS UNSIGNED)));"#
-    ) {
-        SqlQuery::AlterTable(AlterTableStatement {
-            table, definitions, ..
-        }) => {
-            assert_eq!(table.name, "blobs");
-            assert!(
-                definitions.is_err(),
-                "Expected unsupported definitions: {definitions:?}"
-            )
+    match parse_query_with_config(
+        ParsingPreset::OnlySqlparser,
+        Dialect::MySQL,
+        r#"ALTER TABLE blobs ADD INDEX index_blobs_on_id ((CAST(jsonblob->>"$.id" AS UNSIGNED)));"#,
+    )
+    .expect("ADD INDEX with functional key part should parse")
+    {
+        SqlQuery::AlterTable(AlterTableStatement { definitions, .. }) => {
+            assert_matches!(
+                definitions.as_deref(),
+                Ok([AlterTableDefinition::AddKey(_)]),
+                "expected AddKey, got {definitions:?}"
+            );
         }
         stmt => panic!("expected AlterTableStatement, got {stmt:?}"),
     };
@@ -1056,9 +1163,7 @@ fn create_shallow_cache_milliseconds() {
     check_parse_both!(
         "CREATE SHALLOW CACHE POLICY TTL 500 MILLISECONDS FROM SELECT * FROM t WHERE id = $1"
     );
-    check_parse_both!(
-        "CREATE SHALLOW CACHE POLICY TTL 500 MS FROM SELECT * FROM t WHERE id = $1"
-    );
+    check_parse_both!("CREATE SHALLOW CACHE POLICY TTL 500 MS FROM SELECT * FROM t WHERE id = $1");
     check_parse_both!(
         "CREATE SHALLOW CACHE POLICY TTL 500 MS REFRESH 100 MS FROM SELECT * FROM t WHERE id = $1"
     );
@@ -1066,9 +1171,7 @@ fn create_shallow_cache_milliseconds() {
     check_parse_both!(
         "CREATE SHALLOW CACHE POLICY TTL 5 SECONDS REFRESH 500 MS FROM SELECT * FROM t WHERE id = $1"
     );
-    check_parse_both!(
-        "CREATE SHALLOW CACHE COALESCE 250 MS FROM SELECT * FROM t WHERE id = $1"
-    );
+    check_parse_both!("CREATE SHALLOW CACHE COALESCE 250 MS FROM SELECT * FROM t WHERE id = $1");
 }
 
 #[test]
@@ -1410,6 +1513,8 @@ fn create_view() {
     check_parse_postgres!(
         r#"CREATE VIEW "v1" AS SELECT t1.i FROM (t1 JOIN t2 ON ((t1.i = t2.j)))"#
     );
+    check_parse_both!("CREATE VIEW v AS SELECT a FROM b INTERSECT SELECT c FROM d");
+    check_parse_both!("CREATE VIEW v AS SELECT a FROM b EXCEPT SELECT c FROM d");
 }
 
 #[test]
@@ -1685,6 +1790,13 @@ fn alter_table_add_column_position_after_special_chars() {
 }
 
 #[test]
+fn alter_table_replica_identity() {
+    for identity in ["DEFAULT", "FULL", "NOTHING", "USING INDEX some_index"] {
+        check_rt_both!(&format!("ALTER TABLE t REPLICA IDENTITY {identity}"));
+    }
+}
+
+#[test]
 fn table_alias_with_column_renaming() {
     for (query, expected_aliases) in &[
         (
@@ -1709,10 +1821,7 @@ fn table_alias_with_column_renaming() {
         };
 
         let table_expr = select.tables.first().expect("Expected at least one table");
-        assert_eq!(
-            table_expr.alias.as_ref().map(|a| a.as_str()),
-            Some("u"),
-        );
+        assert_eq!(table_expr.alias.as_ref().map(|a| a.as_str()), Some("u"),);
 
         let aliases: Vec<&str> = table_expr
             .column_aliases
@@ -1720,5 +1829,17 @@ fn table_alias_with_column_renaming() {
             .map(|a| a.as_str())
             .collect();
         assert_eq!(aliases, *expected_aliases);
+    }
+}
+
+#[test]
+fn three_part_relation_name() {
+    check_parse_both!("SELECT * FROM a.b");
+    for sql in [
+        "SELECT * FROM a.b.c",
+        "INSERT INTO a.b.c VALUES (1)",
+        "CREATE TABLE a.b.c (x INT)",
+    ] {
+        check_parse_fails!(Dialect::MySQL, sql, "more than two parts");
     }
 }

@@ -66,7 +66,7 @@ struct ReplaceLiteralsWithPlaceholdersVisitor {
 }
 
 impl<'ast> VisitorMut<'ast> for ReplaceLiteralsWithPlaceholdersVisitor {
-    type Error = std::convert::Infallible;
+    type Error = !;
 
     fn visit_literal(&mut self, literal: &'ast mut Literal) -> Result<(), Self::Error> {
         self.out.push(mem::replace(
@@ -85,7 +85,7 @@ trait ReplaceLiteralsWithPlaceholders {
 impl ReplaceLiteralsWithPlaceholders for SelectStatement {
     fn replace_literals(&mut self) -> Vec<Literal> {
         let mut visitor = ReplaceLiteralsWithPlaceholdersVisitor::default();
-        let Ok(()) = visitor.visit_select_statement(self);
+        visitor.visit_select_statement(self);
         visitor.out
     }
 }

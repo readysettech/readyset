@@ -11,7 +11,7 @@
 
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
@@ -62,6 +62,14 @@ pub struct StandaloneAuthority {
 }
 
 impl StandaloneAuthority {
+    /// Return the path of the database that [`StandaloneAuthority::new`] opens for `deployment` in
+    /// the directory `path`.
+    pub fn db_path(path: &Path, deployment: &str) -> PathBuf {
+        let mut path = path.join(deployment);
+        path.set_extension("auth");
+        path
+    }
+
     pub fn new(path: &str, deployment: &str) -> Result<Self, Error> {
         let mut db_store = SHARED_STORE.get_or_init(Default::default).lock();
         // Open or create a database at path, with the name ${deployment}.auth. This will ensure
@@ -70,12 +78,11 @@ impl StandaloneAuthority {
         let state = match db_store.entry(deployment.to_string()) {
             Entry::Occupied(e) => e.get().clone(),
             Entry::Vacant(e) => {
-                let mut path: PathBuf = path.into();
+                let path: PathBuf = path.into();
                 if !path.is_dir() {
                     std::fs::create_dir_all(&path)?;
                 }
-                path.push(deployment);
-                path.set_extension("auth");
+                let path = Self::db_path(&path, deployment);
 
                 let mut options = rocksdb::Options::default();
                 options.create_if_missing(true);
@@ -370,7 +377,6 @@ mod tests {
         let worker = WorkerDescriptor {
             worker_uri: Url::parse("http://127.0.0.1").unwrap(),
             reader_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)), 1234),
-            domain_scheduling_config: Default::default(),
             leader_eligible: true,
         };
 
@@ -551,6 +557,7 @@ mod tests {
                 let ddl_req = CacheDDLRequest {
                     unparsed_stmt: stmt.to_string(),
                     schema_search_path: vec![],
+                    catalog: None,
                     dialect: Dialect::DEFAULT_POSTGRESQL,
                     cache_name: None,
                 };
@@ -588,11 +595,13 @@ mod tests {
                 unparsed_stmt: "CREATE TABLE s.t (a INT)".to_string(),
                 schema_search_path: vec!["s".into()],
                 dialect: Dialect::DEFAULT_POSTGRESQL,
+                catalog: None,
             },
             SchemaCatalogEntry {
                 unparsed_stmt: "CREATE VIEW s.v AS SELECT a FROM s.t".to_string(),
                 schema_search_path: vec!["s".into()],
                 dialect: Dialect::DEFAULT_POSTGRESQL,
+                catalog: Some("db2".into()),
             },
         ];
         authority
@@ -606,6 +615,7 @@ mod tests {
             unparsed_stmt: "CREATE TABLE s.u (b TEXT)".to_string(),
             schema_search_path: vec!["s".into()],
             dialect: Dialect::DEFAULT_POSTGRESQL,
+            catalog: None,
         }];
         authority
             .overwrite_schema_catalog(next.clone())
@@ -616,6 +626,93 @@ mod tests {
         // Empty overwrite clears.
         authority.overwrite_schema_catalog(vec![]).await.unwrap();
         assert!(authority.schema_catalog_entries().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn replication_catalogs_first_write_wins() {
+        let dir = tempdir().unwrap();
+        let authority = Arc::new(
+            StandaloneAuthority::new(
+                dir.path().to_str().unwrap(),
+                "replication_catalogs_first_write_wins",
+            )
+            .unwrap(),
+        );
+
+        assert_eq!(authority.load_replication_catalogs().await.unwrap(), None);
+        let first = vec!["db2".to_owned(), "db3".to_owned()];
+        for bootstrap in [first.clone(), vec![]] {
+            assert_eq!(
+                authority
+                    .load_or_init_replication_catalogs(bootstrap)
+                    .await
+                    .unwrap(),
+                first
+            );
+        }
+        assert_eq!(
+            authority.load_replication_catalogs().await.unwrap(),
+            Some(first)
+        );
+    }
+
+    #[tokio::test]
+    async fn add_replication_catalogs_checks_expected_list() {
+        let dir = tempdir().unwrap();
+        let authority = Arc::new(
+            StandaloneAuthority::new(dir.path().to_str().unwrap(), "add_replication_catalogs")
+                .unwrap(),
+        );
+
+        let first = vec!["db2".to_owned()];
+        let added = authority
+            .add_replication_catalogs(vec![], first.clone())
+            .await
+            .unwrap();
+        assert_eq!(added, first);
+
+        // The stored list is no longer empty.
+        let err = authority
+            .add_replication_catalogs(vec![], vec!["db3".to_owned()])
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("changed"), "{err}");
+
+        let both = vec!["db2".to_owned(), "db3".to_owned()];
+        let added = authority
+            .add_replication_catalogs(first, vec!["db3".to_owned()])
+            .await
+            .unwrap();
+        assert_eq!(added, both);
+        assert_eq!(
+            authority.load_replication_catalogs().await.unwrap(),
+            Some(both)
+        );
+    }
+
+    #[tokio::test]
+    async fn remove_replication_catalogs_keeps_other_catalogs() {
+        let dir = tempdir().unwrap();
+        let authority = Arc::new(
+            StandaloneAuthority::new(dir.path().to_str().unwrap(), "remove_replication_catalogs")
+                .unwrap(),
+        );
+
+        let stored = vec!["db2".to_owned(), "db3".to_owned(), "db4".to_owned()];
+        authority
+            .add_replication_catalogs(vec![], stored)
+            .await
+            .unwrap();
+        let kept = vec!["db3".to_owned()];
+        let removed = authority
+            .remove_replication_catalogs(vec!["db2".to_owned(), "db4".to_owned()])
+            .await
+            .unwrap();
+        assert_eq!(removed, kept);
+        assert_eq!(
+            authority.load_replication_catalogs().await.unwrap(),
+            Some(kept)
+        );
     }
 
     #[tokio::test]

@@ -20,6 +20,7 @@ use readyset_sql::ast::SqlIdentifier;
 use readyset_sql::ast::TrxCachePolicy;
 use readyset_sql::{DialectDisplay, ast::Literal};
 use readyset_sql_passes::InlineLiterals;
+use readyset_sql_passes::adapter_rewrites;
 use readyset_util::redacted::Sensitive;
 use readyset_util::shutdown::ShutdownReceiver;
 use schema_catalog::{RewriteContext, SchemaCatalogHandle, SchemaGeneration};
@@ -249,13 +250,26 @@ impl MigrationHandler {
             .or_insert_with(Instant::now);
 
         let result = match self
-            .rewrite_context(view_request.schema_search_path.clone())
+            .rewrite_context(
+                view_request.schema_search_path.clone(),
+                view_request.catalog.clone(),
+            )
             .await
         {
             Ok(rewrite_context) => {
-                self.noria
-                    .prepare_select(view_request.statement.clone(), true, &rewrite_context)
-                    .await
+                let mut statement = view_request.statement.clone();
+                match adapter_rewrites::rewrite_query(
+                    &mut statement,
+                    self.noria.rewrite_params(),
+                    &rewrite_context,
+                ) {
+                    Ok(params) => {
+                        self.noria
+                            .prepare_select(statement, params, true, &rewrite_context)
+                            .await
+                    }
+                    Err(e) => Err(e),
+                }
             }
             Err(e) => Err(e),
         };
@@ -328,7 +342,8 @@ impl MigrationHandler {
         let req = ViewCreateRequest::new(
             view_request.statement.clone().inline_literals(&mapping),
             view_request.schema_search_path.clone(),
-        );
+        )
+        .with_catalog(view_request.catalog.clone());
 
         self.noria
             .handle_create_cached_query(
@@ -372,6 +387,7 @@ impl MigrationHandler {
         let qname = QueryId::from_select(
             &view_request.statement,
             view_request.schema_search_path.as_slice(),
+            view_request.catalog.as_ref(),
         );
 
         let schema_generation = match self.schema_catalog_handle.get_catalog_retrying().await {
@@ -393,7 +409,8 @@ impl MigrationHandler {
             ),
             self.dialect,
         )
-        .with_schema_search_path(view_request.schema_search_path.clone());
+        .with_schema_search_path(view_request.schema_search_path.clone())
+        .with_catalog(view_request.catalog.clone());
         match controller.dry_run(changelist).await {
             Ok(_) => {
                 self.start_time.remove(view_request);
@@ -436,11 +453,13 @@ impl MigrationHandler {
     async fn rewrite_context(
         &self,
         search_path: Vec<SqlIdentifier>,
+        catalog: Option<SqlIdentifier>,
     ) -> ReadySetResult<RewriteContext> {
         Ok(RewriteContext::new(
             self.dialect,
             self.schema_catalog_handle.get_catalog().await?,
             search_path,
+            catalog,
         ))
     }
 }

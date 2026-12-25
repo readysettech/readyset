@@ -26,16 +26,18 @@
 //! ```
 
 use std::env;
-use std::sync::{Arc, RwLock};
 #[cfg(feature = "failure_injection")]
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, RwLock};
+use std::time::Duration;
 
 use database_utils::{DatabaseURL, UpstreamConfig as Config};
 #[cfg(feature = "failure_injection")]
 use fail::FailScenario;
+use mysql_async::consts::{CapabilityFlags, SessionStateType};
 use mysql_async::prelude::Queryable;
-use readyset_client::ReadySetHandle;
 use readyset_client::consensus::{Authority, LocalAuthority, LocalAuthorityStore};
+use readyset_client::ReadySetHandle;
 use readyset_data::{DfValue, Dialect};
 use readyset_errors::ReadySetResult;
 use readyset_server::Builder;
@@ -46,10 +48,13 @@ use readyset_telemetry_reporter::TelemetrySender;
 use readyset_util::failpoints;
 use readyset_util::retry_with_exponential_backoff;
 use readyset_util::shutdown::ShutdownSender;
+use replication_offset::{GtidSet, WritePosition, WriteWait};
 use replicators::table_filter::TableFilter;
+use replicators::write_watermark::WriteWatermark;
 use replicators::{ControllerMessage, NoriaAdapter, ReplicatorMessage};
 use test_utils::{tags, upstream};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
+use tokio::sync::Semaphore;
 use tracing::error;
 
 /// The database name used for GTID tests
@@ -90,9 +95,9 @@ impl TestChannel {
         use ControllerMessage::*;
         loop {
             match self.rx.recv().await {
-                Some(SnapshotDone) => return Ok(()),
+                Some(SnapshotDone { .. }) => return Ok(()),
                 Some(UnrecoverableError(e)) => return Err(e),
-                Some(RecoverableError(e)) => return Err(e),
+                Some(RecoverableError { error, .. }) => return Err(error),
                 Some(_) => continue,
                 None => return Err(readyset_errors::internal_err!("Channel closed")),
             }
@@ -172,6 +177,7 @@ struct TestHandle {
     controller_rx: Option<TestChannel>,
     #[allow(dead_code)]
     replicator_tx: Option<UnboundedSender<ReplicatorMessage>>,
+    write_watermark: WriteWatermark,
 }
 
 impl Drop for TestHandle {
@@ -224,6 +230,7 @@ impl TestHandle {
             replication_rt: None,
             controller_rx: None,
             replicator_tx: None,
+            write_watermark: WriteWatermark::default(),
         };
 
         handle.replicator_tx = Some(
@@ -267,12 +274,14 @@ impl TestHandle {
             cdc_db_url,
             ..config.unwrap_or_default()
         };
+        let write_watermark = self.write_watermark.clone();
 
         runtime.spawn(async move {
             let Err(error) = NoriaAdapter::start(
                 controller,
                 &config,
                 &url,
+                None,
                 &mut table_filter,
                 &controller_tx,
                 &mut replicator_rx,
@@ -282,7 +291,9 @@ impl TestHandle {
                 parsing_preset,
                 tokio::sync::mpsc::unbounded_channel().0, // table_status_tx sink
                 Arc::new(RwLock::new(None)),
+                write_watermark,
                 &std::sync::atomic::AtomicBool::new(false),
+                &Arc::new(Semaphore::new(config.max_parallel_snapshot_tables())),
             )
             .await;
             error!(%error, "Error in replicator");
@@ -337,17 +348,14 @@ impl TestHandle {
             .extend_recipe(ChangeList::from_changes(
                 vec![
                     Change::Drop {
-                        name: Relation {
-                            schema: Some(schema.into()),
-                            name: query_name.clone().into(),
-                        },
+                        name: Relation::new(Some(schema.into()), query_name.clone().into()),
                         if_exists: true,
                     },
                     Change::CreateCache(CreateCache {
-                        name: Some(Relation {
-                            schema: Some(schema.into()),
-                            name: query_name.clone().into(),
-                        }),
+                        name: Some(Relation::new(
+                            Some(schema.into()),
+                            query_name.clone().into(),
+                        )),
                         statement: Box::new(
                             parse_select(readyset_sql::Dialect::MySQL, select_stmt.clone())
                                 .unwrap(),
@@ -363,10 +371,7 @@ impl TestHandle {
         let mut getter = self
             .controller()
             .await
-            .view(Relation {
-                schema: Some(schema.into()),
-                name: query_name.into(),
-            })
+            .view(Relation::new(Some(schema.into()), query_name.into()))
             .await?
             .into_reader_handle()
             .unwrap();
@@ -882,12 +887,9 @@ async fn gtid_crash_recovery() {
     };
 
     // Start Readyset and wait for snapshot
-    let (mut ctx, shutdown_tx) = TestHandle::start_noria(
-        url.to_string(),
-        Some(config.clone()),
-    )
-    .await
-    .unwrap();
+    let (mut ctx, shutdown_tx) = TestHandle::start_noria(url.to_string(), Some(config.clone()))
+        .await
+        .unwrap();
     ctx.controller_rx
         .as_mut()
         .unwrap()
@@ -955,13 +957,9 @@ async fn gtid_crash_recovery() {
     // Restart the replicator - it should recover and apply remaining events
     let telemetry_sender = TelemetrySender::new_no_op();
     ctx.replicator_tx = Some(
-        ctx.start_repl(
-            Some(config),
-            telemetry_sender,
-            ParsingPreset::for_tests(),
-        )
-        .await
-        .unwrap(),
+        ctx.start_repl(Some(config), telemetry_sender, ParsingPreset::for_tests())
+            .await
+            .unwrap(),
     );
     ctx.controller_rx
         .as_mut()
@@ -1044,12 +1042,9 @@ async fn gtid_crash_recovery_with_post_crash_transactions() {
         ..Default::default()
     };
 
-    let (mut ctx, shutdown_tx) = TestHandle::start_noria(
-        url.to_string(),
-        Some(config.clone()),
-    )
-    .await
-    .unwrap();
+    let (mut ctx, shutdown_tx) = TestHandle::start_noria(url.to_string(), Some(config.clone()))
+        .await
+        .unwrap();
     ctx.controller_rx
         .as_mut()
         .unwrap()
@@ -1130,13 +1125,9 @@ async fn gtid_crash_recovery_with_post_crash_transactions() {
     // 2. Process GTID B: apply all 3 rows without any skipping
     let telemetry_sender = TelemetrySender::new_no_op();
     ctx.replicator_tx = Some(
-        ctx.start_repl(
-            Some(config),
-            telemetry_sender,
-            ParsingPreset::for_tests(),
-        )
-        .await
-        .unwrap(),
+        ctx.start_repl(Some(config), telemetry_sender, ParsingPreset::for_tests())
+            .await
+            .unwrap(),
     );
     ctx.controller_rx
         .as_mut()
@@ -1655,12 +1646,9 @@ async fn gtid_tag_crash_recovery() {
     };
 
     // Start Readyset and wait for snapshot
-    let (mut ctx, shutdown_tx) = TestHandle::start_noria(
-        url.to_string(),
-        Some(config.clone()),
-    )
-    .await
-    .unwrap();
+    let (mut ctx, shutdown_tx) = TestHandle::start_noria(url.to_string(), Some(config.clone()))
+        .await
+        .unwrap();
     ctx.controller_rx
         .as_mut()
         .unwrap()
@@ -1739,13 +1727,9 @@ async fn gtid_tag_crash_recovery() {
     // Restart the replicator — it should recover and apply remaining events
     let telemetry_sender = TelemetrySender::new_no_op();
     ctx.replicator_tx = Some(
-        ctx.start_repl(
-            Some(config),
-            telemetry_sender,
-            ParsingPreset::for_tests(),
-        )
-        .await
-        .unwrap(),
+        ctx.start_repl(Some(config), telemetry_sender, ParsingPreset::for_tests())
+            .await
+            .unwrap(),
     );
     ctx.controller_rx
         .as_mut()
@@ -1975,6 +1959,107 @@ async fn gtid_ddl_replication() {
         );
     }
 
+    client.stop().await;
+    ctx.stop().await;
+    shutdown_tx.shutdown().await;
+}
+
+/// Runs `query` on a connection that tracks its own GTIDs, and returns the GTID of the
+/// transaction it committed.
+async fn committed_gtid(conn: &mut mysql_async::Conn, query: &str) -> WritePosition {
+    conn.query_drop(query).await.unwrap();
+    let ok = conn
+        .last_ok_packet()
+        .expect("the query ends in an OK packet");
+    let states = ok.session_state_info().unwrap();
+    let gtids = states
+        .iter()
+        .find(|state| state.data_type() == SessionStateType::SESSION_TRACK_GTIDS)
+        .expect("the upstream reports the committed transaction's GTID");
+    WritePosition::Gtids(GtidSet::parse_session_track(gtids.data_ref()).unwrap())
+}
+
+/// Asserts that the replicator publishes the writes at `position` as applied.
+async fn assert_applied(ctx: &TestHandle, position: &WritePosition) {
+    let wait = ctx
+        .write_watermark
+        .wait_for(position, Duration::from_secs(30));
+    assert_eq!(wait.await, WriteWait::Applied);
+}
+
+/// A writer that waits on its transaction's GTID finds its write in the caches once the wait
+/// returns, also when the transaction wrote only tables Readyset does not replicate, or was a
+/// DDL Readyset has no use for.
+#[tokio::test(flavor = "multi_thread")]
+#[tags(serial)]
+#[upstream(mysql, modern, gtid)]
+async fn gtid_write_markers_publish_applied_transactions() {
+    readyset_tracing::init_test_logging();
+    let url = mysql_url();
+    let mut client = DbConnection::connect(&url).await.unwrap();
+    client
+        .query(
+            "CREATE TABLE gtid_marker_t (id INT PRIMARY KEY, val INT);
+             INSERT INTO gtid_marker_t VALUES (1, 100);
+             DROP SCHEMA IF EXISTS gtid_marker_other;
+             CREATE SCHEMA gtid_marker_other;
+             CREATE TABLE gtid_marker_other.u (id INT PRIMARY KEY);",
+        )
+        .await
+        .unwrap();
+
+    let (mut ctx, shutdown_tx) = TestHandle::start_noria(
+        url.to_string(),
+        Some(Config {
+            require_gtid: true,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    ctx.controller_rx
+        .as_mut()
+        .unwrap()
+        .snapshot_completed()
+        .await
+        .unwrap();
+    check_results!(
+        ctx,
+        "gtid_marker_t",
+        "gtid_marker_snapshot",
+        &[&[DfValue::Int(1), DfValue::Int(100)]],
+    );
+
+    let opts = mysql_async::OptsBuilder::from_opts(mysql_async::Opts::from_url(&url).unwrap())
+        .prefer_socket(false)
+        .add_capability(CapabilityFlags::CLIENT_SESSION_TRACK);
+    let mut writer = mysql_async::Conn::new(opts).await.unwrap();
+    writer
+        .query_drop("SET SESSION session_track_gtids = OWN_GTID")
+        .await
+        .unwrap();
+
+    let write = committed_gtid(&mut writer, "INSERT INTO gtid_marker_t VALUES (2, 200)").await;
+    assert_applied(&ctx, &write).await;
+    let rows = ctx.get_results_inner("gtid_marker_t").await.unwrap();
+    assert_eq!(
+        rows,
+        vec![
+            vec![DfValue::Int(1), DfValue::Int(100)],
+            vec![DfValue::Int(2), DfValue::Int(200)],
+        ]
+    );
+
+    let unreplicated =
+        committed_gtid(&mut writer, "INSERT INTO gtid_marker_other.u VALUES (1)").await;
+    assert_applied(&ctx, &unreplicated).await;
+
+    let ddl = "CREATE INDEX gtid_marker_val ON gtid_marker_t (val)";
+    let skipped = committed_gtid(&mut writer, ddl).await;
+    assert_applied(&ctx, &skipped).await;
+
+    drop(writer);
+    client.query("DROP SCHEMA gtid_marker_other").await.unwrap();
     client.stop().await;
     ctx.stop().await;
     shutdown_tx.shutdown().await;

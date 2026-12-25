@@ -1,10 +1,11 @@
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use anyhow::{Context, Result};
 use mysql_async::prelude::Queryable;
 use mysql_async::{Opts, OptsBuilder, Pool, SslOpts};
-use native_tls::{Certificate, TlsConnector};
+use readyset_tls::{ServerCertVerification, get_mysql_tls_config, get_tls_client_config};
 use tokio_postgres::{Client, NoTls};
+use tokio_postgres_rustls::MakeRustlsConnect;
 
 /// A single row from a SQL result set, represented as column name -> value pairs.
 pub type Row = Vec<(String, String)>;
@@ -85,11 +86,8 @@ impl ReadysetConnection {
                         } else {
                             conn_str.push_str(" sslmode=verify-full");
                         }
-                        let connector = build_tls_connector(
-                            config.tls_root_cert.as_deref(),
-                            config.tls_disable_verification,
-                        )?;
-                        let tls = postgres_native_tls::MakeTlsConnector::new(connector);
+                        let tls_config = get_tls_client_config(&server_cert_verification(config)?)?;
+                        let tls = MakeRustlsConnect::new(tls_config);
                         let (client, connection) = tokio_postgres::connect(&conn_str, tls)
                             .await
                             .context("failed to connect to PostgreSQL")?;
@@ -237,50 +235,28 @@ impl ConnectionConfig {
     }
 }
 
-/// Build a `native_tls::TlsConnector` honoring the configured verification mode.
-///
-/// Precedence: `disable_verification` wins over `root_cert`. When neither is
-/// set, the system root store is used.
-fn build_tls_connector(
-    root_cert: Option<&Path>,
-    disable_verification: bool,
-) -> Result<TlsConnector> {
-    let mut builder = TlsConnector::builder();
-    if disable_verification {
-        builder.danger_accept_invalid_certs(true);
-    } else if let Some(path) = root_cert {
-        let bytes = std::fs::read(path)
-            .with_context(|| format!("failed to read TLS root cert from {}", path.display()))?;
-        let pems = pem::parse_many(&bytes)
-            .with_context(|| format!("failed to parse PEM from {}", path.display()))?;
-        for pem in pems {
-            builder.add_root_certificate(
-                Certificate::from_der(pem.contents()).context("invalid root certificate")?,
-            );
-        }
+/// The verification of the server's certificate that `config` specifies.
+fn server_cert_verification(config: &ConnectionConfig) -> Result<ServerCertVerification> {
+    if config.tls_disable_verification {
+        return Ok(ServerCertVerification::None);
     }
-    builder.build().context("failed to build TLS connector")
+    let Some(path) = &config.tls_root_cert else {
+        return Ok(ServerCertVerification::Default);
+    };
+    let bytes = std::fs::read(path)
+        .with_context(|| format!("failed to read TLS root cert from {}", path.display()))?;
+    let pems = pem::parse_many(&bytes)
+        .with_context(|| format!("failed to parse PEM from {}", path.display()))?;
+    Ok(ServerCertVerification::CustomCertificate(pems))
 }
 
 /// Build `SslOpts` for `mysql_async` mirroring the configured verification mode.
 fn build_mysql_ssl_opts(config: &ConnectionConfig) -> Result<SslOpts> {
-    let mut opts = SslOpts::default();
-    if config.tls_disable_verification {
-        opts = opts.with_danger_accept_invalid_certs(true);
-    } else if let Some(path) = &config.tls_root_cert {
-        let bytes = std::fs::read(path)
-            .with_context(|| format!("failed to read TLS root cert from {}", path.display()))?;
-        let pems = pem::parse_many(&bytes)
-            .with_context(|| format!("failed to parse PEM from {}", path.display()))?;
-        let certs = pems
-            .iter()
-            .map(pem::encode)
-            .map(String::into_bytes)
-            .map(Into::into)
-            .collect();
-        opts = opts.with_root_certs(certs);
-    }
-    Ok(opts)
+    get_mysql_tls_config(
+        Some(&SslOpts::default()),
+        &server_cert_verification(config)?,
+    )?
+    .context("no TLS options for MySQL")
 }
 
 /// Convert a mysql_async::Row into (column, value) string pairs.
@@ -325,4 +301,46 @@ fn postgres_simple_query_to_rows(messages: Vec<tokio_postgres::SimpleQueryMessag
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use super::*;
+
+    fn connection_config(
+        tls_root_cert: Option<PathBuf>,
+        tls_disable_verification: bool,
+    ) -> ConnectionConfig {
+        ConnectionConfig {
+            host: "localhost".to_string(),
+            port: 3306,
+            user: "root".to_string(),
+            password: String::new(),
+            database: None,
+            db_type: DbType::Mysql,
+            tls_mode: TlsMode::Require,
+            tls_root_cert,
+            tls_disable_verification,
+        }
+    }
+
+    #[test]
+    fn server_cert_verification_follows_the_config() {
+        let root_cert = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../readyset-tls/tests/tls_certs/self-signed.crt");
+        assert!(matches!(
+            server_cert_verification(&connection_config(None, false)).unwrap(),
+            ServerCertVerification::Default
+        ));
+        assert!(matches!(
+            server_cert_verification(&connection_config(Some(root_cert.clone()), false)).unwrap(),
+            ServerCertVerification::CustomCertificate(certs) if certs.len() == 1
+        ));
+        assert!(matches!(
+            server_cert_verification(&connection_config(Some(root_cert), true)).unwrap(),
+            ServerCertVerification::None
+        ));
+    }
 }

@@ -15,6 +15,7 @@ use std::time::Duration;
 
 use futures::StreamExt;
 use futures::future::join_all;
+use readyset_tls::ServerCertVerification;
 use readyset_util::shutdown::ShutdownReceiver;
 use thiserror::Error;
 use tokio::sync::RwLock;
@@ -22,7 +23,6 @@ use tokio::time::Instant;
 use tracing::{debug, error, info};
 
 use crate::error::{DatabaseError, UpstreamFailure};
-use crate::tls::ServerCertVerification;
 use crate::upstream_registry::{PickedServer, SharedUpstreamRegistry, UpstreamServerRegistry};
 use crate::upstream_servers::{UpstreamServer, UpstreamServers};
 use crate::{DatabaseConnection, DatabaseType, QueryableConnection, UpstreamConfig};
@@ -407,7 +407,7 @@ impl UpstreamHealthMonitor {
 
     pub async fn run(mut self) {
         let config = self.config.read().await.clone();
-        let verification = match ServerCertVerification::from(&config).await {
+        let verification = match config.server_cert_verification().await {
             Ok(verification) => verification,
             Err(error) => {
                 error!(%error, "Upstream health monitor cannot load the TLS configuration");

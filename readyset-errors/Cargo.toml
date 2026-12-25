@@ -16,11 +16,11 @@ reqwest = { workspace = true }
 pem = { workspace = true }
 petgraph = { workspace = true, features = ["serde-1"] }
 rmp-serde = { workspace = true }
+rustls = { workspace = true }
 serde = { workspace = true, features = ["rc", "derive"] }
 serde_json = { workspace = true, features = ["arbitrary_precision"] }
 thiserror = { workspace = true }
 tikv-jemalloc-ctl = { workspace = true }
-tokio-native-tls = { workspace = true }
 tokio-postgres = { workspace = true, features = [
     "with-chrono-0_4",
     "with-eui48-1",

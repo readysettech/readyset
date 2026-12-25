@@ -44,7 +44,7 @@ pub fn wrap_autoparam_exclusions(stmt: &mut SelectStatement, control: &Autoparam
         control: *control,
         excluded_depth: 0,
     };
-    let Ok(()) = visitor.visit_select_statement(stmt);
+    visitor.visit_select_statement(stmt);
 }
 
 struct ExclusionWrapper {
@@ -83,8 +83,8 @@ impl ExclusionWrapper {
         &mut self,
         node: &'ast mut T,
         excluded: bool,
-        walk: impl FnOnce(&mut Self, &'ast mut T) -> Result<(), std::convert::Infallible>,
-    ) -> Result<(), std::convert::Infallible> {
+        walk: impl FnOnce(&mut Self, &'ast mut T) -> Result<(), !>,
+    ) -> Result<(), !> {
         if excluded {
             self.excluded_depth += 1;
         }
@@ -97,7 +97,7 @@ impl ExclusionWrapper {
 }
 
 impl<'ast> VisitorMut<'ast> for ExclusionWrapper {
-    type Error = std::convert::Infallible;
+    type Error = !;
 
     fn visit_expr(&mut self, expression: &'ast mut Expr) -> Result<(), Self::Error> {
         self.maybe_wrap_comparison(expression);
@@ -137,12 +137,12 @@ impl<'ast> VisitorMut<'ast> for ExclusionWrapper {
 /// Collect every literal in the statement in visit order.
 #[cfg(test)]
 fn collect_literals(stmt: &SelectStatement) -> Vec<Literal> {
-    use readyset_sql::analysis::visit::{self, Visitor};
+    use readyset_sql::analysis::visit::Visitor;
 
     struct CollectLiterals(Vec<Literal>);
 
     impl<'ast> Visitor<'ast> for CollectLiterals {
-        type Error = std::convert::Infallible;
+        type Error = !;
 
         fn visit_literal(&mut self, literal: &'ast Literal) -> Result<(), Self::Error> {
             self.0.push(literal.clone());
@@ -151,7 +151,7 @@ fn collect_literals(stmt: &SelectStatement) -> Vec<Literal> {
     }
 
     let mut visitor = CollectLiterals(vec![]);
-    let Ok(()) = visit::Visitor::visit_select_statement(&mut visitor, stmt);
+    visitor.visit_select_statement(stmt);
     visitor.0
 }
 

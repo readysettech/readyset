@@ -82,7 +82,7 @@ use clap::ValueEnum;
 use common::{IndexType, Record, Records, Tag};
 #[cfg(feature = "failure_injection")]
 use failpoint_macros::set_failpoint;
-pub use handle::PersistentStateHandle;
+pub use handle::{PersistentStateHandle, SizeReader};
 pub use index_build::{IndexBuildContext, IndexBuildStatus};
 use notify::Watcher;
 use rand::RngExt;
@@ -90,7 +90,7 @@ use readyset_alloc::thread::StdThreadBuildWrapper;
 use readyset_client::debug::info::KeyCount;
 use readyset_client::internal::Index;
 use readyset_client::{KeyComparison, TableStatus, TABLE_STATUS_REPORT_INTERVAL};
-use readyset_data::{Bound, BoundedRange, DfValue};
+use readyset_data::{Bound, BoundedRange, DfType, DfValue};
 use readyset_errors::{internal_err, invariant, ReadySetError, ReadySetResult};
 use readyset_sql::ast::{Relation, SqlIdentifier};
 use readyset_util::SizeOf;
@@ -110,15 +110,15 @@ use tracing::{debug, error, info, info_span, trace, warn};
 
 mod format_version;
 
-use format_version::PERSISTENT_STATE_VERSION;
 pub use format_version::{
     example_serialized_keys, example_serialized_metas, example_serialized_row,
 };
+use format_version::{needs_resnapshot, PERSISTENT_STATE_VERSION};
 
 use crate::persistent_state::metrics::{MetricsReporter, MetricsReporterStop};
 use crate::{
-    EvictKeysResult, EvictRandomResult, LookupResult, PersistencePoint, PointKey, RangeKey,
-    RangeLookupResult, RecordResult, State,
+    panic_missing_index, EvictKeysResult, EvictRandomResult, LookupResult, PersistencePoint,
+    PointKey, RangeKey, RangeLookupResult, RecordResult, State,
 };
 
 // Incremented on each PersistentState initialization so that IndexSeq
@@ -286,10 +286,11 @@ impl Put for &mut rocksdb::WriteBatch {
 }
 
 /// Load the saved [`PersistentMeta`] from the database, increment its
-/// [epoch](PersistentMeta::epoch) by one, and return it
-fn increment_epoch(db: &DB) -> Result<PersistentMeta<'static>> {
+/// [epoch](PersistentMeta::epoch) by one, set its version to the current one, and return it
+fn update_meta_on_open(db: &DB) -> Result<PersistentMeta<'static>> {
     let mut meta = get_meta(db)?;
     meta.epoch += 1;
+    meta.persistent_state_version = PERSISTENT_STATE_VERSION;
     db.save_meta(&meta);
     Ok(meta)
 }
@@ -454,6 +455,31 @@ impl PersistenceParameters {
 
         base_dir.join(WORKING_DIR)
     }
+
+    /// Rename a RocksDB directory from `legacy_name` to `name` when only the legacy directory
+    /// exists, and return whether it was renamed. Only permanent storage keeps directories across
+    /// restarts, so other modes have nothing to rename.
+    pub fn rename_legacy_db(&self, legacy_name: &str, name: &str) -> io::Result<bool> {
+        if self.mode != DurabilityMode::Permanent {
+            return Ok(false);
+        }
+        let dir = self.storage_dir();
+        let legacy_path = dir.join(db_dir_name(legacy_name.into()));
+        let path = dir.join(db_dir_name(name.into()));
+        if !legacy_path.is_dir() || path.exists() {
+            return Ok(false);
+        }
+        fs::rename(legacy_path, path)?;
+        Ok(true)
+    }
+}
+
+/// Append the `.db` suffix of a RocksDB directory to `name` unless it already has it.
+fn db_dir_name(mut name: String) -> String {
+    if !name.ends_with(".db") {
+        name.push_str(".db");
+    }
+    name
 }
 
 /// Errors that can occur when creating a new persistent state or opening an existing one.
@@ -469,8 +495,8 @@ pub enum Error {
     BadDbFormat,
 
     #[error(
-        "Persisted state at {} has format version {persisted_version}, which does not match \
-         our format version {our_version}",
+        "Persisted state at {} has format version {persisted_version}, which is not compatible \
+         with our format version {our_version}",
         path.display(),
     )]
     PersistentStateVersionMismatch {
@@ -532,8 +558,8 @@ struct PendingBuildMeta {
 /// Data structure used to persist metadata about the [`PersistentState`] to rocksdb
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub(crate) struct PersistentMeta<'a> {
-    /// The on-disk format version, compared against [`PERSISTENT_STATE_VERSION`] at startup. If
-    /// unequal, the database is deleted and re-snapshotted.
+    /// The on-disk format version. At startup, a database whose data is not compatible with
+    /// [`PERSISTENT_STATE_VERSION`] is deleted and re-snapshotted.
     #[serde(alias = "serde_version")]
     persistent_state_version: u8,
 
@@ -587,6 +613,7 @@ pub struct PersistentState {
     /// construction time so per-CF options can re-apply the same cache via [`shared_block_cache`].
     block_cache_bytes: usize,
     db: PersistentStateHandle,
+    size_reader: Arc<SizeReader>,
     // The list of all the indices that are defined as unique in the schema for this table
     unique_keys: Vec<Box<[usize]>>,
     seq: IndexSeq,
@@ -637,9 +664,7 @@ impl SharedState {
         self.indices
             .iter()
             .find(|index| index.index.index_type == index_type && index.index.columns == columns)
-            .unwrap_or_else(|| {
-                panic!("lookup on non-indexed column set {index_type:?}({columns:?})")
-            })
+            .unwrap_or_else(|| panic_missing_index(columns))
     }
 }
 
@@ -837,13 +862,16 @@ impl State for PersistentState {
         }
 
         let mut batch = WriteBatch::default();
+        // When `remove` deletes a row with a non-unique primary key, it adds the row's full key
+        // here. Two deletions of equal rows then delete two different stored copies.
+        let mut removed = HashSet::new();
         for r in records.iter() {
             match *r {
                 Record::Positive(ref r) => {
                     self.insert(&mut batch, r)?;
                 }
                 Record::Negative(ref r) => {
-                    self.remove(&mut batch, r)?;
+                    self.remove(&mut batch, r, &mut removed)?;
                 }
             }
         }
@@ -1072,6 +1100,7 @@ impl Drop for PersistentState {
     fn drop(&mut self) {
         // We must stop the metrics thread before dropping the db to avoid a crash.
         self.shut_down_metrics_reporting();
+        self.size_reader.close();
     }
 }
 
@@ -1262,10 +1291,13 @@ impl State for PersistentStateHandle {
     /// Returns a row count estimate from RocksDB.
     fn row_count(&self) -> usize {
         let db = self.db();
-        let cf = db.cf_handle(PK_CF).unwrap();
-        db.property_int_value_cf(&cf, "rocksdb.estimate-num-keys")
-            .unwrap()
-            .unwrap() as usize
+        // The primary key column family doesn't exist until the first index is added
+        db.cf_handle(PK_CF)
+            .and_then(|cf| {
+                db.property_int_value_cf(&cf, "rocksdb.estimate-num-keys")
+                    .unwrap()
+            })
+            .unwrap_or(0) as usize
     }
 
     fn all_records(&self) -> crate::AllRecords {
@@ -1839,13 +1871,58 @@ enum AutoCompact {
 }
 
 impl PersistentState {
+    /// Open or create a state without knowing its column types. Delete existing data if its format
+    /// version differs from [`PERSISTENT_STATE_VERSION`].
     pub fn new<C: AsRef<[usize]>, K: IntoIterator<Item = C>>(
-        mut name: String,
+        name: String,
         table: Option<Relation>,
         unique_keys: K,
         params: &PersistenceParameters,
         persistence_type: PersistenceType,
         table_status_tx: Option<UnboundedSender<(Relation, TableStatus)>>,
+    ) -> Result<Self> {
+        Self::open(
+            name,
+            table,
+            unique_keys,
+            params,
+            persistence_type,
+            table_status_tx,
+            &|stored| stored != PERSISTENT_STATE_VERSION,
+        )
+    }
+
+    /// Open or create the state of a base table. `column_types` must include all of the table's
+    /// columns, because existing data is kept if no format change affects these types.
+    pub fn new_base_table<C: AsRef<[usize]>, K: IntoIterator<Item = C>>(
+        name: String,
+        table: Relation,
+        unique_keys: K,
+        column_types: &[DfType],
+        params: &PersistenceParameters,
+        table_status_tx: UnboundedSender<(Relation, TableStatus)>,
+    ) -> Result<Self> {
+        Self::open(
+            name,
+            Some(table),
+            unique_keys,
+            params,
+            PersistenceType::BaseTable,
+            Some(table_status_tx),
+            &|stored| needs_resnapshot(stored, column_types),
+        )
+    }
+
+    /// Open or create a state. Delete existing data if `is_stale` returns `true` for its format
+    /// version.
+    fn open<C: AsRef<[usize]>, K: IntoIterator<Item = C>>(
+        name: String,
+        table: Option<Relation>,
+        unique_keys: K,
+        params: &PersistenceParameters,
+        persistence_type: PersistenceType,
+        table_status_tx: Option<UnboundedSender<(Relation, TableStatus)>>,
+        is_stale: &dyn Fn(u8) -> bool,
     ) -> Result<Self> {
         let mut params = params.clone();
 
@@ -1862,9 +1939,7 @@ impl PersistentState {
         let unique_keys: Vec<Box<[usize]>> =
             unique_keys.into_iter().map(|c| c.as_ref().into()).collect();
 
-        if !name.ends_with(".db") {
-            name.push_str(".db");
-        }
+        let name = db_dir_name(name);
 
         let (tmpdir, full_path) = match params.mode {
             DurabilityMode::Permanent => {
@@ -1907,6 +1982,7 @@ impl PersistentState {
             &params,
             persistence_type,
             table_status_tx.clone(),
+            is_stale,
         ) {
             Ok(mut ps) => {
                 ps._tmpdir = tmpdir;
@@ -1929,11 +2005,13 @@ impl PersistentState {
                     &params,
                     persistence_type,
                     table_status_tx,
+                    is_stale,
                 )
             }
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn new_inner(
         name: SqlIdentifier,
         table: Option<Relation>,
@@ -1942,6 +2020,7 @@ impl PersistentState {
         params: &PersistenceParameters,
         persistence_type: PersistenceType,
         table_status_tx: Option<UnboundedSender<(Relation, TableStatus)>>,
+        is_stale: &dyn Fn(u8) -> bool,
     ) -> Result<Self> {
         let default_options = base_options(params);
         // We use a column family for each index, and one for metadata.
@@ -1957,7 +2036,7 @@ impl PersistentState {
             .and_then(|db| get_meta(&db).ok());
 
         if let Some(meta) = &meta {
-            if meta.persistent_state_version != PERSISTENT_STATE_VERSION {
+            if is_stale(meta.persistent_state_version) {
                 return Err(Error::PersistentStateVersionMismatch {
                     path,
                     persisted_version: meta.persistent_state_version,
@@ -2009,7 +2088,7 @@ impl PersistentState {
             }
         };
 
-        let meta = increment_epoch(&db)?;
+        let meta = update_meta_on_open(&db)?;
         let indices = meta.get_indices(&unique_keys);
 
         // --- Crash recovery: clean up any interrupted online index build ---
@@ -2116,6 +2195,7 @@ impl PersistentState {
             seq: 0,
             unique_keys,
             epoch: meta.epoch,
+            size_reader: Arc::new(SizeReader::new(read_handle.clone())),
             db: read_handle,
             _tmpdir: None,
             snapshot_mode: SnapshotMode::SnapshotModeDisabled,
@@ -2139,6 +2219,10 @@ impl PersistentState {
         }
 
         Ok(state)
+    }
+
+    pub fn size_reader(&self) -> &Arc<SizeReader> {
+        &self.size_reader
     }
 
     /// Returns a new [`PersistentStateHandle`] that can be used to read directly from this
@@ -2763,7 +2847,14 @@ impl PersistentState {
         Ok(())
     }
 
-    fn remove(&self, batch: &mut WriteBatch, r: &[DfValue]) -> ReadySetResult<()> {
+    /// Delete one stored copy of `r` in `batch`. If the primary key is not unique, prefer a copy
+    /// whose full key is not in `removed`, and add the deleted copy's key to `removed`.
+    fn remove(
+        &self,
+        batch: &mut WriteBatch,
+        r: &[DfValue],
+        removed: &mut HashSet<Vec<u8>>,
+    ) -> ReadySetResult<()> {
         let db = self.db.db();
         let ss = self.db.shared_state();
 
@@ -2780,26 +2871,31 @@ impl PersistentState {
             // This key is unique, so we can delete it as is
             prefix
         } else {
-            // This is key is not unique, therefore we have to iterate over the
-            // the values, looking for the first one that matches the full row
-            // and then return the (full length) unique primary key associated with it
+            // The key is not unique, so iterate over the rows with this prefix. Find a copy of `r`
+            // whose full key is not in `removed`. If `removed` holds the key of every copy, use
+            // the first copy again. It is already deleted in `batch`, so this deletion is a no-op.
             let mut iter = db.raw_iterator_cf(&primary_cf);
             iter.seek(&prefix); // Find the first key
+            let mut deleted_match = None;
 
             loop {
-                let key = iter
-                    .key()
-                    .filter(|k| k.starts_with(&prefix))
-                    .ok_or_else(|| {
+                let Some(key) = iter.key().filter(|k| k.starts_with(&prefix)) else {
+                    break deleted_match.ok_or_else(|| {
                         internal_err!(
                             "tried removing non-existent row from {}: {:?}",
                             self.name,
                             r
                         )
                     })?;
+                };
                 let val: Vec<DfValue> = deserialize_row(iter.value().unwrap());
                 if val == r {
-                    break key.to_vec();
+                    if !removed.contains(key) {
+                        let key = key.to_vec();
+                        removed.insert(key.clone());
+                        break key;
+                    }
+                    deleted_match.get_or_insert_with(|| key.to_vec());
                 }
                 iter.next();
             }
@@ -3062,25 +3158,7 @@ impl SizeOf for PersistentStateHandle {
 
 impl SizeOf for PersistentState {
     fn deep_size_of(&self) -> usize {
-        let db = self.db.db();
-        let ss = self.db.shared_state();
-        ss.indices
-            .iter()
-            .map(|idx| {
-                let cf = db
-                    .cf_handle(&idx.column_family)
-                    .unwrap_or_else(|| panic!("Column family not found: {}", idx.column_family));
-                let sstable_size = db
-                    .property_int_value_cf(&cf, "rocksdb.estimate-live-data-size")
-                    .unwrap()
-                    .unwrap();
-                let memtable_size = db
-                    .property_int_value_cf(&cf, "rocksdb.size-all-mem-tables")
-                    .unwrap()
-                    .unwrap();
-                (sstable_size + memtable_size) as usize
-            })
-            .sum()
+        self.db.estimated_bytes()
     }
 
     fn size_is_empty(&self) -> bool {
@@ -3105,6 +3183,7 @@ mod tests {
 
     use readyset_decimal::Decimal;
 
+    use super::format_version::{is_affected, Affected};
     use super::*;
 
     #[test]
@@ -3695,6 +3774,78 @@ mod tests {
         }
     }
 
+    #[test]
+    fn rename_legacy_db_keeps_data() {
+        let dir = tempfile::tempdir().unwrap();
+        let params = PersistenceParameters {
+            mode: DurabilityMode::Permanent,
+            storage_dir: Some(dir.path().into()),
+            ..Default::default()
+        };
+        let row: Vec<DfValue> = vec![10.into(), "Cat".into()];
+        let mut state = PersistentState::new(
+            "legacy".into(),
+            None,
+            Vec::<Box<[usize]>>::new(),
+            &params,
+            PersistenceType::BaseTable,
+            None,
+        )
+        .unwrap();
+        state.add_index(Index::new(IndexType::HashMap, vec![0]), None);
+        state
+            .process_records(&mut vec![row.clone()].into(), None, None)
+            .unwrap();
+        drop(state);
+
+        assert!(params.rename_legacy_db("legacy", "new").unwrap());
+        assert!(!dir.path().join("legacy.db").exists());
+        assert!(!params.rename_legacy_db("legacy", "new").unwrap());
+
+        let state = PersistentState::new(
+            "new".into(),
+            None,
+            Vec::<Box<[usize]>>::new(),
+            &params,
+            PersistenceType::BaseTable,
+            None,
+        )
+        .unwrap();
+        match state.lookup(&[0], &PointKey::Single(10.into())) {
+            LookupResult::Some(RecordResult::Owned(rows)) => assert_eq!(rows, vec![row]),
+            _ => unreachable!(),
+        }
+    }
+
+    #[test]
+    fn rename_legacy_db_keeps_existing_db() {
+        let dir = tempfile::tempdir().unwrap();
+        let params = PersistenceParameters {
+            mode: DurabilityMode::Permanent,
+            storage_dir: Some(dir.path().into()),
+            ..Default::default()
+        };
+        fs::create_dir(dir.path().join("legacy.db")).unwrap();
+        fs::create_dir(dir.path().join("new.db")).unwrap();
+
+        assert!(!params.rename_legacy_db("legacy", "new").unwrap());
+        assert!(dir.path().join("legacy.db").exists());
+    }
+
+    #[test]
+    fn rename_legacy_db_needs_permanent_mode() {
+        let dir = tempfile::tempdir().unwrap();
+        let params = PersistenceParameters {
+            mode: DurabilityMode::DeleteOnExit,
+            storage_dir: Some(dir.path().into()),
+            ..Default::default()
+        };
+        fs::create_dir(dir.path().join("legacy.db")).unwrap();
+
+        assert!(!params.rename_legacy_db("legacy", "new").unwrap());
+        assert!(dir.path().join("legacy.db").exists());
+    }
+
     /// Opening a `PersistentState` against on-disk metadata written by an older binary
     /// (lower [`PERSISTENT_STATE_VERSION`]) must:
     ///   1. Surface [`Error::PersistentStateVersionMismatch`] from `new_inner`.
@@ -3736,6 +3887,7 @@ mod tests {
             &params,
             PersistenceType::BaseTable,
             None,
+            &|stored| stored != PERSISTENT_STATE_VERSION,
         )
         .expect_err("new_inner should fail on version mismatch");
         match &err {
@@ -3766,6 +3918,75 @@ mod tests {
         )
         .expect("auto-recovery should succeed after version mismatch");
         drop(recovered);
+    }
+
+    /// Store a row at version `stored` and reopen the state with the given column types and
+    /// changelog. Return whether the row was kept.
+    fn keeps_data_on_upgrade(stored: u8, column_types: &[DfType], changelog: &[Affected]) -> bool {
+        let (_dir, name) = get_tmp_path();
+        let params = PersistenceParameters {
+            mode: DurabilityMode::Permanent,
+            ..Default::default()
+        };
+        let open = || {
+            PersistentState::open(
+                name.clone(),
+                None,
+                Some(&[0]),
+                &params,
+                PersistenceType::BaseTable,
+                None,
+                &|stored| is_affected(changelog, stored, column_types),
+            )
+            .unwrap()
+        };
+        let offset = ReplicationOffset::Postgres(PostgresPosition {
+            commit_lsn: 1.into(),
+            lsn: 1.into(),
+        });
+
+        let mut state = open();
+        let row: Vec<DfValue> = vec![10.into(), "Cat".into()];
+        state
+            .process_records(&mut vec![row.clone()].into(), None, Some(offset.clone()))
+            .unwrap();
+        let mut meta = get_meta(state.db.db()).unwrap();
+        meta.persistent_state_version = stored;
+        state.db.db().save_meta(&meta);
+        drop(state);
+
+        let state = open();
+        assert_eq!(
+            get_meta(state.db.db()).unwrap().persistent_state_version,
+            PERSISTENT_STATE_VERSION
+        );
+        let kept = match state.lookup(&[0], &PointKey::Single(10.into())) {
+            LookupResult::Some(rows) if rows.is_empty() => false,
+            LookupResult::Some(rows) => {
+                assert_eq!(rows, vec![row].into());
+                true
+            }
+            LookupResult::Missing => unreachable!(),
+        };
+        // The replicator snapshots a table only if it has no offset.
+        assert_eq!(state.replication_offset(), kept.then_some(&offset));
+        kept
+    }
+
+    #[test]
+    fn version_upgrade_deletes_only_affected_tables() {
+        const VERSION: u8 = 5;
+        let mut changelog = [Affected::AllTables; VERSION as usize];
+        changelog[usize::from(VERSION) - 1] = Affected::Types(DfType::is_any_json);
+        let keeps = |stored, ty| keeps_data_on_upgrade(stored, &[DfType::Int, ty], &changelog);
+
+        assert!(keeps(VERSION - 1, DfType::DEFAULT_TEXT));
+        assert!(!keeps(VERSION - 1, DfType::Json));
+        assert!(!keeps(VERSION - 1, DfType::Array(Box::new(DfType::Json))));
+        assert!(keeps(VERSION, DfType::Json));
+        // This upgrade includes `VERSION - 1`, which affects all tables.
+        assert!(!keeps(VERSION - 2, DfType::DEFAULT_TEXT));
+        assert!(!keeps(VERSION + 1, DfType::DEFAULT_TEXT));
     }
 
     #[test]
@@ -3880,6 +4101,43 @@ mod tests {
         }
     }
 
+    /// Two deletions of a duplicated row in one batch delete two different stored copies, and a
+    /// later deletion deletes the last copy.
+    #[test]
+    fn remove_every_duplicate_in_one_batch() {
+        let mut state = setup_single_key("remove_every_duplicate_in_one_batch");
+        let a: Vec<DfValue> = vec![1.into(), "a".into()];
+        let b: Vec<DfValue> = vec![1.into(), "b".into()];
+        state
+            .process_records(
+                &mut vec![a.clone(), b.clone(), a.clone(), a.clone()].into(),
+                None,
+                None,
+            )
+            .unwrap();
+        state
+            .process_records(
+                &mut vec![(a.clone(), false), (a.clone(), false)].into(),
+                None,
+                None,
+            )
+            .unwrap();
+        let rows = |state: &PersistentState| match state.lookup(&[0], &PointKey::Single(1.into())) {
+            LookupResult::Some(rows) => {
+                let mut rows: Vec<Vec<DfValue>> =
+                    rows.into_iter().map(|r| r.into_owned()).collect();
+                rows.sort();
+                rows
+            }
+            LookupResult::Missing => unreachable!("persistent state is full"),
+        };
+        assert_eq!(rows(&state), vec![a.clone(), b.clone()]);
+        state
+            .process_records(&mut vec![(a.clone(), false)].into(), None, None)
+            .unwrap();
+        assert_eq!(rows(&state), vec![b]);
+    }
+
     #[test]
     fn persistent_state_remove_with_unique_secondary() {
         let mut state = setup_persistent("persistent_state_remove_unique", Some(&[2usize][..]));
@@ -3974,6 +4232,39 @@ mod tests {
         // rows() is estimated, but we want to make sure we at least don't return
         // self.indices.len() * rows.len() here.
         assert!(count > 0 && count < rows.len() * 2);
+    }
+
+    #[test]
+    fn size_reader_does_not_keep_database_open() {
+        let (_dir, path) = get_tmp_path();
+        let params = PersistenceParameters {
+            mode: DurabilityMode::Permanent,
+            storage_dir: Some(path.into()),
+            ..Default::default()
+        };
+        let mut state = PersistentState::new(
+            "size_reader".into(),
+            None,
+            [&[0usize][..]],
+            &params,
+            PersistenceType::BaseTable,
+            None,
+        )
+        .unwrap();
+        insert(&mut state, vec![1.into()]);
+
+        let reader = Arc::clone(state.size_reader());
+        let size = reader.read().unwrap();
+        assert_eq!(size.key_count, KeyCount::EstimatedRowCount(1));
+        assert!(size.bytes.0 > 0);
+
+        let db_path = state.db.db().path().to_path_buf();
+        let reader_thread = thread::spawn(move || while reader.read().is_some() {});
+        state.shut_down().unwrap();
+        drop(state);
+        // This fails if the database is still open
+        DB::destroy(&rocksdb::Options::default(), db_path).unwrap();
+        reader_thread.join().unwrap();
     }
 
     mod all_records {
@@ -4106,6 +4397,50 @@ mod tests {
                 LookupResult::Some(RecordResult::Owned(rows)) => assert_eq!(rows[0], **record),
                 _ => unreachable!(),
             };
+        }
+    }
+
+    #[test]
+    fn persistent_state_cleanup_repeated_updates() {
+        let mut state = setup_persistent("cleanup_repeated_updates", Some(&[0usize][..]));
+        state.add_index(Index::new(IndexType::HashMap, vec![0]), None);
+        state.add_index(Index::new(IndexType::HashMap, vec![1]), None);
+        let old = vec![1.into(), "old".into()];
+        let middle = vec![1.into(), "middle".into()];
+        let new = vec![1.into(), "new".into()];
+        insert(&mut state, old.clone());
+        let mut records = vec![
+            (old, false),
+            (middle.clone(), true),
+            (middle, false),
+            (new.clone(), true),
+            (vec![2.into(), "temporary".into()], true),
+            (vec![3.into(), "temporary".into()], true),
+            (vec![2.into(), "temporary".into()], false),
+            (vec![3.into(), "temporary".into()], false),
+        ]
+        .into();
+        state.process_records(&mut records, None, None).unwrap();
+        for (col, key) in [(0, 1.into()), (1, "new".into())] {
+            let LookupResult::Some(rows) = state.lookup(&[col], &PointKey::Single(key)) else {
+                panic!("persistent state is full");
+            };
+            assert_eq!(
+                rows.into_iter().map(|r| r.into_owned()).collect::<Vec<_>>(),
+                vec![new.clone()]
+            );
+        }
+        for (col, key) in [
+            (0, 2.into()),
+            (0, 3.into()),
+            (1, "middle".into()),
+            (1, "old".into()),
+            (1, "temporary".into()),
+        ] {
+            let LookupResult::Some(rows) = state.lookup(&[col], &PointKey::Single(key)) else {
+                panic!("persistent state is full");
+            };
+            assert!(rows.is_empty());
         }
     }
 

@@ -176,7 +176,7 @@ mod tests {
         }
 
         impl<'ast> Visitor<'ast> for RlsPolicyVisitor {
-            type Error = std::convert::Infallible;
+            type Error = !;
 
             fn visit_table(&mut self, table: &'ast Relation) -> Result<(), Self::Error> {
                 self.stmt.table = table.clone();
@@ -201,7 +201,7 @@ mod tests {
         let mut vis = RlsPolicyVisitor {
             stmt: CreateRlsStatement::new("".into(), false),
         };
-        vis.visit_create_rls_statement(&stmt).unwrap();
+        vis.visit_create_rls_statement(&stmt);
 
         assert_eq!(vis.stmt, stmt);
     }

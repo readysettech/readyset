@@ -7,7 +7,7 @@
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::pin::Pin;
-use std::sync::RwLock;
+use std::sync::{Arc, RwLock, Weak};
 use std::task::{Context, Poll};
 
 use futures_util::sink::{Sink, SinkExt};
@@ -18,7 +18,7 @@ use strum::{EnumCount, IntoEnumIterator};
 use tokio::sync::broadcast;
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 
-use crate::{Packet, PacketDiscriminants};
+use crate::{Packet, PacketDiscriminants, PublishedState};
 
 pub mod tcp;
 
@@ -125,6 +125,11 @@ pub struct DomainReceiver {
 }
 
 impl DomainReceiver {
+    /// Refuse new packets. Packets that are already in the queue can still be received.
+    pub fn close(&mut self) {
+        self.rx.close();
+    }
+
     pub async fn recv(&mut self) -> Option<Packet> {
         let packet = self.rx.recv().await;
         packet.as_ref().inspect(|packet| {
@@ -160,8 +165,12 @@ struct ChannelCoordinatorInner {
     addrs: HashMap<DomainIndex, SocketAddr>,
     /// Map from key to channel sender for local connections.
     locals: HashMap<DomainIndex, DomainSender>,
+    /// Map from key to published state. The references are weak so that the state of a domain is
+    /// dropped when the domain exits.
+    published: HashMap<DomainIndex, Weak<PublishedState>>,
 }
 
+/// The addresses, channels, and published state of the domains in this process.
 pub struct ChannelCoordinator {
     inner: RwLock<ChannelCoordinatorInner>,
     /// Broadcast channel that can be used to be notified when the address for a key changes
@@ -180,6 +189,7 @@ impl ChannelCoordinator {
             inner: RwLock::new(ChannelCoordinatorInner {
                 addrs: Default::default(),
                 locals: Default::default(),
+                published: Default::default(),
             }),
             changes_tx: broadcast::channel(COORDINATOR_CHANGE_CHANNEL_BUFFER_SIZE).0,
         }
@@ -209,12 +219,20 @@ impl ChannelCoordinator {
     }
 
     pub fn remove(&self, key: DomainIndex) {
+        self.remove_addr(key);
+        let mut guard = self.inner.write().expect("poisoned mutex");
+        guard.locals.remove(&key);
+        guard.published.remove(&key);
+    }
+
+    /// Remove the address of a domain that is about to be dropped. Keep its channel, because a
+    /// domain exits when its last sender is dropped.
+    pub fn remove_addr(&self, key: DomainIndex) {
         #[allow(clippy::expect_used)]
         // This can only fail if the mutex is poisoned, in which case we can't recover,
         // so we allow to panic if that happens.
         let removed = {
             let mut guard = self.inner.write().expect("poisoned mutex");
-            guard.locals.remove(&key);
             guard.addrs.remove(&key).is_some()
         };
 
@@ -284,5 +302,27 @@ impl ChannelCoordinator {
         let mut guard = self.inner.write().expect("poisoned mutex");
         guard.addrs.clear();
         guard.locals.clear();
+        guard.published.clear();
+    }
+
+    pub(crate) fn insert_published_state(&self, key: DomainIndex, published: &Arc<PublishedState>) {
+        let mut guard = self.inner.write().expect("poisoned mutex");
+        guard.published.insert(key, Arc::downgrade(published));
+    }
+
+    /// Return the published state of domain `key`, or `None` if the domain is not running.
+    pub fn published_state(&self, key: &DomainIndex) -> Option<Arc<PublishedState>> {
+        let guard = self.inner.read().expect("poisoned mutex");
+        guard.published.get(key)?.upgrade()
+    }
+
+    /// Return the published state of all running domains.
+    pub fn published_states(&self) -> Vec<(DomainIndex, Arc<PublishedState>)> {
+        let guard = self.inner.read().expect("poisoned mutex");
+        guard
+            .published
+            .iter()
+            .filter_map(|(k, v)| Some((*k, v.upgrade()?)))
+            .collect()
     }
 }

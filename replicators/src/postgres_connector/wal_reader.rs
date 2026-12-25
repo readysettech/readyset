@@ -6,10 +6,10 @@ use std::sync::Arc;
 use bit_vec::BitVec;
 use mysql_time::MySqlTime;
 use postgres_types::Kind;
-use readyset_data::{Array, DfType, DfValue, TimestampTz};
+use readyset_data::{Array, Collation, DfType, DfValue, TimestampTz};
 use readyset_decimal::Decimal;
 use readyset_errors::ReadySetError;
-use replication_offset::postgres::{CommitLsn, Lsn};
+use replication_offset::postgres::{CommitLsn, Lsn, WRITE_MARKER_PREFIX};
 use tokio_postgres as pgsql;
 use tracing::{debug, error, trace};
 
@@ -48,6 +48,10 @@ pub struct WalReader {
     custom_types: HashMap<u32, String>,
     /// Table Filter
     table_filter: TableFilter,
+    /// A transactional write marker seen in the open transaction
+    trx_marker: Option<Lsn>,
+    /// A transactional write marker whose transaction has committed, surfaced next
+    committed_marker: Option<Lsn>,
 }
 
 #[derive(Debug)]
@@ -102,6 +106,9 @@ pub(crate) enum WalEvent {
         ddl_event: Box<DdlEvent>,
         lsn: Lsn,
     },
+    WriteMarker {
+        lsn: Lsn,
+    },
 }
 
 impl WalReader {
@@ -111,11 +118,19 @@ impl WalReader {
             custom_types: Default::default(),
             wal,
             table_filter,
+            trx_marker: None,
+            committed_marker: None,
         }
     }
 
     pub(crate) fn deny_replication(&mut self, schema: &str, table: &str) {
         self.table_filter.deny_replication(schema, table);
+    }
+
+    /// Whether the transaction that just committed carried a write marker, which is the next
+    /// event.
+    pub(crate) fn has_committed_marker(&self) -> bool {
+        self.committed_marker.is_some()
     }
 
     pub(crate) async fn next_event(&mut self) -> Result<WalEvent, ReadySetError> {
@@ -145,9 +160,14 @@ impl WalReader {
             relations,
             custom_types,
             table_filter,
+            trx_marker,
+            committed_marker,
         } = self;
 
         loop {
+            if let Some(lsn) = committed_marker.take() {
+                return Ok(WalEvent::WriteMarker { lsn });
+            }
             let data: WalData = match wal
                 .next()
                 .await
@@ -201,7 +221,8 @@ impl WalReader {
             match record {
                 WalRecord::Begin { final_lsn, .. } => return Ok(WalEvent::Begin { final_lsn }),
                 WalRecord::Commit { lsn, end_lsn, .. } => {
-                    return Ok(WalEvent::Commit { lsn, end_lsn })
+                    *committed_marker = trx_marker.take();
+                    return Ok(WalEvent::Commit { lsn, end_lsn });
                 }
                 WalRecord::Relation(mapping) => {
                     // Store the relation in the hash map for future use
@@ -484,6 +505,19 @@ impl WalReader {
                     };
                     return Ok(WalEvent::DdlEvent { ddl_event, lsn });
                 }
+                // A marker vouches for every commit before it. A transactional one arrives
+                // inside its own transaction, so it surfaces after that transaction's commit.
+                WalRecord::Message {
+                    transactional,
+                    prefix,
+                    lsn,
+                    ..
+                } if prefix == WRITE_MARKER_PREFIX.as_bytes() => {
+                    if !transactional {
+                        return Ok(WalEvent::WriteMarker { lsn });
+                    }
+                    *trx_marker = Some(lsn);
+                }
                 WalRecord::Message { prefix, .. } => {
                     debug!("Message with ignored prefix {prefix:?}")
                 }
@@ -594,9 +628,15 @@ impl wal::TupleData {
                                         trace!(?e, "got unsupported type '{member_type}'");
                                         unsupported_type_err()
                                     })?;
-                                let target_type = DfType::Array(Box::new(member_dftype.clone()));
+                                let parse_dftype = match member_dftype {
+                                    // `pgoutput` already formats `tsvector` elements with
+                                    // `tsvectorout`, which `DfValue` stores in canonical text form.
+                                    DfType::Tsvector => DfType::Text(Collation::Binary),
+                                    other => other,
+                                };
+                                let target_type = DfType::Array(Box::new(parse_dftype.clone()));
 
-                                DfValue::from(Array::parse_as(&str, &member_dftype).map_err(
+                                DfValue::from(Array::parse_as(&str, &parse_dftype).map_err(
                                     |_| WalError::TableError {
                                         kind: TableErrorKind::ArrayParseError,
                                         schema: relation.schema_name_lossy(),
@@ -800,8 +840,9 @@ impl wal::TupleData {
                                     }
                                     DfValue::from(bits)
                                 }
-                                // we intentionally throw away the tsvector data.
-                                PGType::TS_VECTOR => DfValue::None,
+                                PGType::TS_VECTOR => {
+                                    DfValue::from_str_and_collation(&str, Collation::Binary)
+                                }
                                 _ => return Err(unsupported_type_err()),
                             },
                         }

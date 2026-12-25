@@ -3,11 +3,13 @@ mod autoparameterize;
 pub mod post_lookup_decomposition;
 
 use std::borrow::Cow;
+use std::collections::HashSet;
 use std::convert::TryFrom;
 use std::fmt::Debug;
 use std::{iter, mem};
 
 pub use autoparam_exclusions::wrap_autoparam_exclusions;
+use autoparameterize::unwrap_all_preserved;
 pub use autoparameterize::{
     AutoParameters, CacheLookupKey, LiteralSlots, ValueSlots, auto_parameterize_query,
 };
@@ -16,11 +18,13 @@ use readyset_data::{Collation, DfType, DfValue};
 use readyset_errors::{
     ReadySetError, ReadySetResult, internal_err, invalid_query_err, unsupported, unsupported_err,
 };
-use readyset_sql::analysis::visit::Visitor;
+use readyset_sql::analysis::is_aggregate;
+use readyset_sql::analysis::visit::{self, Visitor};
 use readyset_sql::analysis::visit_mut::{self, VisitorMut};
 use readyset_sql::ast::{
-    BinaryOperator, Expr, InValue, ItemPlaceholder, LimitClause, Literal, SelectMetadata,
-    SelectStatement, ShallowCacheQuery,
+    ArrayArguments, BinaryOperator, Column, Expr, FieldDefinitionExpr, FunctionExpr, InValue,
+    ItemPlaceholder, JoinClause, JoinConstraint, JoinOperator, LimitClause, Literal,
+    SelectMetadata, SelectStatement, ShallowCacheQuery, TableExpr, TableExprInner, UnaryOperator,
 };
 use readyset_sql::{AstConversionError, Dialect, DialectDisplay, TryFromDialect, TryIntoDialect};
 use serde::{Deserialize, Serialize};
@@ -36,7 +40,7 @@ use crate::inline_leading_derived_table::InlineLeadingDerivedTable as _;
 use crate::normalize_right_join::NormalizeRightJoin as _;
 use crate::normalize_subquery_positions::NormalizeSubqueryPositions as _;
 use crate::query_optimization_rewrite::{OptimizationStrategy, QueryOptimizationRewrite};
-use crate::rewrite_utils::standardize_placeholders;
+use crate::rewrite_utils::{contains_nested_select, standardize_placeholders, trace_pass};
 use crate::shallow::literalize_shallow_prepared;
 use crate::unnest_subqueries::{NonNullSchemaImpl, UnnestSubqueries as _};
 use crate::validate_pipeline_invariants::ValidatePipelineInvariants as _;
@@ -94,8 +98,8 @@ pub struct QueryParameters {
     slots: LiteralSlots,
     /// Whether the query arrived with placeholders, which only a bind can fill.
     has_user_placeholders: bool,
-    /// How many values the client binds.
-    client_params: u16,
+    /// What the statement held as the client sent it, for the Readyset rewrite.
+    features: QueryFeatures,
 }
 
 impl QueryParameters {
@@ -156,10 +160,17 @@ fn use_fallback_pagination(
     server_supports_pagination: bool,
     server_supports_topk: bool,
     limit_clause: &LimitClause,
+    ungrouped_aggregate: bool,
 ) -> bool {
     // Neither node the server might build can key on a placeholder LIMIT, so one falls back to
     // adapter post-processing wherever it appears -- beside an OFFSET as much as without one.
     if matches!(limit_clause.limit(), Some(Literal::Placeholder(_))) {
+        return true;
+    }
+
+    // An ungrouped aggregate's only row may be its default row, which only a read that sees the
+    // OFFSET's value can skip or keep.
+    if ungrouped_aggregate && limit_clause.offset().is_some() {
         return true;
     }
 
@@ -203,6 +214,10 @@ pub struct AdapterRewriteParams {
     /// the reads that carry those same literals; any other read goes upstream. Defaults to
     /// `true`.
     pub autoparameterize: bool,
+    /// Facts about the statement, such as its parameter count. The rewrite fills them in from its
+    /// first walk, so callers leave this at its default.
+    #[serde(skip)]
+    pub features: QueryFeatures,
 }
 
 impl AdapterRewriteParams {
@@ -213,6 +228,7 @@ impl AdapterRewriteParams {
             server_supports_pagination: false,
             server_supports_mixed_comparisons: false,
             autoparameterize: true,
+            features: QueryFeatures::default(),
         }
     }
 }
@@ -241,45 +257,41 @@ impl<C: AdapterRewriteContext> AdapterRewriteContext for &C {}
 fn rewrite_equivalent_parameters(
     query: &mut SelectStatement,
     flags: AdapterRewriteParams,
-    client_params: u16,
 ) -> ReadySetResult<QueryParameters> {
+    let client_params = flags.features.client_params;
     let span = trace_span!("adapter_rewrites", part = "equivalent_parameters").entered();
+    // `trace_pass!` in this function's dialect.
+    macro_rules! pass {
+        ($($pass:tt)*) => { trace_pass!(flags.dialect, $($pass)*) };
+    }
     trace!(parent: &span, query = %query.display(flags.dialect), "Going to rewrite query placeholders");
 
-    let reordered_placeholders = reorder_numbered_placeholders(query, client_params);
-    trace!(
-        parent: &span,
-        pass="reorder_numbered_placeholders",
-        query = %query.display(flags.dialect),
-        placeholders=?reordered_placeholders
+    pass!(
+        if client_params > 0,
+        let reordered_placeholders = reorder_numbered_placeholders(query, client_params)
     );
 
-    let run = autoparameterize::auto_parameterize_query(
+    pass!(let auto_parameterized = auto_parameterize_query(
         query,
         Vec::new(),
         LiteralSlots::default(),
         flags.autoparameterize,
         flags.server_supports_mixed_comparisons,
         false,
-    )?;
-    trace!(
-        parent: &span,
-        pass="auto_parameterize_query",
-        query = %query.display(flags.dialect),
-        auto_parameters=?run.params,
-        canonical_positions=run.slots.positions(),
-    );
+    )?);
 
-    let positions = number_placeholders(query)?;
-    trace!(parent: &span, pass="number_placeholders", query = %query.display(flags.dialect));
+    pass!(
+        if client_params > 0 || !auto_parameterized.params.is_empty(),
+        let placeholder_count = number_placeholders(query)?
+    );
 
     Ok(QueryParameters {
         dialect: flags.dialect,
         reordered_placeholders,
-        has_user_placeholders: positions > run.params.len(),
-        auto_parameters: run.params,
-        slots: run.slots,
-        client_params,
+        has_user_placeholders: placeholder_count > auto_parameterized.params.len(),
+        auto_parameters: auto_parameterized.params,
+        slots: auto_parameterized.slots,
+        features: flags.features,
     })
 }
 
@@ -294,8 +306,8 @@ fn rewrite_equivalent_parameters(
 /// 1. **Server-side pipeline compensates for adapter omissions.**
 ///    `SelectStatement::rewrite` in `lib.rs` runs AFTER this function on
 ///    deep-cached queries and covers `rewrite_between`,
-///    `normalize_topk_with_aggregate`, `detect_problematic_self_joins`,
-///    `remove_numeric_field_references`, `rewrite_table_aliases`. Their
+///    `normalize_topk_with_aggregate`, `remove_numeric_field_references`,
+///    `rewrite_table_aliases`. Their
 ///    omission here is intentional, not a gap.
 ///
 /// 2. **`order_limit_removal` must run AFTER the optimization-rewrite
@@ -316,79 +328,160 @@ fn rewrite_equivalent_parameters(
 ///    Audit trail: the warning log.
 pub fn rewrite_equivalent_deep<C: AdapterRewriteContext>(
     query: &mut SelectStatement,
-    flags: AdapterRewriteParams,
+    mut flags: AdapterRewriteParams,
     context: C,
 ) -> ReadySetResult<QueryParameters> {
     let span = trace_span!("adapter_rewrites", part = "equivalent_deep").entered();
+    // `trace_pass!` in this function's dialect.
+    macro_rules! pass {
+        ($($pass:tt)*) => { trace_pass!(flags.dialect, $($pass)*) };
+    }
     trace!(parent: &span, query = %query.display(flags.dialect), "Going to rewrite for deep caching");
 
-    let client_params = client_parameter_count(query)?;
+    pass!(let features = query_features(query)?);
+    flags.features = features;
     // Settle the placeholder spelling before any pass below reads one, counting the client's
     // parameters first so that count is over the spelling they sent.
-    standardize_placeholders(query)?;
-    trace!(parent: &span, pass="standardize_placeholders", query = %query.display(flags.dialect));
+    pass!(if flags.features.client_params > 0, standardize_placeholders(query)?);
     // Runs before every pass that resolves a name: the entry's own name becomes the derived
     // table's alias, so nothing below meets a `WITH` at all.  After the placeholders are
     // numbered, so moving a body carries its bindings with it.
     // What it leaves the server declines; a statement still holding one takes the shallow path.
-    inline_ctes(query, flags.dialect)?;
-    trace!(parent: &span, pass="inline_ctes", query = %query.display(flags.dialect));
-    query.disallow_row(flags.dialect)?;
-    trace!(parent: &span, pass="disallow_row", query = %query.display(flags.dialect));
-    query.validate_window_functions()?;
-    trace!(parent: &span, pass="validate_window_functions", query = %query.display(flags.dialect));
-    query.resolve_schemas(&context)?;
-    trace!(parent: &span, pass="resolve_schemas", query = %query.display(flags.dialect));
-    query.scalar_optimize_expressions(&context);
-    trace!(parent: &span, pass="scalar_optimize_expressions", query = %query.display(flags.dialect));
-    query.expand_stars(&context)?;
-    trace!(parent: &span, pass="expand_stars", query = %query.display(flags.dialect));
-    query.expand_implied_tables(&context)?;
-    trace!(parent: &span, pass="expand_implied_tables", query = %query.display(flags.dialect));
-    query.expand_join_on_using(&context)?;
-    trace!(parent: &span, pass="expand_join_on_using", query = %query.display(flags.dialect));
-    query.normalize_right_join()?;
-    trace!(parent: &span, pass="normalize_right_join", query = %query.display(flags.dialect));
-    let invariants_ok = query.validate_pipeline_invariants(flags.dialect);
-    trace!(parent: &span, pass="validate_pipeline_invariants", query = %query.display(flags.dialect));
-    match invariants_ok {
-        Ok(_) => {
-            query.validate_query_semantics(flags.dialect)?;
-            trace!(parent: &span, pass="validate_query_semantics", query = %query.display(flags.dialect));
-            let nonnull_schema = NonNullSchemaImpl::from(&context);
-            let wrap_aliases = query.normalize_subquery_positions()?;
-            trace!(parent: &span, pass="normalize_subquery_positions", query = %query.display(flags.dialect));
-            query.rewrite_array_constructors(&context)?;
-            trace!(parent: &span, pass="rewrite_array_constructors", query = %query.display(flags.dialect));
-            let unique_cols_schema = UniqueColumnsSchemaImpl::from(&context);
-            query.drop_redundant_join(&unique_cols_schema)?;
-            trace!(parent: &span, pass="drop_redundant_join", query = %query.display(flags.dialect));
-            query.inline_leading_derived_table(&unique_cols_schema, &wrap_aliases)?;
-            trace!(parent: &span, pass="inline_leading_derived_table", query = %query.display(flags.dialect));
-            query.unnest_subqueries(&nonnull_schema, &unique_cols_schema)?;
-            trace!(parent: &span, pass="unnest_subqueries", query = %query.display(flags.dialect));
-            // Flatten the wrapper unnesting left behind.  Inlining here rather than inside
-            // derived_tables_rewrite brings the predicate into the same statement as the join
-            // while the LEFT-join promotion step can still see it, which is what a decorrelated
-            // query needs to reach the plan its own emitted text already produces.
-            query.inline_leading_derived_table_after_unnest(&unique_cols_schema)?;
-            trace!(parent: &span, pass="inline_leading_derived_table_after_unnest", query = %query.display(flags.dialect));
-            query.derived_tables_rewrite(flags.dialect, &unique_cols_schema)?;
-            trace!(parent: &span, pass="derived_tables_rewrite", query = %query.display(flags.dialect));
+    pass!(if flags.features.has_cte, inline_ctes(query, flags.dialect)?);
+    // Postgres returns a row as a record, and Readyset serves it too. MySQL has no row type and
+    // rejects the statement, so Readyset refuses it and proxies it for MySQL's own error.
+    pass!(
+        if flags.dialect == Dialect::MySQL && flags.features.has_projected_row,
+        query.disallow_row(flags.dialect)?
+    );
+    pass!(
+        if flags.features.has_window_function,
+        query.validate_window_functions()?
+    );
+    pass!(query.resolve_schemas(&context)?);
+    pass!(
+        if flags.features.has_constant_expr || flags.features.has_not,
+        query.scalar_optimize_expressions(&context)
+    );
+    // Besides expanding `*`, this names the columns of every derived table and VALUES list.
+    pass!(
+        if flags.features.has_star
+            || flags.features.has_nested_select
+            || flags.features.has_values,
+        query.expand_stars(&context)?
+    );
+    pass!(query.expand_implied_tables(&context)?);
+    // Besides rewriting USING, this checks the right-hand side of every join.
+    pass!(if flags.features.has_join, query.expand_join_on_using(&context)?);
+    pass!(if flags.features.has_right_join, query.normalize_right_join()?);
+    // The invariants are what the passes above leave behind: no CTE, no `*`, no USING and no
+    // column without a table, so a statement that started with none of them has none to find.
+    let invariants_ok = if flags.features.has_cte
+        || flags.features.has_star
+        || flags.features.has_using
+        || flags.features.has_unqualified_column
+    {
+        pass!(let invariants_ok = query.validate_pipeline_invariants(flags.dialect));
+        invariants_ok
+    } else {
+        debug_assert!(query.validate_pipeline_invariants(flags.dialect).is_ok());
+        Ok(())
+    };
+    if let Err(e) = invariants_ok {
+        warn!(parent: &span, error = %e, query = %query.display(flags.dialect), "Pipeline invariants violated, skipping query rewrites");
+    } else {
+        pass!(
+            if flags.features.has_nested_select || flags.features.joins_or_groups(),
+            validate_query_semantics_on_enter(query, flags.dialect)?
+        );
+        let nonnull_schema = NonNullSchemaImpl::from(&context);
+        // Scoped to subqueries and HAVING: elsewhere, derived_tables_rewrite normalizes the
+        // join conditions this pass would also move.
+        let wrap_aliases = if flags.features.has_having || flags.features.has_nested_select {
+            pass!(let wrap_aliases = query.normalize_subquery_positions()?);
+            wrap_aliases
+        } else {
+            HashSet::new()
+        };
+        pass!(
+            if flags.features.has_array_subquery,
+            query.rewrite_array_constructors(&context)?
+        );
+        let unique_cols_schema = UniqueColumnsSchemaImpl::from(&context);
+        pass!(if flags.features.has_join, query.drop_redundant_join(&unique_cols_schema)?);
+        pass!(
+            if flags.features.has_nested_select,
+            let inlined = query.inline_leading_derived_table(&unique_cols_schema, &wrap_aliases)?
+        );
+        // Inlining can take away the statement's only nested SELECT.
+        let has_nested_select =
+            flags.features.has_nested_select && (!inlined || contains_nested_select(query));
+        // Unnesting turns subqueries into joins and grouping. The passes below that handle
+        // joins or grouping all run when has_nested_select is set.
+        pass!(
+            if has_nested_select,
+            query.unnest_subqueries(&nonnull_schema, &unique_cols_schema)?
+        );
+        // Flatten the wrapper unnesting left behind.  Inlining here rather than inside
+        // derived_tables_rewrite brings the predicate into the same statement as the join
+        // while the LEFT-join promotion step can still see it, which is what a decorrelated
+        // query needs to reach the plan its own emitted text already produces.
+        pass!(
+            if has_nested_select || flags.features.has_grouping,
+            query.inline_leading_derived_table_after_unnest(&unique_cols_schema)?
+        );
+        // Besides flattening derived tables, this normalizes joins, GROUP BY, HAVING and
+        // ORDER BY, and drops a WHERE that is always true, which inlining can leave behind.
+        pass!(
+            if inlined
+                || has_nested_select
+                || flags.features.joins_or_groups()
+                || flags.features.has_order_by
+                || flags.features.has_constant_where,
+            query.derived_tables_rewrite(flags.dialect, &unique_cols_schema)?
+        );
+        // Besides hoisting predicates, this normalizes ORDER BY against the select list.
+        pass!(
+            if has_nested_select
+                || flags.features.joins_or_groups()
+                || flags.features.has_order_by,
             query.query_optimization_rewrite(
                 &context,
                 OptimizationStrategy::HoistParametrizableFilters,
-            )?;
-            trace!(parent: &span, pass="query_optimization_rewrite", query = %query.display(flags.dialect));
-        }
-        Err(e) => {
-            warn!(parent: &span, error = %e, query = %query.display(flags.dialect), "Pipeline invariants violated, skipping query rewrites");
-        }
+            )?
+        );
+        // Ask the entry validator whether the rewrites emitted something it would have
+        // rejected on the way in.  The rewrites reshape the projection, the grouping keys
+        // and the join tree, so the statement leaving this block is not the one the
+        // validator admitted -- most sharply for the rule that every column outside an
+        // aggregate belongs to the GROUP BY, which decorrelation and predicate routing
+        // both have to maintain by hand.
+        //
+        // Refusing here applies the same contract as the entry check above: a statement
+        // this validator rejects is one the pipeline has no agreed reading of, so the
+        // rewrite is declined rather than handed on.
+        pass!(
+            if has_nested_select || flags.features.joins_or_groups(),
+            validate_query_semantics_on_exit(query, flags.dialect)?
+        );
     }
-    query.order_limit_removal(&context)?;
-    trace!(parent: &span, pass="order_limit_removal", query = %query.display(flags.dialect));
+    pass!(if flags.features.has_limit, query.order_limit_removal(&context)?);
 
-    rewrite_equivalent_parameters(query, flags, client_params)
+    rewrite_equivalent_parameters(query, flags)
+}
+
+fn validate_query_semantics_on_enter(
+    query: &SelectStatement,
+    dialect: Dialect,
+) -> ReadySetResult<()> {
+    query.validate_query_semantics(dialect)
+}
+
+fn validate_query_semantics_on_exit(
+    query: &SelectStatement,
+    dialect: Dialect,
+) -> ReadySetResult<()> {
+    query.validate_query_semantics(dialect)
 }
 
 /// Returns true if the query's WHERE clause will produce a range-based index
@@ -434,6 +527,10 @@ pub fn rewrite_for_readyset(
     prev: QueryParameters,
 ) -> ReadySetResult<DfQueryParameters> {
     let span = trace_span!("adapter_rewrites", part = "readyset").entered();
+    // `trace_pass!` in this function's dialect.
+    macro_rules! pass {
+        ($($pass:tt)*) => { trace_pass!(flags.dialect, $($pass)*) };
+    }
     trace!(parent: &span, query = %query.display(flags.dialect), "Going to rewrite query for Readyset");
 
     let QueryParameters {
@@ -442,8 +539,9 @@ pub fn rewrite_for_readyset(
         auto_parameters,
         slots,
         has_user_placeholders: _,
-        client_params,
+        features,
     } = prev;
+    let client_params = features.client_params;
     assert_eq!(dialect, flags.dialect);
 
     // A literal `OFFSET 0` skips no rows, so normalize it away up front. Otherwise `is_topk()`
@@ -455,6 +553,7 @@ pub fn rewrite_for_readyset(
         flags.server_supports_pagination,
         flags.server_supports_topk,
         &query.limit_clause,
+        query.group_by.is_none() && query.contains_aggregate_select(),
     );
     let limit_clause = if force_paginate_in_adapter {
         mem::take(&mut query.limit_clause)
@@ -472,23 +571,25 @@ pub fn rewrite_for_readyset(
     // The first phase's slots, so a placeholder this walk reaches is still known to have been a
     // literal that phase lifted. This walk also reaches positions the first one did not -- an
     // OFFSET among them -- so its slots are the query's whole canonical space.
-    let AutoParameters {
-        params: auto_parameters,
-        slots,
-    } = autoparameterize::auto_parameterize_query(
+    pass!(let auto_parameterized = auto_parameterize_query(
         query,
         auto_parameters,
         slots,
         flags.autoparameterize,
         flags.server_supports_mixed_comparisons,
         true,
-    )?;
-    trace!(parent: &span, pass="auto_parameterize_query", query = %query.display(flags.dialect), auto_parameters=?auto_parameters, canonical_positions=slots.positions());
+    )?);
+    let AutoParameters {
+        params: auto_parameters,
+        slots,
+    } = auto_parameterized;
     // Unwrap any `AUTOPARAM (EXCLUDE_*)` marker so the final form holds plain literals. Nothing
     // in the product marks literals today; see `autoparam_exclusions`.
-    autoparameterize::unwrap_all_preserved(query);
-    let rewritten_in_conditions = collapse_where_in(query, flags.dialect)?;
-    trace!(parent: &span, pass="collapse_where_in", query = %query.display(flags.dialect), rewritten_in_conditions=?rewritten_in_conditions);
+    pass!(if features.has_preserved_literal, unwrap_all_preserved(query));
+    pass!(
+        if features.has_in_list,
+        let rewritten_in_conditions = collapse_where_in(query, flags.dialect)?
+    );
 
     // Decompose AVG into SUM+COUNT when post-lookup aggregation (PLA) will run.
     //
@@ -504,20 +605,19 @@ pub fn rewrite_for_readyset(
     // HashBased DISTINCT dedup over recomposed AVG values (i.e. after
     // `postprocess_decompositions`), not over raw SUM/COUNT/MIN triples.
     let post_lookup_decompositions = if needs_pla {
-        let d = decompose_aggregates_for_post_lookup(query, dialect)?;
-        if !d.is_empty() {
-            trace!(parent: &span, pass="decompose_aggregates_for_post_lookup", query = %query.display(flags.dialect), decompositions=?d);
-        }
-        d
+        pass!(let decompositions = decompose_aggregates_for_post_lookup(query, dialect)?);
+        decompositions
     } else {
-        vec![]
+        Vec::new()
     };
     // NOTE: query.fields.len() must be taken AFTER decompose_aggregates_for_post_lookup,
     // which appends source columns (e.g. COUNT, MIN) to the SELECT list.
     let post_lookup_plan = PostLookupPlan::new(post_lookup_decompositions, query.fields.len());
 
-    number_placeholders(query)?;
-    trace!(parent: &span, pass="number_placeholders", query = %query.display(flags.dialect), auto_parameters=?auto_parameters);
+    pass!(
+        if client_params > 0 || !auto_parameters.is_empty(),
+        number_placeholders(query)?
+    );
 
     Ok(DfQueryParameters {
         dialect,
@@ -942,24 +1042,35 @@ impl DfQueryParameters {
 
         let mut get_param = |lit: &Literal| -> ReadySetResult<usize> {
             match lit {
-                Literal::Placeholder(_) => match params_iter
-                    .next()
-                    .ok_or_else(|| invalid_query_err!("Wrong number of parameters"))
-                    .and_then(|v| v.coerce_to(&DfType::UnsignedBigInt, &DfType::Unknown))?
-                {
-                    DfValue::UnsignedInt(v) => Ok(v as usize),
-                    _ => unreachable!("Successfully coerced"),
-                },
+                Literal::Placeholder(_) => {
+                    let count = params_iter
+                        .next()
+                        .ok_or_else(|| invalid_query_err!("Wrong number of parameters"))?;
+                    // Only serve a count that's a non-negative integer. Anything else (NULL, a
+                    // float, a string, a negative number) fails here so the read goes to the
+                    // upstream, which handles each case its own way: MySQL rejects a float, and
+                    // Postgres treats a NULL LIMIT as no limit.
+                    count
+                        .as_int()
+                        .and_then(|count| usize::try_from(count).ok())
+                        .ok_or_else(|| {
+                            invalid_query_err!(
+                                "LIMIT and OFFSET must be non-negative integers, got {count}"
+                            )
+                        })
+                }
                 Literal::Integer(v) => usize::try_from(*v)
                     .map_err(|_| invalid_query_err!("Non negative integer expected")),
                 Literal::UnsignedInteger(v) => Ok(*v as usize),
                 Literal::Null => Ok(0), // Invalid in MySQL but 0 for Postgres
                 Literal::String(_) | Literal::Number(_) => {
-                    // All of those are invalid in MySQL, but Postgres coerces to integer
+                    // All of these are invalid in MySQL, but PostgreSQL coerces to integer.  Round
+                    // through a signed type so a negative bound is rejected instead of wrapping.
                     match DfValue::try_from_dialect(lit, self.dialect)?
-                        .coerce_to(&DfType::UnsignedBigInt, &DfType::Unknown)?
+                        .coerce_to(&DfType::BigInt, &DfType::Unknown)?
                     {
-                        DfValue::UnsignedInt(v) => Ok(v as usize),
+                        DfValue::Int(v) => usize::try_from(v)
+                            .map_err(|_| invalid_query_err!("Non negative integer expected")),
                         _ => unreachable!("Successfully coerced"),
                     }
                 }
@@ -1364,34 +1475,205 @@ where
     )))
 }
 
-/// How many values a client binds to `query`, which is one per `?` or the highest `$n`.
-fn client_parameter_count(query: &SelectStatement) -> ReadySetResult<u16> {
+/// What the rewrite passes need to know about a statement, collected in one walk before any pass
+/// runs, so a pass with nothing to do is skipped instead of walking the statement to find out.
+///
+/// The flags describe the statement as the client sent it and never change. A pass that adds
+/// something a later gate reads, such as a join, must run only when that gate already holds.
+#[derive(Debug, Default, Clone, Copy, Hash, PartialEq, Eq)]
+pub struct QueryFeatures {
+    /// How many values the client binds: one per `?`, or the highest `$n`.
+    client_params: u16,
+    /// A `WITH` clause, at any depth.
+    has_cte: bool,
+    /// A SELECT below the top level: a CTE body, a derived table or a subquery expression.
+    has_nested_select: bool,
+    /// A `VALUES` list used as a table.
+    has_values: bool,
+    /// `*` or `t.*` in a select list.
+    has_star: bool,
+    /// A statement reading more than one FROM item, through joins or a comma-separated list.
+    has_join: bool,
+    has_using: bool,
+    has_right_join: bool,
+    /// A window function, such as `ROW_NUMBER() OVER (...)`.
+    has_window_function: bool,
+    /// An `IN` with a list of values, such as `a IN (1, 2, 3)`.
+    has_in_list: bool,
+    /// A `LIMIT`, at any depth.
+    has_limit: bool,
+    /// An `ARRAY(subquery)` constructor.
+    has_array_subquery: bool,
+    /// A column with no table.
+    has_unqualified_column: bool,
+    /// An aggregate or a GROUP BY.
+    has_grouping: bool,
+    has_having: bool,
+    has_order_by: bool,
+    /// A literal the autoparameterization exclusions keep inline.
+    has_preserved_literal: bool,
+    /// An expression scalar optimization folds: one that reads no column, parameter, subquery or
+    /// aggregate and is not a literal, a cast or a row, such as `1 + 1`.
+    has_constant_expr: bool,
+    /// A `NOT`, which scalar optimization pushes into the expression it negates.
+    has_not: bool,
+    /// A WHERE that reads no column, parameter, subquery or aggregate, such as `WHERE TRUE`.
+    has_constant_where: bool,
+    /// A row value the statement returns, from its select list or a VALUES list, such as
+    /// `SELECT ROW(a, b)`. A row in a filter, such as `(a, b) IN ((1, 2))`, doesn't count.
+    has_projected_row: bool,
+}
+
+impl QueryFeatures {
+    /// Whether the statement has a construct the semantic checks and the predicate hoisting look
+    /// at, besides a nested SELECT: more than one FROM item, an aggregate, GROUP BY or HAVING.
+    fn joins_or_groups(&self) -> bool {
+        self.has_join || self.has_grouping || self.has_having
+    }
+}
+
+/// Collects the [`QueryFeatures`] of `query` in one walk.
+fn query_features(query: &SelectStatement) -> ReadySetResult<QueryFeatures> {
     #[derive(Default)]
-    struct ParameterCount {
+    struct Collector {
         question_marks: usize,
         highest_number: usize,
+        depth: usize,
+        /// Columns, parameters, subqueries and aggregates met so far, so an expression that adds
+        /// none reads nothing.
+        reads: usize,
+        features: QueryFeatures,
     }
 
-    impl<'ast> Visitor<'ast> for ParameterCount {
-        type Error = std::convert::Infallible;
+    impl<'ast> Visitor<'ast> for Collector {
+        type Error = !;
+
+        fn visit_select_statement(
+            &mut self,
+            stmt: &'ast SelectStatement,
+        ) -> Result<(), Self::Error> {
+            self.reads += 1;
+            let features = &mut self.features;
+            features.has_nested_select |= self.depth > 0;
+            features.has_cte |= !stmt.ctes.is_empty();
+            features.has_join |= stmt.tables.len() + stmt.join.len() > 1;
+            features.has_grouping |= stmt.group_by.is_some();
+            features.has_having |= stmt.having.is_some();
+            features.has_order_by |= stmt.order.is_some();
+            features.has_limit |= !stmt.limit_clause.is_empty();
+            self.depth += 1;
+            visit::walk_select_statement(self, stmt);
+            self.depth -= 1;
+            Ok(())
+        }
+
+        fn visit_join_clause(&mut self, join: &'ast JoinClause) -> Result<(), Self::Error> {
+            self.features.has_right_join |= matches!(
+                join.operator,
+                JoinOperator::RightJoin | JoinOperator::RightOuterJoin
+            );
+            self.features.has_using |= matches!(join.constraint, JoinConstraint::Using(_));
+            visit::walk_join_clause(self, join)
+        }
+
+        fn visit_table_expr(&mut self, table: &'ast TableExpr) -> Result<(), Self::Error> {
+            if let TableExprInner::Values { rows } = &table.inner {
+                self.features.has_values = true;
+                self.features.has_projected_row |=
+                    rows.iter().flatten().any(|e| matches!(e, Expr::Row { .. }));
+            }
+            visit::walk_table_expr(self, table)
+        }
+
+        fn visit_field_definition_expr(
+            &mut self,
+            field: &'ast FieldDefinitionExpr,
+        ) -> Result<(), Self::Error> {
+            self.features.has_star |= matches!(
+                field,
+                FieldDefinitionExpr::All | FieldDefinitionExpr::AllInTable(_)
+            );
+            self.features.has_projected_row |= matches!(
+                field,
+                FieldDefinitionExpr::Expr {
+                    expr: Expr::Row { .. },
+                    ..
+                }
+            );
+            visit::walk_field_definition_expr(self, field)
+        }
+
+        fn visit_expr(&mut self, expr: &'ast Expr) -> Result<(), Self::Error> {
+            match expr {
+                Expr::WindowFunction { .. } => self.features.has_window_function = true,
+                Expr::In {
+                    rhs: InValue::List(_),
+                    ..
+                } => self.features.has_in_list = true,
+                Expr::Array(ArrayArguments::Subquery(_)) => self.features.has_array_subquery = true,
+                Expr::UnaryOp {
+                    op: UnaryOperator::Not,
+                    ..
+                } => self.features.has_not = true,
+                _ => {}
+            }
+            let reads = self.reads;
+            visit::walk_expr(self, expr)?;
+            let folds = !matches!(
+                expr,
+                Expr::Literal(_) | Expr::Cast { .. } | Expr::Row { .. }
+            );
+            self.features.has_constant_expr |= folds && self.reads == reads;
+            Ok(())
+        }
+
+        fn visit_where_clause(&mut self, expr: &'ast Expr) -> Result<(), Self::Error> {
+            let reads = self.reads;
+            self.visit_expr(expr)?;
+            self.features.has_constant_where |= self.reads == reads;
+            Ok(())
+        }
+
+        fn visit_function_expr(&mut self, function: &'ast FunctionExpr) -> Result<(), Self::Error> {
+            if is_aggregate(function) {
+                self.features.has_grouping = true;
+                self.reads += 1;
+            }
+            visit::walk_function_expr(self, function)
+        }
+
+        fn visit_column(&mut self, column: &'ast Column) -> Result<(), Self::Error> {
+            self.features.has_unqualified_column |= column.table.is_none();
+            self.reads += 1;
+            visit::walk_column(self, column)
+        }
 
         fn visit_literal(&mut self, literal: &'ast Literal) -> Result<(), Self::Error> {
             match literal {
-                Literal::Placeholder(ItemPlaceholder::QuestionMark) => self.question_marks += 1,
-                Literal::Placeholder(ItemPlaceholder::DollarNumber(n)) => {
-                    self.highest_number = self.highest_number.max(*n as usize)
+                Literal::Placeholder(ItemPlaceholder::QuestionMark) => {
+                    self.question_marks += 1;
+                    self.reads += 1;
                 }
+                Literal::Placeholder(ItemPlaceholder::DollarNumber(n)) => {
+                    self.highest_number = self.highest_number.max(*n as usize);
+                    self.reads += 1;
+                }
+                Literal::Preserved(_) => self.features.has_preserved_literal = true,
                 _ => {}
             }
             Ok(())
         }
     }
 
-    let mut count = ParameterCount::default();
-    let Ok(()) = count.visit_select_statement(query);
-    let params = count.question_marks.max(count.highest_number);
-    u16::try_from(params)
-        .map_err(|_| unsupported_err!("{params} parameters, more than {}", u16::MAX))
+    let mut collector = Collector::default();
+    collector.visit_select_statement(query);
+    let params = collector.question_marks.max(collector.highest_number);
+    let client_params = u16::try_from(params)
+        .map_err(|_| unsupported_err!("{params} parameters, more than {}", u16::MAX))?;
+    Ok(QueryFeatures {
+        client_params,
+        ..collector.features
+    })
 }
 
 struct ReorderNumberedPlaceholdersVisitor {
@@ -1400,7 +1682,7 @@ struct ReorderNumberedPlaceholdersVisitor {
 }
 
 impl<'ast> VisitorMut<'ast> for ReorderNumberedPlaceholdersVisitor {
-    type Error = std::convert::Infallible;
+    type Error = !;
 
     fn visit_literal(&mut self, literal: &'ast mut Literal) -> Result<(), Self::Error> {
         if let Literal::Placeholder(ItemPlaceholder::DollarNumber(n)) = literal {
@@ -1422,7 +1704,7 @@ fn reorder_numbered_placeholders(
         out: vec![],
     };
 
-    let Ok(()) = visitor.visit_select_statement(query);
+    visitor.visit_select_statement(query);
 
     // When each of the client's values fills exactly one placeholder, in order, the values need no
     // reordering, which saves the read path a clone of every one of them. A placeholder a pass
@@ -1460,6 +1742,7 @@ struct NumberPlaceholdersVisitor {
 
 impl<'ast> VisitorMut<'ast> for NumberPlaceholdersVisitor {
     type Error = ReadySetError;
+
     fn visit_literal(&mut self, literal: &'ast mut Literal) -> Result<(), Self::Error> {
         if let Literal::Placeholder(item) = literal {
             // client-provided queries aren't allowed to mix question-mark and dollar-number
@@ -1525,7 +1808,8 @@ mod tests {
     struct ClearMetadataVisitor;
 
     impl<'ast> VisitorMut<'ast> for ClearMetadataVisitor {
-        type Error = String;
+        type Error = !;
+
         fn visit_select_statement(
             &mut self,
             query: &'ast mut SelectStatement,
@@ -1551,7 +1835,7 @@ mod tests {
             );
 
             let mut visitor = ClearMetadataVisitor;
-            visitor.visit_select_statement(self).unwrap();
+            visitor.visit_select_statement(self);
         }
     }
 
@@ -1575,19 +1859,179 @@ mod tests {
         parse_select_statement(q, Dialect::PostgreSQL)
     }
 
+    mod query_features {
+        use super::*;
+
+        fn features(dialect: Dialect, sql: &str) -> QueryFeatures {
+            let query = readyset_sql_parsing::parse_select_with_config(
+                readyset_sql_parsing::ParsingPreset::OnlySqlparser,
+                dialect,
+                sql,
+            )
+            .unwrap();
+            query_features(&query).unwrap()
+        }
+
+        #[test]
+        fn qualified_point_lookup_has_nothing_to_gate_on() {
+            let f = features(Dialect::PostgreSQL, "SELECT t.a FROM t WHERE t.id = 1");
+            assert!(!f.has_nested_select && !f.joins_or_groups());
+            assert!(!f.has_cte && !f.has_star && !f.has_values && !f.has_window_function);
+            assert!(!f.has_in_list && !f.has_limit);
+            assert!(!f.has_using && !f.has_right_join && !f.has_array_subquery);
+            assert!(!f.has_unqualified_column && !f.has_order_by && !f.has_preserved_literal);
+            assert!(!f.has_constant_expr && !f.has_not && !f.has_constant_where);
+            assert!(!f.has_projected_row);
+            assert_eq!(f.client_params, 0);
+        }
+
+        #[test]
+        fn a_statement_without_subquery_or_having_skips_the_subquery_passes() {
+            let f = features(Dialect::PostgreSQL, "SELECT * FROM t WHERE t.y = 1");
+            assert!(!f.has_nested_select && !f.has_having);
+        }
+
+        #[test]
+        fn a_row_in_a_filter_is_not_projected() {
+            let f = features(
+                Dialect::MySQL,
+                "SELECT t.a FROM t WHERE (t.a, t.b) = (1, 2)",
+            );
+            assert!(!f.has_projected_row);
+        }
+
+        #[test]
+        fn casts_and_aggregates_are_not_constant() {
+            let f = features(
+                Dialect::PostgreSQL,
+                "SELECT count(*) FROM t WHERE t.d = CAST('2024-01-01' AS DATE)",
+            );
+            assert!(!f.has_constant_expr && !f.has_constant_where);
+        }
+
+        #[test]
+        fn each_construct_sets_its_flag() {
+            type Check = fn(&QueryFeatures) -> bool;
+            let cases: &[(Dialect, &str, Check)] = &[
+                (
+                    Dialect::PostgreSQL,
+                    "WITH c AS (SELECT t.a FROM t) SELECT c.a FROM c",
+                    |f| f.has_cte && f.has_nested_select,
+                ),
+                (Dialect::PostgreSQL, "SELECT * FROM t", |f| f.has_star),
+                (Dialect::PostgreSQL, "SELECT t.* FROM t", |f| f.has_star),
+                (
+                    Dialect::PostgreSQL,
+                    "SELECT t.a FROM t JOIN u ON t.a = u.a",
+                    |f| f.has_join,
+                ),
+                (Dialect::PostgreSQL, "SELECT t.a FROM t, u", |f| f.has_join),
+                (
+                    Dialect::PostgreSQL,
+                    "SELECT t.a FROM t JOIN u USING (a)",
+                    |f| f.has_using,
+                ),
+                (
+                    Dialect::PostgreSQL,
+                    "SELECT t.a FROM t RIGHT JOIN u ON t.a = u.a",
+                    |f| f.has_right_join,
+                ),
+                (
+                    Dialect::PostgreSQL,
+                    "SELECT t.a FROM t WHERE t.a IN (SELECT u.a FROM u)",
+                    |f| f.has_nested_select,
+                ),
+                (
+                    Dialect::PostgreSQL,
+                    "SELECT d.a FROM (SELECT t.a FROM t) AS d",
+                    |f| f.has_nested_select,
+                ),
+                (
+                    Dialect::PostgreSQL,
+                    "SELECT v.a FROM (VALUES (1)) AS v(a)",
+                    |f| f.has_values,
+                ),
+                (Dialect::PostgreSQL, "SELECT count(t.a) FROM t", |f| {
+                    f.has_grouping
+                }),
+                (Dialect::PostgreSQL, "SELECT t.a FROM t GROUP BY t.a", |f| {
+                    f.has_grouping
+                }),
+                (
+                    Dialect::PostgreSQL,
+                    "SELECT t.a FROM t GROUP BY t.a HAVING count(t.b) > 1",
+                    |f| f.has_having,
+                ),
+                (Dialect::PostgreSQL, "SELECT t.a FROM t ORDER BY t.a", |f| {
+                    f.has_order_by
+                }),
+                (
+                    Dialect::PostgreSQL,
+                    "SELECT ARRAY(SELECT u.a FROM u) FROM t",
+                    |f| f.has_array_subquery && f.has_nested_select,
+                ),
+                (Dialect::PostgreSQL, "SELECT a FROM t", |f| {
+                    f.has_unqualified_column
+                }),
+                (
+                    Dialect::PostgreSQL,
+                    "SELECT t.a, row_number() OVER (ORDER BY t.b) FROM t",
+                    |f| f.has_window_function,
+                ),
+                (
+                    Dialect::PostgreSQL,
+                    "SELECT t.a FROM t WHERE t.a IN (1, 2)",
+                    |f| f.has_in_list,
+                ),
+                (
+                    Dialect::PostgreSQL,
+                    "SELECT d.a FROM (SELECT t.a FROM t LIMIT 5) AS d",
+                    |f| f.has_limit,
+                ),
+                (
+                    Dialect::PostgreSQL,
+                    "SELECT t.a FROM t WHERE t.a = $2 AND t.b = $1",
+                    |f| f.client_params == 2,
+                ),
+                (
+                    Dialect::MySQL,
+                    "SELECT t.a FROM t WHERE t.a = ? AND t.b = ?",
+                    |f| f.client_params == 2,
+                ),
+                (
+                    Dialect::PostgreSQL,
+                    "SELECT t.a FROM t WHERE t.a = 1 + 1",
+                    |f| f.has_constant_expr,
+                ),
+                (
+                    Dialect::PostgreSQL,
+                    "SELECT t.a FROM t WHERE NOT (t.a = 1)",
+                    |f| f.has_not,
+                ),
+                (Dialect::MySQL, "SELECT t.a FROM t WHERE 1", |f| {
+                    f.has_constant_where
+                }),
+                (Dialect::MySQL, "SELECT ROW(t.a, t.b) FROM t", |f| {
+                    f.has_projected_row
+                }),
+            ];
+            for (dialect, sql, check) in cases {
+                let f = features(*dialect, sql);
+                assert!(check(&f), "{sql}: {f:?}");
+            }
+        }
+    }
+
     mod user_placeholders {
         use super::*;
 
         fn expects_user_params(dialect: Dialect, sql: &str) -> bool {
             let mut query = parse_select_statement(sql, dialect);
-            let client_params = client_parameter_count(&query).unwrap();
-            rewrite_equivalent_parameters(
-                &mut query,
-                AdapterRewriteParams::new(dialect),
-                client_params,
-            )
-            .unwrap()
-            .expects_user_params()
+            let mut flags = AdapterRewriteParams::new(dialect);
+            flags.features = query_features(&query).unwrap();
+            rewrite_equivalent_parameters(&mut query, flags)
+                .unwrap()
+                .expects_user_params()
         }
 
         #[test]
@@ -2172,13 +2616,7 @@ mod tests {
         use super::*;
 
         fn rewrite_params(dialect: Dialect) -> AdapterRewriteParams {
-            AdapterRewriteParams {
-                dialect,
-                server_supports_topk: false,
-                server_supports_pagination: false,
-                server_supports_mixed_comparisons: false,
-                autoparameterize: true,
-            }
+            AdapterRewriteParams::new(dialect)
         }
 
         struct TestAdapterRewriteContext {
@@ -2593,7 +3031,8 @@ mod tests {
             fn inline_literals(stmt: &SelectStatement) -> usize {
                 struct Count(usize);
                 impl<'ast> Visitor<'ast> for Count {
-                    type Error = std::convert::Infallible;
+                    type Error = !;
+
                     fn visit_literal(&mut self, l: &'ast Literal) -> Result<(), Self::Error> {
                         if !matches!(l, Literal::Placeholder(_)) {
                             self.0 += 1;
@@ -2602,7 +3041,7 @@ mod tests {
                     }
                 }
                 let mut c = Count(0);
-                let Ok(()) = Visitor::visit_select_statement(&mut c, stmt);
+                Visitor::visit_select_statement(&mut c, stmt);
                 c.0
             }
 
@@ -3150,6 +3589,28 @@ mod tests {
                 .unwrap_err();
         }
 
+        #[test]
+        fn limit_negative_bound_is_rejected() {
+            let params = |bound: &str| {
+                let mut stmt = parse_select_statement(
+                    &format!("SELECT * FROM t WHERE x = $1 LIMIT {bound}"),
+                    Dialect::PostgreSQL,
+                );
+                let proc = rewrite_query(
+                    &mut stmt,
+                    rewrite_params(Dialect::PostgreSQL),
+                    rewrite_context(Dialect::PostgreSQL),
+                )
+                .unwrap();
+                proc.limit_offset_params(&[1.into()])
+            };
+
+            params("-1.5").unwrap_err();
+
+            // -0.1 rounds to 0 on PostgreSQL and is therefore accepted.
+            assert_eq!(params("-0.1").unwrap(), (Some(0), None));
+        }
+
         /// A literal LIMIT (no OFFSET) is kept server-side to lower to a TopK node only when
         /// feature-topk is on; with topk off it falls back to adapter post-processing (keeping it
         /// server-side made the server fail to lower an ordered LIMIT). Ordered and order-less
@@ -3228,6 +3689,49 @@ mod tests {
                 lim_off_paginate(
                     "SELECT a FROM t WHERE x = ? ORDER BY a LIMIT 2 OFFSET ?",
                     &[1.into(), 3.into()],
+                ),
+                (None, None)
+            );
+        }
+
+        /// An ungrouped aggregate's OFFSET is applied by the adapter even where the server could
+        /// paginate, so a read sees the OFFSET's value and can drop the default row.
+        #[test]
+        fn ungrouped_aggregate_offset_falls_back() {
+            let lim_off_paginate = |query: &str, params: &[DfValue]| {
+                let mut flags = rewrite_params(Dialect::MySQL);
+                flags.server_supports_topk = true;
+                flags.server_supports_pagination = true;
+                let proc = rewrite_query(
+                    &mut parse_select_statement(query, Dialect::MySQL),
+                    flags,
+                    rewrite_context(Dialect::MySQL),
+                )
+                .unwrap();
+                proc.limit_offset_params(params).unwrap()
+            };
+
+            assert_eq!(
+                lim_off_paginate("SELECT count(*) FROM t LIMIT 2 OFFSET ?", &[0.into()]),
+                (Some(2), Some(0))
+            );
+            assert_eq!(
+                lim_off_paginate("SELECT count(*) FROM t ORDER BY 1 LIMIT 2 OFFSET 1", &[]),
+                (Some(2), Some(1))
+            );
+            // A range predicate, which server-side pagination cannot key on.
+            assert_eq!(
+                lim_off_paginate(
+                    "SELECT count(*) FROM t WHERE x > ? LIMIT 2 OFFSET ?",
+                    &[5.into(), 1.into()],
+                ),
+                (Some(2), Some(1))
+            );
+            // With a GROUP BY the server still paginates.
+            assert_eq!(
+                lim_off_paginate(
+                    "SELECT a, count(*) FROM t GROUP BY a ORDER BY a LIMIT 2 OFFSET ?",
+                    &[1.into()],
                 ),
                 (None, None)
             );
@@ -3872,7 +4376,8 @@ mod tests {
             fn a_statement_mixing_the_spellings_is_refused() {
                 struct QuestionFirst(bool);
                 impl<'ast> VisitorMut<'ast> for QuestionFirst {
-                    type Error = std::convert::Infallible;
+                    type Error = !;
+
                     fn visit_literal(
                         &mut self,
                         literal: &'ast mut Literal,
@@ -3889,7 +4394,7 @@ mod tests {
                 let mut query = parse_select_statement_postgres(
                     "SELECT t.x FROM t WHERE t.x = $1 AND t.y = $2",
                 );
-                let Ok(()) = QuestionFirst(false).visit_select_statement(&mut query);
+                QuestionFirst(false).visit_select_statement(&mut query);
 
                 let result = standardize_placeholders(&mut query);
                 assert!(
@@ -3925,14 +4430,38 @@ mod tests {
             stmt
         }
 
+        #[test]
+        fn a_projected_row_is_refused_on_mysql_only() {
+            for (dialect, refused) in [(Dialect::MySQL, true), (Dialect::PostgreSQL, false)] {
+                let mut stmt = readyset_sql_parsing::parse_select_with_config(
+                    readyset_sql_parsing::ParsingPreset::OnlySqlparser,
+                    dialect,
+                    "SELECT ROW(t.x, t.y) FROM t",
+                )
+                .unwrap();
+                let params = rewrite_params(dialect);
+                let result = rewrite_equivalent_deep(&mut stmt, params, rewrite_context(dialect));
+                assert_eq!(result.is_err(), refused, "{dialect:?}: {result:?}");
+            }
+        }
+
         /// An always-true WHERE is dropped, so the read shares its rewritten form, and hence its
-        /// cache, with the unfiltered read.
+        /// cache, with the unfiltered read. That includes a WHERE that becomes always true once a
+        /// derived table is inlined.
         #[test]
         fn an_always_true_where_rewrites_like_no_where() {
             for (dialect, filtered) in [
                 (Dialect::MySQL, "SELECT x FROM t WHERE 1 = 1"),
                 (Dialect::MySQL, "SELECT x FROM t WHERE TRUE"),
                 (Dialect::PostgreSQL, "SELECT x FROM t WHERE TRUE"),
+                (
+                    Dialect::MySQL,
+                    "SELECT d.x FROM (SELECT t.x, 1 AS b FROM t) AS d WHERE d.b",
+                ),
+                (
+                    Dialect::PostgreSQL,
+                    "SELECT d.x FROM (SELECT t.x, TRUE AS b FROM t) AS d WHERE d.b",
+                ),
             ] {
                 assert_eq!(
                     deep_rewritten(filtered, dialect),
@@ -4347,19 +4876,24 @@ mod tests {
         use std::collections::HashMap;
 
         use pretty_assertions::assert_eq;
-        use readyset_sql::ast::{Relation, SqlIdentifier};
+        use readyset_sql::ast::{
+            JoinConstraint, JoinOperator, Relation, SqlIdentifier, TableExprInner,
+        };
 
         use super::*;
         use crate::CanQuery;
+        use crate::rewrite_utils::expect_field_as_expr;
+
+        /// The names a statement answers with, in order.
+        fn output_aliases(stmt: &SelectStatement) -> Vec<Option<SqlIdentifier>> {
+            stmt.fields
+                .iter()
+                .map(|fe| expect_field_as_expr(fe).1.clone())
+                .collect()
+        }
 
         fn rewrite_params(dialect: Dialect) -> AdapterRewriteParams {
-            AdapterRewriteParams {
-                dialect,
-                server_supports_topk: false,
-                server_supports_pagination: false,
-                server_supports_mixed_comparisons: false,
-                autoparameterize: true,
-            }
+            AdapterRewriteParams::new(dialect)
         }
 
         /// A test context that actually populates schema data to exercise resolve_schemas
@@ -4716,6 +5250,118 @@ mod tests {
             );
         }
 
+        /// A correlated select-list subquery is only decorrelatable when its correlation keys
+        /// are grouping keys, and GROUP BY may name those keys by expression, by position, or by
+        /// the alias the projection gives them. All three say the same thing.
+        #[test]
+        fn correlation_keys_are_recognized_in_every_group_by_form() {
+            for (form, sql) in [
+                (
+                    "expression",
+                    "SELECT qa.p.pn, qa.p.sn, \
+                  (SELECT COUNT(*) FROM qa.s WHERE qa.s.sn = qa.p.sn) AS c \
+                  FROM qa.p WHERE qa.p.color = 'RED' GROUP BY qa.p.pn, qa.p.sn",
+                ),
+                (
+                    "position",
+                    "SELECT qa.p.pn, qa.p.sn, \
+                  (SELECT COUNT(*) FROM qa.s WHERE qa.s.sn = qa.p.sn) AS c \
+                  FROM qa.p WHERE qa.p.color = 'RED' GROUP BY 1, 2",
+                ),
+                (
+                    "alias",
+                    "SELECT qa.p.pn, qa.p.sn AS s, \
+                  (SELECT COUNT(*) FROM qa.s WHERE qa.s.sn = qa.p.sn) AS c \
+                  FROM qa.p WHERE qa.p.color = 'RED' GROUP BY qa.p.pn, s",
+                ),
+            ] {
+                let context = SchemaAwareTestContext::new(Dialect::PostgreSQL);
+                let mut query = parse_select_statement(sql, Dialect::PostgreSQL);
+
+                rewrite_equivalent_deep(&mut query, rewrite_params(Dialect::PostgreSQL), context)
+                    .unwrap_or_else(|e| panic!("{form} form rejected: {e}"));
+            }
+        }
+
+        /// The relaxation must not admit a correlation key that is genuinely ungrouped: the
+        /// joined value would vary within the group.
+        #[test]
+        fn an_ungrouped_correlation_key_is_still_turned_away() {
+            let context = SchemaAwareTestContext::new(Dialect::PostgreSQL);
+            let mut query = parse_select_statement(
+                "SELECT qa.p.pn, MAX(qa.p.weight) AS w, \
+                 (SELECT COUNT(*) FROM qa.s WHERE qa.s.sn = qa.p.sn) AS c \
+                 FROM qa.p WHERE qa.p.color = 'RED' GROUP BY qa.p.pn",
+                Dialect::PostgreSQL,
+            );
+
+            let err =
+                rewrite_equivalent_deep(&mut query, rewrite_params(Dialect::PostgreSQL), context)
+                    .expect_err("an ungrouped correlation key must not be decorrelated");
+
+            // Unsupported rather than invalid: the check is syntactic, so the query goes
+            // upstream instead of being called wrong on our authority.
+            assert!(
+                err.to_string().contains("unsupported")
+                    && err.to_string().contains("ungrouped column"),
+                "rejected for the wrong reason: {err}"
+            );
+        }
+
+        /// An aggregate with no GROUP BY yields one row whatever its filter matches, so its
+        /// filter must not be hoisted out: promotion would impose a grouping key, and the
+        /// no-match case would go from one row to none.
+        #[test]
+        fn a_filter_stays_inside_an_aggregate_without_grouping() {
+            for sql in [
+                "SELECT a.k, s.n FROM rev.a CROSS JOIN \
+                 (SELECT COUNT(*) AS n FROM rev.b WHERE b.k = 99) s",
+                "SELECT a.k, s.n FROM rev.a CROSS JOIN \
+                 (SELECT SUM(b.w) AS n FROM rev.b WHERE b.k = 99) s",
+            ] {
+                let context = SchemaAwareTestContext::new(Dialect::PostgreSQL);
+                let mut query = parse_select_statement(sql, Dialect::PostgreSQL);
+
+                rewrite_equivalent_deep(&mut query, rewrite_params(Dialect::PostgreSQL), context)
+                    .expect("rewrite should succeed");
+
+                let rewritten = query.display(Dialect::PostgreSQL).to_string();
+                assert!(
+                    query.where_clause.is_none(),
+                    "filter was hoisted out of an ungrouped aggregate: {rewritten}"
+                );
+                assert!(
+                    !rewritten.contains("GROUP BY"),
+                    "promotion imposed a grouping key: {rewritten}"
+                );
+            }
+        }
+
+        /// The same hoist stays available where promotion is legitimate: a subquery that
+        /// already groups, and one that only deduplicates.
+        #[test]
+        fn a_filter_still_hoists_where_promotion_is_sound() {
+            for sql in [
+                "SELECT a.k, s.n FROM rev.a JOIN \
+                 (SELECT COUNT(*) AS n, b.k FROM rev.b WHERE b.w = 100 GROUP BY b.k) s \
+                 ON a.k = s.k",
+                "SELECT a.k, s.k2 FROM rev.a JOIN \
+                 (SELECT DISTINCT b.k AS k2 FROM rev.b WHERE b.w = 100) s ON a.k = s.k2",
+            ] {
+                let context = SchemaAwareTestContext::new(Dialect::PostgreSQL);
+                let mut query = parse_select_statement(sql, Dialect::PostgreSQL);
+
+                rewrite_equivalent_deep(&mut query, rewrite_params(Dialect::PostgreSQL), context)
+                    .expect("rewrite should succeed");
+
+                assert!(
+                    query.where_clause.is_some(),
+                    "filter was not hoisted: {}",
+                    query.display(Dialect::PostgreSQL)
+                );
+            }
+        }
+
         /// GROUP BY may name the subquery item by position: `remove_numeric_field_references`
         /// is a server-side pass, so positional references are still present here. The key must
         /// be recognized as already there, or it is added a second time.
@@ -4834,6 +5480,611 @@ mod tests {
                 "ungrouped statement was given a grouping: {}",
                 query.display(Dialect::PostgreSQL)
             );
+        }
+
+        /// The hoist puts the join above the aggregate, whose one guaranteed row is then the
+        /// join's preserved side.
+        #[test]
+        fn ungrouped_aggregate_hoists_a_select_list_subquery_above_the_aggregate() {
+            let context = SchemaAwareTestContext::new(Dialect::PostgreSQL);
+            let mut query = parse_select_statement(
+                "SELECT COUNT(*) AS n, (SELECT COUNT(*) FROM qa.s) AS c FROM qa.p \
+                 WHERE qa.p.color = 'NOPE'",
+                Dialect::PostgreSQL,
+            );
+
+            rewrite_equivalent_deep(&mut query, rewrite_params(Dialect::PostgreSQL), context)
+                .expect("the shape should be admitted by hoisting");
+
+            let rewritten = query.display(Dialect::PostgreSQL).to_string();
+
+            // The aggregate moved into a derived table, so the join below is above it.
+            let [wrap] = query.tables.as_slice() else {
+                panic!("expected the aggregate to be wrapped in a single FROM item: {rewritten}");
+            };
+            let TableExprInner::Subquery(inner) = &wrap.inner else {
+                panic!("expected the aggregate to be wrapped in a derived table: {rewritten}");
+            };
+            assert!(
+                inner.join.is_empty() && inner.contains_aggregate_select(),
+                "the aggregate did not stay alone inside the wrapper: {rewritten}"
+            );
+
+            // A non-aggregated scalar subquery may yield no row, which SQL reads as NULL, so the
+            // aggregate has to be the preserved side.
+            let [join] = query.join.as_slice() else {
+                panic!("expected the decorrelating join above the wrapper: {rewritten}");
+            };
+            assert!(
+                matches!(join.operator, JoinOperator::LeftOuterJoin)
+                    && matches!(join.constraint, JoinConstraint::Empty),
+                "the join above the aggregate is not a keyless LEFT OUTER: {rewritten}"
+            );
+
+            // The wrapper answers the same statement: same columns, same order, same names.
+            let aliases = output_aliases(&query);
+            assert_eq!(
+                aliases,
+                vec![Some("n".into()), Some("c".into())],
+                "the wrapper changed the projection: {rewritten}"
+            );
+        }
+
+        /// Ordering a single row cannot change the answer, and the items no longer resolve once
+        /// the projection is split, so the ordering goes.
+        #[test]
+        fn ordered_ungrouped_aggregate_hoists_and_drops_the_ordering() {
+            let context = SchemaAwareTestContext::new(Dialect::PostgreSQL);
+            let mut query = parse_select_statement(
+                "SELECT COUNT(*) AS n, (SELECT COUNT(*) FROM qa.s) AS c FROM qa.p ORDER BY c",
+                Dialect::PostgreSQL,
+            );
+
+            rewrite_equivalent_deep(&mut query, rewrite_params(Dialect::PostgreSQL), context)
+                .expect("an ordered statement should be admitted by dropping the ordering");
+
+            let rewritten = query.display(Dialect::PostgreSQL).to_string();
+            let [wrap] = query.tables.as_slice() else {
+                panic!("expected a single FROM item: {rewritten}");
+            };
+            let TableExprInner::Subquery(inner) = &wrap.inner else {
+                panic!("expected the aggregate to be wrapped in a derived table: {rewritten}");
+            };
+            assert!(
+                query.order.is_none() && inner.order.is_none(),
+                "the ordering outlived the hoist: {rewritten}"
+            );
+
+            let aliases = output_aliases(&query);
+            assert_eq!(
+                aliases,
+                vec![Some("n".into()), Some("c".into())],
+                "dropping the ordering disturbed the projection: {rewritten}"
+            );
+        }
+
+        /// A reference reaching past the statement being hoisted out of, to a relation an
+        /// enclosing scope declares, is correlation the hoist cannot carry either.  A LATERAL
+        /// body is processed with its parent's relations live, so the reference is legal and
+        /// still not separable here.
+        #[test]
+        fn ungrouped_aggregate_declines_correlation_to_an_enclosing_scope() {
+            let sql = "SELECT g.pn, l.n, l.c FROM qa.p g, LATERAL ( \
+                       SELECT COUNT(*) AS n, (SELECT COUNT(*) FROM qa.s \
+                       WHERE qa.s.sn IN (SELECT qa.spj.sn FROM qa.spj \
+                       WHERE qa.spj.pn = g.pn)) AS c FROM qa.j) l";
+            let context = SchemaAwareTestContext::new(Dialect::PostgreSQL);
+            let mut query = parse_select_statement(sql, Dialect::PostgreSQL);
+
+            let error =
+                rewrite_equivalent_deep(&mut query, rewrite_params(Dialect::PostgreSQL), context)
+                    .expect_err("a reference to an enclosing scope must not be hoisted");
+
+            assert!(
+                error
+                    .to_string()
+                    .contains("correlated select-list subquery"),
+                "declined for an unrelated reason: {error}"
+            );
+        }
+
+        /// Fields the statement left unaliased are read with the relation they come from, which
+        /// tells two of them apart even where the rewrite gives both the same name.  This is the
+        /// shape the hoist exists for, so it must survive the collision rule above.
+        #[test]
+        fn ungrouped_aggregate_hoist_keeps_unaliased_fields_sharing_a_derived_name() {
+            let context = SchemaAwareTestContext::new(Dialect::PostgreSQL);
+            let mut query = parse_select_statement(
+                "SELECT COUNT(*), (SELECT COUNT(*) FROM qa.s) FROM qa.p",
+                Dialect::PostgreSQL,
+            );
+
+            rewrite_equivalent_deep(&mut query, rewrite_params(Dialect::PostgreSQL), context)
+                .expect("unaliased fields sharing a derived name still hoist");
+        }
+
+        /// A subquery the folds answer never needs placing: it is replaced by a literal, and a
+        /// literal has no row to be read from.  So a field reading one beside its aggregate keeps
+        /// its rewrite, and the refusal below applies only to a subquery that survives the folds.
+        #[test]
+        fn ungrouped_aggregate_admits_a_folded_subquery_beside_an_aggregate() {
+            for sql in [
+                // LIMIT 0 folds to NULL.
+                "SELECT COUNT(*) + (SELECT qa.s.sn FROM qa.s LIMIT 0) AS c FROM qa.p",
+                // EXISTS over a one-row aggregate folds to TRUE.
+                "SELECT COUNT(*) + (CASE WHEN EXISTS (SELECT COUNT(*) FROM qa.s) \
+                 THEN 1 ELSE 0 END) AS c FROM qa.p",
+            ] {
+                let context = SchemaAwareTestContext::new(Dialect::PostgreSQL);
+                let mut query = parse_select_statement(sql, Dialect::PostgreSQL);
+                rewrite_equivalent_deep(&mut query, rewrite_params(Dialect::PostgreSQL), context)
+                    .unwrap_or_else(|e| panic!("a folded subquery keeps its rewrite: {sql}: {e}"));
+            }
+        }
+
+        /// The folds answer a subquery with a literal, leaving nothing to place.  Whether a
+        /// field reads a subquery beside its aggregate is therefore a question about each
+        /// subquery, not about the field: one the folds removed must not refuse the one that
+        /// remains, which this field reads inside its aggregate.
+        #[test]
+        fn ungrouped_aggregate_admits_an_aggregated_subquery_beside_a_folded_one() {
+            let sql = "SELECT SUM((SELECT COUNT(*) FROM qa.s)) \
+                       + COALESCE((SELECT qa.s.sn FROM qa.s LIMIT 0), 0) AS c FROM qa.p";
+            let context = SchemaAwareTestContext::new(Dialect::PostgreSQL);
+            let mut query = parse_select_statement(sql, Dialect::PostgreSQL);
+            rewrite_equivalent_deep(&mut query, rewrite_params(Dialect::PostgreSQL), context)
+                .unwrap_or_else(|e| panic!("a folded subquery must not refuse its sibling: {e}"));
+        }
+
+        /// Correlation is a question about each subquery the field projects, not about whichever
+        /// one is written first.  An uncorrelated subquery ahead of a correlated one must not
+        /// carry the field past the refusal.
+        #[test]
+        fn ungrouped_aggregate_declines_correlation_behind_an_uncorrelated_subquery() {
+            let sql = "SELECT g.pn, l.c FROM qa.p g, LATERAL ( \
+                       SELECT COUNT(*) AS n, ((SELECT COUNT(*) FROM qa.j) \
+                       + (SELECT COUNT(*) FROM qa.s WHERE qa.s.sn = g.pn)) AS c \
+                       FROM qa.j) l";
+            let context = SchemaAwareTestContext::new(Dialect::PostgreSQL);
+            let mut query = parse_select_statement(sql, Dialect::PostgreSQL);
+            let error =
+                rewrite_equivalent_deep(&mut query, rewrite_params(Dialect::PostgreSQL), context)
+                    .expect_err("a correlated subquery must be refused wherever it is written");
+            assert!(
+                error
+                    .to_string()
+                    .contains("correlated select-list subquery"),
+                "declined for an unrelated reason: {error}"
+            );
+        }
+
+        /// A statement an OFFSET skips past emits no row, so there is nothing for a hoisted
+        /// field to be read on.  Refused here rather than in the controller, where the clause
+        /// that says so is no longer visible.
+        #[test]
+        fn ungrouped_aggregate_declines_a_statement_that_emits_no_row() {
+            for sql in [
+                "SELECT COUNT(*) AS n, (SELECT COUNT(*) FROM qa.s) AS c FROM qa.p OFFSET 1",
+                "SELECT COUNT(*) AS n, (SELECT COUNT(*) FROM qa.s) AS c FROM qa.p LIMIT 1 OFFSET 1",
+            ] {
+                let context = SchemaAwareTestContext::new(Dialect::PostgreSQL);
+                let mut query = parse_select_statement(sql, Dialect::PostgreSQL);
+                let error = rewrite_equivalent_deep(
+                    &mut query,
+                    rewrite_params(Dialect::PostgreSQL),
+                    context,
+                )
+                .expect_err(sql);
+                assert!(
+                    error
+                        .to_string()
+                        .contains("cannot prove emits exactly one row"),
+                    "{sql}: {error}"
+                );
+            }
+        }
+
+        /// Correlation written bare in a hoisted field, outside any subquery it projects.  The
+        /// fields are taken out of the statement before the wrap, so asking the statement alone
+        /// would not see it.  Driven through the pass directly: the entry validator refuses this
+        /// shape for an unrelated reason today, and the gate must not depend on that.
+        #[test]
+        fn ungrouped_aggregate_declines_correlation_bare_in_a_hoisted_field() {
+            let context = SchemaAwareTestContext::new(Dialect::PostgreSQL);
+            let mut query = parse_select_statement(
+                "SELECT g.pn, l.n, l.c FROM qa.p g, LATERAL ( \
+                 SELECT COUNT(*) AS n, ((SELECT COUNT(*) FROM qa.s) + g.pn) AS c \
+                 FROM qa.j) l",
+                Dialect::PostgreSQL,
+            );
+            let uniq = UniqueColumnsSchemaImpl::from(&context);
+            let nonnull = NonNullSchemaImpl::from(&context);
+
+            query.normalize_subquery_positions().unwrap();
+            let error = query
+                .unnest_subqueries(&nonnull, &uniq)
+                .expect_err("a reference out of the statement must not be wrapped");
+            assert!(
+                error.to_string().contains("correlated statement"),
+                "declined for an unrelated reason: {error}"
+            );
+        }
+
+        /// Two fields the wrap keeps, both deriving one output name.  They read one relation --
+        /// the derived table -- so nothing tells them apart, which is the same reason an aliased
+        /// pair is refused.  Without this the wrap renames one, and the statement answers under a
+        /// name no spelling of it produces.
+        #[test]
+        fn ungrouped_aggregate_declines_kept_fields_sharing_an_output_name() {
+            let context = SchemaAwareTestContext::new(Dialect::PostgreSQL);
+            let mut query = parse_select_statement(
+                "SELECT COUNT(*), COUNT(*), (SELECT COUNT(*) FROM qa.s) FROM qa.p",
+                Dialect::PostgreSQL,
+            );
+            let error =
+                rewrite_equivalent_deep(&mut query, rewrite_params(Dialect::PostgreSQL), context)
+                    .expect_err("two kept fields under one name must not be answered");
+            assert!(
+                error.to_string().contains("fields sharing the output name"),
+                "declined for an unrelated reason: {error}"
+            );
+        }
+
+        /// The statement being hoisted out of can itself be correlated -- a LATERAL body is.
+        /// The lateral step runs after this one and decorrelates such a body by turning its
+        /// leading FROM item into a join, and after wrapping that item is the wrapper's only
+        /// one, so the statement would be left with joins and nothing to join from.  Refused
+        /// here, where the reason can be stated.
+        #[test]
+        fn ungrouped_aggregate_declines_a_correlated_statement() {
+            let sql = "SELECT g.pn, l.n, l.c FROM qa.p g, LATERAL ( \
+                       SELECT COUNT(*) AS n, (SELECT COUNT(*) FROM qa.s) AS c \
+                       FROM qa.j WHERE qa.j.jn = g.pn) l";
+            let context = SchemaAwareTestContext::new(Dialect::PostgreSQL);
+            let mut query = parse_select_statement(sql, Dialect::PostgreSQL);
+            let error =
+                rewrite_equivalent_deep(&mut query, rewrite_params(Dialect::PostgreSQL), context)
+                    .expect_err("a correlated statement must not be wrapped");
+            assert!(
+                error.to_string().contains("correlated statement"),
+                "declined for an unrelated reason: {error}"
+            );
+        }
+
+        /// The guard above reads the statement, not the field, so a LATERAL that merely sits in
+        /// the FROM of an uncorrelated statement still hoists: the relation it reads is local to
+        /// that statement, which is the scope correlation is read against.
+        #[test]
+        fn ungrouped_aggregate_hoists_over_a_lateral_in_its_own_from() {
+            let sql = "SELECT COUNT(*) AS n, (SELECT COUNT(*) FROM qa.s) AS c \
+                       FROM qa.p, LATERAL (SELECT qa.j.jn FROM qa.j WHERE qa.j.jn = qa.p.pn) l";
+            let context = SchemaAwareTestContext::new(Dialect::PostgreSQL);
+            let mut query = parse_select_statement(sql, Dialect::PostgreSQL);
+            rewrite_equivalent_deep(&mut query, rewrite_params(Dialect::PostgreSQL), context)
+                .expect("a lateral local to the statement does not make it correlated");
+        }
+
+        /// A field writing an aggregate and reading a subquery beside it asks for two placements
+        /// at once: the aggregate has to stay below, where it reads this statement's rows, and
+        /// the subquery has to be read above, on the one row the aggregate emits.  Neither
+        /// placement serves both, so the field is refused here, where that can be said, rather
+        /// than below as a statement that does not group what it projects.
+        #[test]
+        fn ungrouped_aggregate_declines_a_field_reading_a_subquery_beside_its_aggregate() {
+            let context = SchemaAwareTestContext::new(Dialect::PostgreSQL);
+            let mut query = parse_select_statement(
+                "SELECT COUNT(*) + (SELECT COUNT(*) FROM qa.s) AS c FROM qa.p \
+                 WHERE qa.p.color = 'NOPE'",
+                Dialect::PostgreSQL,
+            );
+
+            let error =
+                rewrite_equivalent_deep(&mut query, rewrite_params(Dialect::PostgreSQL), context)
+                    .expect_err("a field reading a subquery beside its aggregate is declined");
+
+            assert!(
+                error
+                    .to_string()
+                    .contains("beside an aggregate in one field"),
+                "declined for an unrelated reason: {error}"
+            );
+        }
+
+        /// Two outputs sharing a name are declined, whichever half of the split they fall in.
+        /// Below MIR a name resolves to one column, so a statement answering twice under one name
+        /// reads that column twice.  Wrapping hides the collision from the engine's own refusal:
+        /// the derived table's columns are uniquified, so the shape lowers where the unwrapped
+        /// statement would not, and answers wrongly instead.
+        #[test]
+        fn ungrouped_aggregate_hoist_declines_a_colliding_output_name() {
+            for sql in [
+                // The hoisted field collides with one that stays, in either order.
+                "SELECT COUNT(*) AS c, (SELECT COUNT(*) FROM qa.s) AS c FROM qa.p",
+                "SELECT (SELECT COUNT(*) FROM qa.s) AS c, COUNT(*) AS c FROM qa.p",
+                // Two fields that stay collide with each other, and the hoist is what would
+                // carry them past the engine's refusal.
+                "SELECT COUNT(*) AS n, MAX(qa.p.pn) AS n, (SELECT COUNT(*) FROM qa.s) AS c \
+                 FROM qa.p",
+                // The name a hoisted field answers with is the one the rewrite gives it, which
+                // is not the one it is written with.  Here it collides with an alias the
+                // statement wrote on a field that stays.
+                "SELECT (SELECT MIN(qa.s.sn) FROM qa.s), COUNT(*) AS \"min(sn)\" FROM qa.p",
+                "SELECT COUNT(*) AS \"min(sn)\", (SELECT MIN(qa.s.sn) FROM qa.s) FROM qa.p",
+            ] {
+                let context = SchemaAwareTestContext::new(Dialect::PostgreSQL);
+                let mut query = parse_select_statement(sql, Dialect::PostgreSQL);
+                let error = rewrite_equivalent_deep(
+                    &mut query,
+                    rewrite_params(Dialect::PostgreSQL),
+                    context,
+                )
+                .expect_err(sql);
+                assert!(
+                    error.to_string().contains("sharing the output name"),
+                    "{sql}: {error}"
+                );
+            }
+        }
+
+        /// Hoisting answers the field by joining it in above the aggregate, so a field the
+        /// rewrite below cannot turn into a join is one hoisting cannot answer: the wrapper is
+        /// left standing for nothing and the leading-derived-table inliner folds it back, putting
+        /// the field beside the aggregate again.  An `IN` whose right side needs a probe join is
+        /// such a field; one reading an aggregate is not, and still hoists.
+        #[test]
+        fn ungrouped_aggregate_hoist_declines_a_field_it_cannot_move() {
+            let hoist = |sql: &str| {
+                let context = SchemaAwareTestContext::new(Dialect::PostgreSQL);
+                let mut query = parse_select_statement(sql, Dialect::PostgreSQL);
+                rewrite_equivalent_deep(&mut query, rewrite_params(Dialect::PostgreSQL), context)
+                    .map(|_| ())
+            };
+
+            let error =
+                hoist("SELECT COUNT(*) AS n, (5 IN (SELECT qa.s.sn FROM qa.s)) AS i FROM qa.p")
+                    .expect_err("a field hoisting cannot move is declined");
+            assert!(
+                error.to_string().contains("hoisting cannot move"),
+                "declined for an unrelated reason: {error}"
+            );
+
+            hoist("SELECT COUNT(*) AS n, (6 IN (SELECT COUNT(*) FROM qa.s)) AS i FROM qa.p")
+                .expect("an `IN` reading an aggregate still hoists");
+        }
+
+        /// A client parameter anywhere the rewrite encloses is declined.  The key it becomes has
+        /// to be pulled up to the leaf, and the hoist puts a LEFT JOIN in the way: `pull_keys`
+        /// pushes a key through neither side of one.  The statement goes under that join's left
+        /// side and the hoisted subquery under its right, so both are refused.  A literal in the
+        /// same position is kept, specialising the cache to it.
+        #[test]
+        fn ungrouped_aggregate_hoist_declines_a_client_parameter() {
+            let hoist = |sql: &str| {
+                let context = SchemaAwareTestContext::new(Dialect::PostgreSQL);
+                let mut query = parse_select_statement(sql, Dialect::PostgreSQL);
+                rewrite_equivalent_deep(&mut query, rewrite_params(Dialect::PostgreSQL), context)
+                    .map(|_| ())
+            };
+
+            for sql in [
+                // In the filter the wrapper encloses.
+                "SELECT COUNT(*) AS n, (SELECT COUNT(*) FROM qa.s) AS c FROM qa.p \
+                 WHERE qa.p.color = $1",
+                // In a join's ON, beside an equality that holds it there: an earlier pass moves a
+                // lone filter to the WHERE above, but one sharing its ON with a join condition
+                // stays until after this pass.
+                "SELECT COUNT(*) AS n, (SELECT COUNT(*) FROM qa.s) AS c \
+                 FROM qa.p JOIN qa.j ON qa.p.pn = qa.j.jn AND qa.j.jn = $1",
+                "SELECT COUNT(*) AS n, (SELECT COUNT(*) FROM qa.s) AS c \
+                 FROM qa.p JOIN qa.j ON qa.j.jn = $1",
+                // In the subquery being hoisted, which lands on the join's right side.
+                "SELECT COUNT(*) AS n, (SELECT COUNT(*) FROM qa.s WHERE qa.s.sn = $1) AS c \
+                 FROM qa.p",
+                // In the LIMIT the wrapper encloses.
+                "SELECT COUNT(*) AS n, (SELECT COUNT(*) FROM qa.s) AS c FROM qa.p LIMIT $1",
+            ] {
+                let error = hoist(sql).expect_err(sql);
+                assert!(
+                    error.to_string().contains("client parameter"),
+                    "{sql}: {error}"
+                );
+            }
+
+            hoist(
+                "SELECT COUNT(*) AS n, (SELECT COUNT(*) FROM qa.s) AS c FROM qa.p \
+                 WHERE qa.p.color = 'RED'",
+            )
+            .expect("a literal filter still hoists");
+        }
+
+        /// A statement that aggregates only in its ORDER BY is declined: the ordering is all that
+        /// holds it to one row, and inside an `IN` a later pass drops it and the rows come back
+        /// wrong.
+        #[test]
+        fn ungrouped_aggregate_established_only_by_the_ordering_is_declined() {
+            for sql in [
+                "SELECT (SELECT COUNT(*) FROM qa.s) AS c FROM qa.p ORDER BY COUNT(*)",
+                "SELECT (SELECT COUNT(*) FROM qa.s) AS c, 42 AS lit FROM qa.p \
+                 ORDER BY COUNT(*), lit",
+            ] {
+                let context = SchemaAwareTestContext::new(Dialect::PostgreSQL);
+                let mut query = parse_select_statement(sql, Dialect::PostgreSQL);
+                let error = rewrite_equivalent_deep(
+                    &mut query,
+                    rewrite_params(Dialect::PostgreSQL),
+                    context,
+                )
+                .expect_err(sql);
+                assert!(
+                    error
+                        .to_string()
+                        .contains("select-list subquery beside an aggregate written only"),
+                    "{sql}: {error}"
+                );
+            }
+        }
+
+        /// A correlated reference cannot follow the field up, so the shape stays declined.
+        #[test]
+        fn correlated_ungrouped_aggregate_declines_a_select_list_subquery() {
+            let context = SchemaAwareTestContext::new(Dialect::PostgreSQL);
+            let mut query = parse_select_statement(
+                "SELECT COUNT(*) AS n, (SELECT COUNT(*) FROM qa.s WHERE qa.s.sn = qa.p.pn) AS c \
+                 FROM qa.p",
+                Dialect::PostgreSQL,
+            );
+
+            let err =
+                rewrite_equivalent_deep(&mut query, rewrite_params(Dialect::PostgreSQL), context)
+                    .expect_err("a correlated subquery must not be hoisted");
+
+            assert!(
+                err.to_string().contains("correlated select-list subquery"),
+                "declined for an unrelated reason: {err}"
+            );
+        }
+
+        /// The wrapper puts hoisted fields back where they were.
+        #[test]
+        fn ungrouped_aggregate_hoist_keeps_the_projection_in_order() {
+            let context = SchemaAwareTestContext::new(Dialect::PostgreSQL);
+            let mut query = parse_select_statement(
+                "SELECT (SELECT COUNT(*) FROM qa.s) AS c, COUNT(*) AS n, \
+                 (SELECT COUNT(*) FROM qa.j) AS d FROM qa.p",
+                Dialect::PostgreSQL,
+            );
+
+            rewrite_equivalent_deep(&mut query, rewrite_params(Dialect::PostgreSQL), context)
+                .expect("rewrite should succeed");
+
+            let aliases = output_aliases(&query);
+            assert_eq!(
+                aliases,
+                vec![Some("c".into()), Some("n".into()), Some("d".into())],
+                "hoisted fields did not return to their positions: {}",
+                query.display(Dialect::PostgreSQL)
+            );
+        }
+
+        /// An aggregated field decorrelates in place while a plain one is hoisted past it.
+        #[test]
+        fn ungrouped_aggregate_hoists_beside_an_aggregated_subquery_field() {
+            let context = SchemaAwareTestContext::new(Dialect::PostgreSQL);
+            let mut query = parse_select_statement(
+                "SELECT SUM((SELECT COUNT(*) FROM qa.s)) AS a, (SELECT COUNT(*) FROM qa.j) AS d \
+                 FROM qa.p",
+                Dialect::PostgreSQL,
+            );
+
+            rewrite_equivalent_deep(&mut query, rewrite_params(Dialect::PostgreSQL), context)
+                .expect("rewrite should succeed");
+
+            let rewritten = query.display(Dialect::PostgreSQL).to_string();
+            let [wrap] = query.tables.as_slice() else {
+                panic!("expected a single FROM item: {rewritten}");
+            };
+            let TableExprInner::Subquery(inner) = &wrap.inner else {
+                panic!("expected the aggregate to be wrapped in a derived table: {rewritten}");
+            };
+            assert!(
+                inner.join.len() == 1 && query.join.len() == 1,
+                "the aggregated field's join did not stay with the aggregate: {rewritten}"
+            );
+        }
+
+        /// A reference written inside a nested subquery is invisible to the parser's notion of
+        /// correlation, which reads the outermost level alone.  Reading it relative to the
+        /// subquery, at every depth, is what sees it.
+        #[test]
+        fn ungrouped_aggregate_declines_correlation_lifted_from_a_nested_subquery() {
+            let context = SchemaAwareTestContext::new(Dialect::PostgreSQL);
+            let mut query = parse_select_statement(
+                "SELECT COUNT(*) AS n, (SELECT COUNT(*) FROM qa.s WHERE qa.s.sn IN \
+                 (SELECT qa.spj.sn FROM qa.spj WHERE qa.spj.pn = qa.p.pn)) AS c FROM qa.p",
+                Dialect::PostgreSQL,
+            );
+
+            let err =
+                rewrite_equivalent_deep(&mut query, rewrite_params(Dialect::PostgreSQL), context)
+                    .expect_err("correlation lifted from a nested subquery must not be hoisted");
+
+            assert!(
+                err.to_string().contains("correlated select-list subquery"),
+                "declined for an unrelated reason: {err}"
+            );
+        }
+
+        /// A subquery that folds to a constant never becomes a reference to a joined derived table,
+        /// so it has no row to be missing and stays admitted.  This pins where the decline sits:
+        /// moving it above the folds in `unnest_subqueries_in_fields` would refuse this shape.
+        #[test]
+        fn ungrouped_aggregate_admits_a_subquery_folded_to_a_constant() {
+            let context = SchemaAwareTestContext::new(Dialect::PostgreSQL);
+            let mut query = parse_select_statement(
+                "SELECT COUNT(*) AS n, (SELECT qa.s.status FROM qa.s LIMIT 0) AS c FROM qa.p \
+                 WHERE qa.p.color = 'NOPE'",
+                Dialect::PostgreSQL,
+            );
+
+            rewrite_equivalent_deep(&mut query, rewrite_params(Dialect::PostgreSQL), context)
+                .expect("a subquery folded to a constant should still rewrite");
+        }
+
+        /// Aggregating the value reads it inside the aggregate, where an empty relation yields NULL
+        /// upstream as well, so this shape stays admitted.
+        #[test]
+        fn ungrouped_aggregate_admits_an_aggregated_select_list_subquery() {
+            let context = SchemaAwareTestContext::new(Dialect::PostgreSQL);
+            let mut query = parse_select_statement(
+                "SELECT COUNT(*) AS n, SUM((SELECT COUNT(*) FROM qa.s)) AS c FROM qa.p \
+                 WHERE qa.p.color = 'RED'",
+                Dialect::PostgreSQL,
+            );
+
+            rewrite_equivalent_deep(&mut query, rewrite_params(Dialect::PostgreSQL), context)
+                .expect("an aggregated field should still rewrite");
+        }
+
+        /// The pipeline's output satisfies the validator that admitted its input.
+        ///
+        /// `rewrite_equivalent_deep` declines a rewrite its own validator rejects, so a shape that
+        /// starts failing that check stops being cached.  Each shape below rewriting is what says
+        /// the check refuses nothing it should admit.
+        ///
+        /// The shapes are the ones whose emitted form the rewrites reshape most: a decorrelated
+        /// select-list subquery, whose value has to reach the outer GROUP BY; the same with the
+        /// grouping key written positionally and as an alias; a HAVING predicate that gets routed
+        /// between WHERE and HAVING; and a filter over an aggregated derived table, where hoisting
+        /// has to keep the projection and the grouping list in agreement.
+        #[test]
+        fn rewritten_queries_pass_the_validator_that_admitted_them() {
+            for sql in [
+                "SELECT qa.p.pn, COUNT(*) AS n, (SELECT COUNT(*) FROM qa.s) AS c FROM qa.p \
+                 WHERE qa.p.color = 'RED' GROUP BY qa.p.pn",
+                "SELECT qa.p.color, COUNT(*) AS n, (SELECT COUNT(*) FROM qa.s) AS c FROM qa.p \
+                 GROUP BY 1, 3",
+                "SELECT qa.p.color AS col, COUNT(*) AS n, (SELECT COUNT(*) FROM qa.s) AS c \
+                 FROM qa.p GROUP BY col",
+                "SELECT qa.p.color, COUNT(*) AS n FROM qa.p GROUP BY qa.p.color \
+                 HAVING COUNT(*) > (SELECT COUNT(*) FROM qa.s)",
+                "SELECT agg.pn FROM (SELECT qa.p.pn, COUNT(*) AS c FROM qa.p \
+                 GROUP BY qa.p.pn HAVING COUNT(*) = 3) agg WHERE agg.pn = 'P11111'",
+            ] {
+                let context = SchemaAwareTestContext::new(Dialect::PostgreSQL);
+                let mut query = parse_select_statement(sql, Dialect::PostgreSQL);
+
+                let rewritten = rewrite_equivalent_deep(
+                    &mut query,
+                    rewrite_params(Dialect::PostgreSQL),
+                    context,
+                );
+                if let Err(e) = rewritten {
+                    panic!(
+                        "rewriting `{sql}` was declined: {e}\n  emitted: {}",
+                        query.display(Dialect::PostgreSQL)
+                    );
+                }
+            }
         }
 
         /// A HAVING alias reference must not outlive the select-list item that defines it.
@@ -5021,6 +6272,71 @@ mod tests {
                 query.tables[0].inner.as_table().unwrap().schema,
                 Some("mydb".into()),
                 "MySQL table should be qualified with database name"
+            );
+        }
+
+        /// A three-valued-logic probe is remembered by the shape of the right-hand side it probes,
+        /// and it is a join added to the statement that asked for it.  Those two facts only agree
+        /// while one statement is asking: here the inner subquery's `NOT IN` builds the probe, and
+        /// the outer `IN` asks for the same shape, so it is handed an alias for a join it does not
+        /// carry.  Postgres reads the result as `missing FROM-clause entry`.
+        #[test]
+        fn a_probe_joined_into_one_statement_is_not_handed_to_another() {
+            let context = SchemaAwareTestContext::new(Dialect::PostgreSQL);
+            let mut query = parse_select_statement(
+                "SELECT (qa.p.pn IN (SELECT qa.spj.sn FROM qa.spj)) AS c FROM qa.p \
+                 WHERE qa.p.pn IN (SELECT qa.s.sn FROM qa.s WHERE qa.s.sn NOT IN \
+                 (SELECT qa.spj.sn FROM qa.spj))",
+                Dialect::PostgreSQL,
+            );
+
+            rewrite_equivalent_deep(&mut query, rewrite_params(Dialect::PostgreSQL), context)
+                .expect("rewrite should succeed");
+
+            assert!(
+                !crate::util::is_correlated(&query),
+                "the statement reads a relation it does not select from: {}",
+                query.display(Dialect::PostgreSQL)
+            );
+        }
+
+        /// Two projected subqueries probing the same right-hand side are two statements, each
+        /// needing the probe joined into itself.  Where the reference lands in a WHERE clause the
+        /// correlation check refuses the statement, so this reads as a query that cannot be
+        /// cached rather than as a wrong one.
+        #[test]
+        fn probed_subqueries_sharing_a_right_hand_side_each_get_their_own() {
+            let context = SchemaAwareTestContext::new(Dialect::PostgreSQL);
+            let mut query = parse_select_statement(
+                "SELECT qa.p.pn, (SELECT COUNT(*) FROM qa.s WHERE qa.s.sn NOT IN \
+                 (SELECT qa.spj.sn FROM qa.spj)) AS c, (SELECT COUNT(*) FROM qa.j WHERE qa.j.jn \
+                 NOT IN (SELECT qa.spj.jn FROM qa.spj)) AS d FROM qa.p",
+                Dialect::PostgreSQL,
+            );
+
+            rewrite_equivalent_deep(&mut query, rewrite_params(Dialect::PostgreSQL), context)
+                .expect("each statement should build the probe it reads");
+        }
+
+        /// The same, with one of the two probes belonging to the statement being rewritten rather
+        /// than to a subquery of it.
+        #[test]
+        fn a_probe_in_a_subquery_and_one_in_its_outer_statement_stay_separate() {
+            let context = SchemaAwareTestContext::new(Dialect::PostgreSQL);
+            let mut query = parse_select_statement(
+                "SELECT qa.p.pn, (SELECT COUNT(*) FROM qa.s WHERE qa.s.sn NOT IN \
+                 (SELECT qa.spj.sn FROM qa.spj)) AS c FROM qa.p \
+                 WHERE qa.p.pn NOT IN (SELECT qa.spj.sn FROM qa.spj)",
+                Dialect::PostgreSQL,
+            );
+
+            rewrite_equivalent_deep(&mut query, rewrite_params(Dialect::PostgreSQL), context)
+                .expect("each statement should build the probe it reads");
+
+            assert!(
+                !crate::util::is_correlated(&query),
+                "the statement reads a relation it does not select from: {}",
+                query.display(Dialect::PostgreSQL)
             );
         }
     }

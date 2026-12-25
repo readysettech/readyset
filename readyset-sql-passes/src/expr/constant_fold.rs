@@ -1,8 +1,8 @@
-use dataflow_expression::{Dialect, Expr as DataflowExpr, LowerContext};
+use dataflow_expression::{Dialect, Expr as DataflowExpr, LowerContext, SqlEngine};
 use readyset_data::{DfType, DfValue};
-use readyset_errors::{ReadySetResult, internal};
+use readyset_errors::{ReadySetResult, internal, unsupported};
 use readyset_sql::analysis::visit_mut::{self, VisitorMut};
-use readyset_sql::ast::{Column, Expr, Literal, Relation};
+use readyset_sql::ast::{BinaryOperator, Column, Expr, Literal, Relation};
 
 #[derive(Clone)]
 struct ConstEvalLowerContext;
@@ -19,10 +19,34 @@ impl LowerContext for ConstEvalLowerContext {
 
 /// Statically evaluate the given expression, returning a literal value representing the result.
 ///
-/// Returns an error if the expression evaluation failed, or if the expression is not constant
-fn const_eval(expr: &Expr, dialect: Dialect) -> ReadySetResult<Literal> {
-    let res = const_eval_to_dfvalue(expr, dialect)?;
-    res.try_into()
+/// Returns an error if the expression evaluation failed, or if the expression is not constant.
+/// `in_division` is whether the expression is part of an operand of a division.
+fn const_eval(expr: &Expr, dialect: Dialect, in_division: bool) -> ReadySetResult<Literal> {
+    let dataflow_expr = DataflowExpr::lower(expr.clone(), dialect, &ConstEvalLowerContext)?;
+    let value = dataflow_expr.eval::<DfValue>(&[])?;
+    // MySQL types a number literal by how it's written, so write the result to read back with the
+    // expression's type.
+    match (dialect.engine(), dataflow_expr.ty(), &value) {
+        // A number with an exponent reads as a double.
+        (SqlEngine::MySQL, DfType::Double, DfValue::Double(v)) => {
+            Ok(Literal::Number(format!("{v:e}")))
+        }
+        // A decimal reads with the digits written after the point, so write the type's scale. A
+        // value with more digits than that, like 1 / 3, is left unfolded. In an operand of a
+        // division, so is a value that only adds zeros, since MySQL divides with every digit after
+        // the point it keeps.
+        (SqlEngine::MySQL, DfType::Numeric { scale, .. }, DfValue::Numeric(d)) => {
+            let rounded = d.round_dp(i64::from(*scale));
+            let extra_zeros = in_division
+                && d.digits_around_point()
+                    .is_some_and(|(_, digits)| digits > u64::from(*scale));
+            if rounded != **d || extra_zeros {
+                unsupported!("{value} has more digits than its type");
+            }
+            DfValue::from(rounded).try_into()
+        }
+        _ => value.try_into(),
+    }
 }
 
 /// Statically evaluate the given expression and return the result as a [`DfValue`].
@@ -37,10 +61,12 @@ pub fn const_eval_to_dfvalue(expr: &Expr, dialect: Dialect) -> ReadySetResult<Df
 struct ConstantFoldVisitor {
     dialect: Dialect,
     preserve_casts: bool,
+    /// Whether the visited expression is part of an operand of a division.
+    in_division: bool,
 }
 
 impl<'ast> VisitorMut<'ast> for ConstantFoldVisitor {
-    type Error = std::convert::Infallible;
+    type Error = !;
 
     fn visit_expr(&mut self, expr: &'ast mut Expr) -> Result<(), Self::Error> {
         if matches!(expr, Expr::Literal(_)) {
@@ -69,12 +95,24 @@ impl<'ast> VisitorMut<'ast> for ConstantFoldVisitor {
         // constant-valued; we just try to evaluate it in a context where we return errors for
         // column references and placeholders, and then only use the result if that error doesn't
         // happen.
-        match const_eval(expr, self.dialect) {
+        match const_eval(expr, self.dialect, self.in_division) {
             Ok(res) => {
                 *expr = Expr::Literal(res);
                 Ok(())
             }
-            Err(_) => visit_mut::walk_expr(self, expr),
+            Err(_) => {
+                let in_division = self.in_division;
+                self.in_division |= matches!(
+                    expr,
+                    Expr::BinaryOp {
+                        op: BinaryOperator::Divide,
+                        ..
+                    }
+                );
+                let res = visit_mut::walk_expr(self, expr);
+                self.in_division = in_division;
+                res
+            }
         }
     }
 }
@@ -99,9 +137,10 @@ impl<'ast> VisitorMut<'ast> for ConstantFoldVisitor {
 /// need to preserve `CAST` type annotations (e.g. for PostgreSQL function overload resolution),
 /// use [`constant_fold_expr_preserving_casts`] instead.
 pub fn constant_fold_expr(expr: &mut Expr, dialect: Dialect) {
-    let Ok(()) = ConstantFoldVisitor {
+    ConstantFoldVisitor {
         dialect,
         preserve_casts: false,
+        in_division: false,
     }
     .visit_expr(expr);
 }
@@ -117,9 +156,10 @@ pub fn constant_fold_expr(expr: &mut Expr, dialect: Dialect) {
 /// `CAST(3 AS INT)`. Nested Casts are also preserved (e.g., `CAST(CAST(1+2 AS INT) AS TEXT)`
 /// becomes `CAST(CAST(3 AS INT) AS TEXT)`).
 pub fn constant_fold_expr_preserving_casts(expr: &mut Expr, dialect: Dialect) {
-    let Ok(()) = ConstantFoldVisitor {
+    ConstantFoldVisitor {
         dialect,
         preserve_casts: true,
+        in_division: false,
     }
     .visit_expr(expr);
 }
@@ -161,6 +201,22 @@ mod tests {
         within_larger_expression_grouped("t.x + (4 + 5)", "t.x + 9");
         within_larger_expression_left_associative("4 + 5 + t.x", "9 + t.x");
         doc_example("x = ifnull(y, 1 + (4 * 5))", "x = ifnull(y, 21)");
+        inexact_decimal_division_kept_unfolded("1 / 3", "1 / 3");
+        exact_decimal_division_folds_with_its_scale("10 / 4", "2.5000");
+    }
+
+    #[test]
+    fn mysql_double_folds_with_an_exponent() {
+        let mut expr = parse_expr(
+            readyset_sql::Dialect::MySQL,
+            "t.x / (CAST(2 AS DOUBLE) + 0)",
+        )
+        .unwrap();
+        constant_fold_expr(&mut expr, Dialect::DEFAULT_MYSQL);
+        assert_eq!(
+            expr.display(readyset_sql::Dialect::MySQL).to_string(),
+            "(`t`.`x` / 2e0)"
+        );
     }
 
     /// Helper for PostgreSQL-dialect constant folding tests that preserve casts.

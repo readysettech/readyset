@@ -11,12 +11,14 @@ use bytes::Bytes;
 use deadpool::managed::{Manager, Metrics, Object, Pool, RecycleResult};
 use futures_util::future;
 use petgraph::graph::NodeIndex;
+use readyset_data::DfValue;
 use readyset_errors::{
     internal, internal_err, rpc_err, rpc_err_no_downcast, ReadySetError, ReadySetResult,
 };
-use readyset_sql::ast::{NonReplicatedRelation, Relation};
+use readyset_sql::ast::{NonReplicatedRelation, Relation, SqlIdentifier};
 use readyset_sql_passes::adapter_rewrites::AdapterRewriteParams;
 use replication_offset::ReplicationOffsets;
+use replication_offset::{WritePosition, WriteWait};
 use reqwest::StatusCode;
 use schema_catalog::SchemaCatalog;
 use serde::de::DeserializeOwned;
@@ -50,6 +52,8 @@ const EXTEND_RECIPE_POLL_INTERVAL: Duration = Duration::from_secs(1);
 // where compactions finish just after we poll.
 const WAIT_FOR_ALL_TABLES_TO_COMPACT_MIN_POLL_INTERVAL: Duration = Duration::from_millis(25);
 const WAIT_FOR_ALL_TABLES_TO_COMPACT_MAX_POLL_INTERVAL: Duration = Duration::from_secs(5);
+/// Time a `wait_for_write` request is given on top of the wait it asks for.
+const WRITE_WAIT_RPC_MARGIN: Duration = Duration::from_secs(1);
 
 /// Describes a running controller instance.
 ///
@@ -594,23 +598,51 @@ impl ReadySetHandle {
     );
 
     simple_request!(
-        /// Stop replication
-        stop_replication() -> ()
+        /// Stop replication on `channel`, or on all channels if `channel` is `None`
+        stop_replication(channel: Option<String>) -> ()
     );
 
     simple_request!(
-        /// Start replication
-        start_replication() -> ()
+        /// Start replication on `channel`, or on all channels if `channel` is `None`
+        start_replication(channel: Option<String>) -> ()
+    );
+
+    /// Waits until the replicator has applied the writes at `position`, for at most `timeout`.
+    pub fn wait_for_write(
+        &mut self,
+        position: WritePosition,
+        timeout: Duration,
+    ) -> impl Future<Output = ReadySetResult<WriteWait>> + '_ {
+        // The controller answers within `timeout`; the margin leaves room for the round trip.
+        let request_timeout = timeout.saturating_add(WRITE_WAIT_RPC_MARGIN);
+        self.rpc("wait_for_write", (position, timeout), Some(request_timeout))
+    }
+
+    simple_request!(
+        /// Waits until every cache over `tables` has applied the writes those tables have
+        /// acknowledged.
+        write_barrier(tables: Vec<Relation>) -> ()
     );
 
     simple_request!(
-        /// Set the replication position for all tables
-        set_replication_position(position: String) -> ()
+        /// Set the replication position for the tables of `channel`, or of the only channel if
+        /// `channel` is `None`
+        set_replication_position(position: String, channel: Option<String>,) -> ()
     );
 
     simple_request!(
         /// Change the CDC URL used for replication
         change_cdc_url(url: String) -> ()
+    );
+
+    simple_request!(
+        /// Start replicating `catalogs` in addition to the catalogs already replicated
+        add_replication_catalogs(catalogs: Vec<String>) -> ()
+    );
+
+    simple_request!(
+        /// Stop replicating `catalogs` and drop all that Readyset holds for them
+        drop_replication_catalogs(catalogs: Vec<String>) -> ()
     );
 
     simple_request!(
@@ -623,6 +655,12 @@ impl ReadySetHandle {
         /// The `host:port` of the CDC server replication is currently using, or `None` when
         /// replication has not started.
         replication_server() -> Option<String>
+    );
+
+    simple_request!(
+        /// Return the databases that the controller replicates besides the database in the
+        /// upstream URL. The controller answers from its configuration.
+        replication_catalogs() -> Vec<String>
     );
 
     /// Return a list of all relations (tables or views) which are known to exist in the upstream
@@ -838,18 +876,32 @@ impl ReadySetHandle {
     ///
     /// `Self::poll_ready` must have returned `Async::Ready` before you call this method.
     pub async fn extend_recipe(&mut self, changes: ChangeList) -> ReadySetResult<()> {
-        let request = ExtendRecipeSpec::from(changes);
+        self.extend_recipe_and_wait(changes.into()).await
+    }
 
+    /// Send `spec`, and wait for its migration if the controller finishes it in the background.
+    async fn extend_recipe_and_wait(&mut self, spec: ExtendRecipeSpec<'_>) -> ReadySetResult<()> {
         match self
-            .rpc("extend_recipe", request, self.migration_timeout)
+            .rpc("extend_recipe", spec, self.migration_timeout)
             .await?
         {
             ExtendRecipeResult::Done => Ok(()),
             ExtendRecipeResult::Pending(migration_id) => {
-                while self.migration_status(migration_id).await?.is_pending() {
-                    tokio::time::sleep(EXTEND_RECIPE_POLL_INTERVAL).await;
+                antithesis_sdk::assert_reachable!("extend_recipe waited for a pending migration");
+                loop {
+                    match self.migration_status(migration_id).await? {
+                        MigrationStatus::Pending => {
+                            tokio::time::sleep(EXTEND_RECIPE_POLL_INTERVAL).await
+                        }
+                        MigrationStatus::Done => return Ok(()),
+                        MigrationStatus::Failed(e) => {
+                            antithesis_sdk::assert_reachable!(
+                                "extend_recipe reported a pending migration that failed"
+                            );
+                            return Err(e);
+                        }
+                    }
                 }
-                Ok(())
             }
         }
     }
@@ -890,16 +942,17 @@ impl ReadySetHandle {
             ..changes.into()
         };
 
-        self.rpc("extend_recipe", request, self.migration_timeout)
-            .await
+        self.extend_recipe_and_wait(request).await
     }
 
-    /// Extend the existing recipe with the given set of queries and an optional replication offset
+    /// Extend the existing recipe with the given set of queries and the schema replication offset
+    /// for `catalog`
     ///
     /// `Self::poll_ready` must have returned `Async::Ready` before you call this method.
     pub async fn extend_recipe_with_offset<'a>(
         &'a mut self,
         changes: ChangeList,
+        catalog: Option<SqlIdentifier>,
         replication_offset: &'a ReplicationOffset,
         require_leader_ready: bool,
     ) -> ReadySetResult<()> {
@@ -908,33 +961,42 @@ impl ReadySetHandle {
         let request = ExtendRecipeSpec {
             changes,
             replication_offset: Some(Cow::Owned(replication_offset)),
+            catalog,
             require_leader_ready,
             concurrently: false,
         };
 
-        self.rpc("extend_recipe", request, self.migration_timeout)
-            .await
+        self.extend_recipe_and_wait(request).await
+    }
+
+    /// Remove all nodes related to the query with the given name.
+    ///
+    /// The removal waits behind any running migration and applies once it gets its turn, so the
+    /// request is bounded by the migration timeout, as creating a cache is.
+    ///
+    /// `Self::poll_ready` must have returned `Async::Ready` before you call this method.
+    pub fn remove_query(
+        &mut self,
+        name: &Relation,
+    ) -> impl Future<Output = ReadySetResult<u64>> + '_ {
+        self.rpc("remove_query", name, self.migration_timeout)
+    }
+
+    /// Remove all non-base nodes from the graph.
+    ///
+    /// Bounded by the migration timeout, as [`Self::remove_query`] is.
+    ///
+    /// `Self::poll_ready` must have returned `Async::Ready` before you call this method.
+    pub fn remove_all_queries(&mut self) -> impl Future<Output = ReadySetResult<()>> + '_ {
+        self.rpc("remove_all_queries", (), self.migration_timeout)
     }
 
     simple_request!(
-        /// Remove all nodes related to the query with the given name
-        ///
-        /// `Self::poll_ready` must have returned `Async::Ready` before you call this method.
-        remove_query(name: &Relation) -> u64
-    );
-
-    simple_request!(
-        /// Remove all non-base nodes from the graph
-        ///
-        /// `Self::poll_ready` must have returned `Async::Ready` before you call this method.
-        remove_all_queries()
-    );
-
-    simple_request!(
-        /// Set the replication offset for the schema, which is stored with the recipe.
+        /// Set the schema replication offset for `catalog`, which is stored with the recipe.
         ///
         /// `Self::poll_ready` must have returned `Async::Ready` before you call this method.
         set_schema_replication_offset(
+            catalog: Option<SqlIdentifier>,
             replication_offset: Option<&ReplicationOffset>,
         ) -> ()
     );
@@ -1026,31 +1088,32 @@ impl ReadySetHandle {
     );
 
     simple_request!(
-        /// Get a set of all replication offsets for the entire system.
+        /// Get the replication offset of the schema and of the base tables in `catalog`.
         ///
         /// See [the documentation for
         /// PersistentState](::readyset_dataflow::state::persistent_state) for more information
         /// about replication offsets.
-        replication_offsets() -> ReplicationOffsets
+        replication_offsets(catalog: Option<SqlIdentifier>) -> ReplicationOffsets
     );
 
     simple_request!(
         /// Each base table has an offset up to which data has been persisted to disk, and this
-        /// method returns the minimum of those offsets. If no base tables have unpersisted data,
-        /// this method returns `PersistencePoint::Persisted`.
+        /// method returns the minimum of those offsets over the base tables in `catalog`. If none
+        /// of those tables have unpersisted data, this method returns
+        /// `PersistencePoint::Persisted`.
         ///
         /// See [the documentation for PersistentState](::readyset_dataflow::state::persistent_state)
         /// for more information about replication offsets.
-        min_persisted_replication_offset() -> PersistencePoint
+        min_persisted_replication_offset(catalog: Option<SqlIdentifier>) -> PersistencePoint
     );
 
     simple_request!(
-        /// Returns the current replication lag status, if available.
+        /// Returns the current replication lag status of each catalog's replication channel.
         ///
         /// The lag reporter runs as a background task in the replicator and periodically
-        /// updates the status. Returns `None` if the lag reporter has not yet produced
-        /// a result (e.g. replication hasn't started).
-        replication_lag_status() -> Option<ReplicationLagStatus>
+        /// updates the status. A channel whose lag reporter has not yet produced a result (e.g.
+        /// replication hasn't started) is omitted.
+        replication_lag_status() -> Vec<(Option<SqlIdentifier>, ReplicationLagStatus)>
     );
 
     /// Poll in a loop to wait for all tables to finish compacting
@@ -1120,6 +1183,13 @@ impl ReadySetHandle {
     );
 
     simple_request!(
+        /// *Test only API*
+        /// Evict `key` from the partial index of `node` and propagate the eviction downstream, as
+        /// memory pressure can. Returns whether the eviction freed anything.
+        evict_key(node: NodeIndex, key: Vec<DfValue>,) -> bool
+    );
+
+    simple_request!(
         /// List all replay paths in the graph
         ///
         /// Returns a flattened vector of replay path information suitable for display
@@ -1137,7 +1207,8 @@ impl ReadySetHandle {
 mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use axum::Router;
+    use axum::{routing::post, Router};
+    use readyset_data::Dialect;
 
     use super::*;
     use crate::consensus::LocalAuthority;
@@ -1145,14 +1216,18 @@ mod tests {
     /// A handle whose authority names a stub controller that answers every request with 404, and
     /// the number of requests the stub received.
     async fn handle_over_404_stub() -> (ReadySetHandle, Arc<AtomicUsize>) {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
         let requests = Arc::new(AtomicUsize::new(0));
         let counter = Arc::clone(&requests);
         let app = Router::new().fallback(move || {
             counter.fetch_add(1, Ordering::SeqCst);
             async { StatusCode::NOT_FOUND }
         });
+        (handle_over_stub(app).await, requests)
+    }
+
+    async fn handle_over_stub(app: Router) -> ReadySetHandle {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
         tokio::spawn(async move { axum::serve(listener, app).await });
 
         let authority = Arc::new(Authority::from(LocalAuthority::new()));
@@ -1161,7 +1236,7 @@ mod tests {
             nonce: 1,
         };
         authority.become_leader(leader).await.unwrap();
-        (ReadySetHandle::make(authority, None, None), requests)
+        ReadySetHandle::make(authority, None, None)
     }
 
     /// The controller answers a path it does not serve with 404, which no retry changes.
@@ -1177,5 +1252,57 @@ mod tests {
             "{error:?}"
         );
         assert_eq!(requests.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn extend_recipe_preserves_the_migration_failure() {
+        let migration_id = 42u64;
+        let expected = ReadySetError::RecipeInvariantViolated("scripted failure".into());
+        for background in [false, true] {
+            let (status, body) = if background {
+                (
+                    StatusCode::OK,
+                    bincode::serialize(&ExtendRecipeResult::Pending(migration_id)).unwrap(),
+                )
+            } else {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    bincode::serialize(&expected).unwrap(),
+                )
+            };
+            let poll_body = bincode::serialize(&MigrationStatus::Failed(expected.clone())).unwrap();
+            let (polled_id, mut polls) = tokio::sync::mpsc::unbounded_channel();
+            let app = Router::new()
+                .route(
+                    "/extend_recipe",
+                    post(move || async move { (status, body) }),
+                )
+                .route(
+                    "/migration_status",
+                    post(move |body: Bytes| async move {
+                        polled_id
+                            .send(bincode::deserialize::<u64>(&body).unwrap())
+                            .unwrap();
+                        poll_body
+                    }),
+                );
+            let mut handle = handle_over_stub(app).await;
+            let changes =
+                ChangeList::from_strings(vec!["CREATE TABLE t (id INT)"], Dialect::DEFAULT_MYSQL)
+                    .unwrap();
+            let result =
+                tokio::time::timeout(Duration::from_secs(5), handle.extend_recipe(changes))
+                    .await
+                    .expect("extend_recipe did not finish");
+            let error = result.expect_err("the migration failed");
+            assert!(error.caused_by_recipe_invariant_violation(), "{error:?}");
+            if background {
+                assert_eq!(polls.try_recv(), Ok(migration_id));
+                assert_eq!(error, expected);
+            } else {
+                assert!(polls.try_recv().is_err());
+                assert!(error.any_cause(|cause| cause == &expected), "{error:?}");
+            }
+        }
     }
 }

@@ -8,13 +8,13 @@ use std::assert_matches;
 use mysql_async::prelude::Queryable;
 use readyset_adapter::backend::BackendBuilder;
 use readyset_client_metrics::QueryDestination;
+use readyset_client_test_helpers::TestShutdownSender;
 use readyset_client_test_helpers::{
     TestBuilder, derive_test_name,
     mysql_helpers::{self, MySQLAdapter, last_query_info},
 };
 use readyset_server::{CacheMode, Handle};
 use readyset_tracing::init_test_logging;
-use readyset_client_test_helpers::TestShutdownSender;
 use test_utils::{tags, upstream};
 use tokio::test;
 
@@ -193,7 +193,10 @@ async fn manual_until_write() {
         .await
         .unwrap()
         .expect("shallow_caches must surface the manual UNTIL WRITE cache");
-    assert!(until_write, "until_write must be true for UNTIL WRITE caches");
+    assert!(
+        until_write,
+        "until_write must be true for UNTIL WRITE caches"
+    );
     assert!(!always, "always must be false for UNTIL WRITE caches");
 
     // Same dance: serve from cache before the write, upstream after.
@@ -308,6 +311,43 @@ async fn autocommit_off_carries_had_write() {
         last_query_info(&mut conn).await.destination,
         QueryDestination::ReadysetShallow(_),
         "implicit COMMIT under autocommit=0 must reset had_write"
+    );
+
+    shutdown_tx.shutdown().await;
+}
+
+/// A write in autocommit mode does not count as a write in the implicit transaction that
+/// `SET autocommit=0` starts.
+#[test]
+#[tags(serial)]
+#[upstream(mysql)]
+async fn autocommit_off_ignores_prior_autocommit_write() {
+    init_test_logging();
+    let test_name = derive_test_name();
+    let (mut conn, _handle, shutdown_tx) = setup_shallow_adapter(&test_name).await;
+
+    // Warm the auto-cache.
+    conn.query_drop("SELECT a FROM foo WHERE a = 1")
+        .await
+        .unwrap();
+    conn.query_drop("SELECT a FROM foo WHERE a = 1")
+        .await
+        .unwrap();
+    assert_matches!(
+        last_query_info(&mut conn).await.destination,
+        QueryDestination::ReadysetShallow(_),
+    );
+
+    conn.query_drop("INSERT INTO foo VALUES (8)").await.unwrap();
+    conn.query_drop("SET autocommit = 0").await.unwrap();
+
+    conn.query_drop("SELECT a FROM foo WHERE a = 1")
+        .await
+        .unwrap();
+    assert_matches!(
+        last_query_info(&mut conn).await.destination,
+        QueryDestination::ReadysetShallow(_),
+        "write before SET autocommit=0 must not count in the implicit transaction"
     );
 
     shutdown_tx.shutdown().await;

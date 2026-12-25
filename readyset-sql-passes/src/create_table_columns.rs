@@ -7,7 +7,7 @@ struct CreateTableColumnsVisitor {
 }
 
 impl<'ast> VisitorMut<'ast> for CreateTableColumnsVisitor {
-    type Error = std::convert::Infallible;
+    type Error = !;
 
     fn visit_create_table_statement(
         &mut self,
@@ -34,7 +34,7 @@ pub trait CreateTableColumns {
 
 impl CreateTableColumns for CreateTableStatement {
     fn normalize_create_table_columns(&mut self) -> &mut Self {
-        let Ok(()) = CreateTableColumnsVisitor::default().visit_create_table_statement(self);
+        CreateTableColumnsVisitor::default().visit_create_table_statement(self);
         self
     }
 }
@@ -58,10 +58,7 @@ mod tests {
         assert_eq!(format!("{}", orig.display(Dialect::MySQL)), expected);
         assert_eq!(
             orig.body.as_ref().unwrap().keys.as_ref().unwrap()[0].get_columns()[0].table,
-            Some(Relation {
-                schema: Some("x".into()),
-                name: "t".into()
-            })
+            Some(Relation::new(Some("x".into()), "t".into()))
         );
     }
 

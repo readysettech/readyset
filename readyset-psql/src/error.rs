@@ -18,7 +18,7 @@ pub enum Error {
     Io(#[from] io::Error),
 
     #[error(transparent)]
-    Tls(#[from] native_tls::Error),
+    Tls(#[from] rustls::Error),
 }
 
 impl From<Error> for ps::Error {

@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::{Debug, Formatter};
 use std::future;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -7,34 +7,38 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{format_err, Context};
 use bytes::Bytes;
-use database_utils::tls::ServerCertVerification;
 use database_utils::{validate_servers, UpstreamConfig, UpstreamServer};
 use dataflow::node::{self, Column};
 use dataflow::prelude::ChannelCoordinator;
 use dataflow::{DomainBuilder, DomainRequest};
-use futures::future::Either;
+use futures::future::{join_all, Either};
 use http::{Method, StatusCode};
 use metrics::{counter, gauge, histogram};
 use readyset_client::consensus::{
     Authority, AuthorityControl, AuthorityWorkerHeartbeatResponse, CacheDDLRequest,
-    GetLeaderResult, PersistedUpstreamServers, UpstreamServerStore, WorkerDescriptor, WorkerId,
-    WorkerSchedulingConfig,
+    GetLeaderResult, PersistedUpstreamServers, SchemaCatalogEntry, UpstreamServerStore,
+    WorkerDescriptor, WorkerId,
 };
-use readyset_client::internal::DomainIndex;
+use readyset_client::internal::{DomainIndex, LocalNodeIndex};
 use readyset_client::recipe::changelist::Change;
 use readyset_client::recipe::ChangeList;
 use readyset_client::{ControllerConnectionPool, ControllerDescriptor, TableStatus};
 use readyset_data::Dialect;
 use readyset_errors::{internal, internal_err, ReadySetError, ReadySetResult};
-use readyset_sql::ast::Relation;
+use readyset_sql::ast::{Relation, SqlIdentifier};
 use readyset_sql_parsing::ParsingPreset;
+use readyset_sql_passes::SetCatalog;
 use readyset_telemetry_reporter::TelemetrySender;
 use readyset_util::redacted::RedactedString;
 use readyset_util::retry_with_exponential_backoff;
 use readyset_util::select;
 use readyset_util::shutdown::ShutdownReceiver;
-use replication_offset::ReplicationOffset;
-use replicators::{ControllerMessage, ReplicatorMessage};
+use replication_offset::{ReplicationOffset, WritePosition};
+use replicators::write_watermark::WriteWatermark;
+use replicators::{
+    cleanup_catalog, verify_replication_catalogs, verify_replication_limits,
+    verify_replication_slot, ControllerMessage,
+};
 use table_status::TableStatusState;
 use tokio::sync::mpsc::{self, Receiver, Sender, UnboundedReceiver, UnboundedSender};
 use tokio::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
@@ -96,7 +100,7 @@ impl Debug for ControllerState {
             .field("config", &self.config)
             .field(
                 "schema_replication_offset",
-                &self.dataflow_state.schema_replication_offset(),
+                &self.dataflow_state.schema_replication_offset(None),
             )
             .finish()
     }
@@ -105,11 +109,7 @@ impl Debug for ControllerState {
 impl ControllerState {
     /// Initialize a new, empty [`ControllerState`] with the given configuration, and with the given
     /// value for the `permissive_writes` setting
-    fn new(
-        config: Config,
-        permissive_writes: bool,
-        dialect: Option<readyset_sql::Dialect>,
-    ) -> Self {
+    fn new(config: Config, permissive_writes: bool, dialect: Option<Dialect>) -> Self {
         let mut g = petgraph::Graph::new();
         // Create the root node in the graph.
         let source = g.add_node(node::Node::new::<_, _, Vec<Column>, _>(
@@ -127,16 +127,16 @@ impl ControllerState {
         // a fresh one is harmless because nothing reads through this field until then.
         let channel_coordinator = Arc::new(ChannelCoordinator::new());
 
-        let dialect = dialect
-            .unwrap_or_else(|| {
+        let dialect = dialect.unwrap_or_else(|| {
+            readyset_sql::Dialect::from(
                 config
                     .replicator_config
                     .preferred_cdc_url()
                     .expect("Failed to get CDC database URL; provide URL or explicit dialect")
-                    .database_type()
-                    .into()
-            })
-            .into();
+                    .database_type(),
+            )
+            .into()
+        });
 
         let recipe = Recipe::with_config(
             dialect,
@@ -156,7 +156,7 @@ impl ControllerState {
             config.persistence.clone(),
             materializations,
             recipe,
-            None,
+            Default::default(),
             channel_coordinator,
         );
 
@@ -171,23 +171,16 @@ impl ControllerState {
 pub struct Worker {
     healthy: bool,
     uri: Url,
-    /// Configuration for how domains should be scheduled onto this worker
-    domain_scheduling_config: WorkerSchedulingConfig,
     /// Channel into the in-process `crate::worker::Worker` task. Each variant of
     /// [`WorkerRequest`] carries its own typed `oneshot` for the response.
     worker_tx: Sender<WorkerRequest>,
 }
 
 impl Worker {
-    pub fn new(
-        instance_uri: Url,
-        domain_scheduling_config: WorkerSchedulingConfig,
-        worker_tx: Sender<WorkerRequest>,
-    ) -> Self {
+    pub fn new(instance_uri: Url, worker_tx: Sender<WorkerRequest>) -> Self {
         Worker {
             healthy: true,
             uri: instance_uri,
-            domain_scheduling_config,
             worker_tx,
         }
     }
@@ -258,6 +251,18 @@ impl Worker {
             .await
             .map_err(|_| internal_err!("worker dropped SetMemoryLimit done_tx"))?
     }
+
+    pub async fn write_barrier(
+        &self,
+        nodes: Vec<(DomainIndex, LocalNodeIndex)>,
+    ) -> ReadySetResult<()> {
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+        self.send(WorkerRequest::WriteBarrier { nodes, done_tx })
+            .await?;
+        done_rx
+            .await
+            .map_err(|_| internal_err!("worker dropped WriteBarrier done_tx"))?
+    }
 }
 
 /// Type alias for "a worker's URI" (as reported in a `RegisterPayload`).
@@ -286,10 +291,17 @@ impl ControllerChannel {
 /// commands that carry a oneshot channel for the caller to await the result.
 #[derive(Debug)]
 pub(crate) enum AdminCommand {
-    StopReplication(tokio::sync::oneshot::Sender<ReadySetResult<()>>),
-    StartReplication(tokio::sync::oneshot::Sender<ReadySetResult<()>>),
+    StopReplication {
+        channel: Option<String>,
+        response: tokio::sync::oneshot::Sender<ReadySetResult<()>>,
+    },
+    StartReplication {
+        channel: Option<String>,
+        response: tokio::sync::oneshot::Sender<ReadySetResult<()>>,
+    },
     SetReplicationPosition {
         position: String,
+        channel: Option<String>,
         response: tokio::sync::oneshot::Sender<ReadySetResult<()>>,
     },
     ChangeCdcUrl {
@@ -297,6 +309,14 @@ pub(crate) enum AdminCommand {
         response: tokio::sync::oneshot::Sender<ReadySetResult<()>>,
     },
     ReloadUpstreamServers(tokio::sync::oneshot::Sender<ReadySetResult<()>>),
+    AddReplicationCatalogs {
+        catalogs: Vec<String>,
+        response: tokio::sync::oneshot::Sender<ReadySetResult<()>>,
+    },
+    DropReplicationCatalogs {
+        catalogs: Vec<String>,
+        response: tokio::sync::oneshot::Sender<ReadySetResult<()>>,
+    },
 }
 
 /// Channel for adapter/HTTP → controller commands (failover, admin operations).
@@ -316,30 +336,6 @@ impl AdapterControllerChannel {
     }
 }
 
-/// Channel used to notify the replicator about events.
-pub struct ReplicatorChannel {
-    sender: UnboundedSender<ReplicatorMessage>,
-    receiver: Option<UnboundedReceiver<ReplicatorMessage>>,
-}
-
-impl ReplicatorChannel {
-    fn new() -> Self {
-        let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
-        Self {
-            sender,
-            receiver: Some(receiver),
-        }
-    }
-
-    fn receiver(&mut self) -> UnboundedReceiver<ReplicatorMessage> {
-        self.receiver.take().unwrap()
-    }
-
-    fn sender(&self) -> UnboundedSender<ReplicatorMessage> {
-        self.sender.clone()
-    }
-}
-
 /// Information that we as the new leader need to act upon
 #[derive(Debug)]
 pub(crate) struct LeaderElectionResults {
@@ -348,6 +344,8 @@ pub(crate) struct LeaderElectionResults {
     /// If we were unable to deserialize the caches from the previous controller state, we need to
     /// remake the caches for it, which will be contained in this Vec.
     cache_ddl: Option<Vec<CacheDDLRequest>>,
+    /// The catalogs replicated in addition to the URL's catalog.
+    replication_catalogs: Vec<String>,
 }
 
 /// An update on the leader election and failure detection.
@@ -481,13 +479,14 @@ pub struct Controller {
     config: Config,
     /// Whether we are the leader and ready to handle requests.
     leader_ready: Arc<AtomicBool>,
+    /// The catalogs whose replicator has not finished its snapshot. The leader is ready once this
+    /// is empty.
+    snapshots_pending: BTreeSet<Option<SqlIdentifier>>,
     /// Parsing mode for the controller, used in extend_recipe. Not part of the serialized
     /// [`Config`] so it can be changed on restart.
     parsing_preset: ParsingPreset,
     /// Whether we are in maintenance mode
     maintenance_mode: Arc<AtomicBool>,
-    /// Whether replication has been explicitly stopped
-    replication_stopped: Arc<AtomicBool>,
     /// Serializes failover operations (stop/start replication, set position, change CDC URL)
     /// so that only one runs at a time, preventing race conditions between them.
     failover_mutex: Arc<tokio::sync::Mutex<()>>,
@@ -497,8 +496,6 @@ pub struct Controller {
     controller_http: ControllerConnectionPool,
     /// Replicator → controller notifications.
     controller_channel: ControllerChannel,
-    /// Controller → replicator notifications.
-    replicator_channel: ReplicatorChannel,
     /// Adapter/HTTP → controller commands.
     adapter_controller_channel: AdapterControllerChannel,
     /// Provides the ability to report metrics to Segment
@@ -506,7 +503,7 @@ pub struct Controller {
     /// Whether or not to consider failed writes to base tables as no-ops
     permissive_writes: bool,
     /// Explicit dialect to use when creating ControllerState
-    dialect: Option<readyset_sql::Dialect>,
+    dialect: Option<Dialect>,
     /// The currently known state for all tables (if we're the leader).
     table_statuses: TableStatusState,
     /// Any TableStatus updates sent here will be sent to the leading controller.
@@ -516,6 +513,9 @@ pub struct Controller {
     events_handle: EventsHandle,
     /// Handle used to receive a shutdown signal
     shutdown_rx: ShutdownReceiver,
+    /// Advanced by the replicator of whichever `Leader` this controller runs, and waited on by
+    /// requests without the Leader lock.
+    write_watermark: WriteWatermark,
 }
 
 impl Controller {
@@ -532,7 +532,7 @@ impl Controller {
         telemetry_sender: TelemetrySender,
         config: Config,
         parsing_preset: ParsingPreset,
-        dialect: Option<readyset_sql::Dialect>,
+        dialect: Option<Dialect>,
         table_status_tx: UnboundedSender<(Relation, TableStatus)>,
         table_status_rx: UnboundedReceiver<(Relation, TableStatus)>,
         events_handle: EventsHandle,
@@ -583,13 +583,12 @@ impl Controller {
             config,
             parsing_preset,
             leader_ready: Arc::new(AtomicBool::new(false)),
+            snapshots_pending: BTreeSet::new(),
             maintenance_mode: Arc::new(AtomicBool::new(false)),
-            replication_stopped: Arc::new(AtomicBool::new(false)),
             failover_mutex: Arc::new(tokio::sync::Mutex::new(())),
             cache_ddl: None,
             controller_http,
             controller_channel: ControllerChannel::new(),
-            replicator_channel: ReplicatorChannel::new(),
             adapter_controller_channel: AdapterControllerChannel::new(),
             telemetry_sender,
             permissive_writes,
@@ -598,6 +597,7 @@ impl Controller {
             table_status_tx,
             events_handle,
             shutdown_rx,
+            write_watermark: WriteWatermark::default(),
         }
     }
 
@@ -672,6 +672,7 @@ impl Controller {
             AuthorityUpdate::WonLeaderElection(LeaderElectionResults {
                 controller_state: mut state,
                 cache_ddl,
+                replication_catalogs,
             }) => {
                 info!("won leader election, creating Leader");
                 gauge!(metric::CONTROLLER_IS_LEADER).set(1f64);
@@ -724,35 +725,38 @@ impl Controller {
                     .dataflow_state
                     .recipe
                     .schema_catalog(state.dataflow_state.schema_generation());
+                let replicator_config = UpstreamConfig {
+                    replication_catalogs,
+                    ..self.config.replicator_config.clone()
+                };
                 let mut leader = Leader::new(
                     state,
                     self.our_descriptor.controller_uri.clone(),
                     self.authority.clone(),
                     background_task_failed_tx,
                     self.config.replicator_statement_logging,
-                    self.config.replicator_config.clone(),
+                    replicator_config,
                     self.worker_tx.clone(),
                     self.config.background_recovery_interval,
                     self.parsing_preset,
-                    self.replicator_channel.sender(),
                     self.controller_channel.sender(),
                     self.table_statuses.clone(),
                     self.table_status_tx.clone(),
                     self.events_handle.clone(),
+                    self.write_watermark.clone(),
                 );
                 self.leader_ready.store(false, Ordering::Release);
+                self.snapshots_pending = leader.replicated_catalogs().collect();
 
                 leader
                     .start(
                         self.controller_channel.sender(),
-                        self.replicator_channel.receiver(),
                         self.telemetry_sender.clone(),
                         self.shutdown_rx.clone(),
                     )
                     .await;
 
                 self.inner.replace(leader).await;
-                self.replication_stopped.store(false, Ordering::Release);
                 self.controller_http
                     .set(
                         self.our_descriptor.controller_uri.clone(),
@@ -815,7 +819,6 @@ impl Controller {
 
         let leader_ready = self.leader_ready.clone();
         let maintenance_mode = self.maintenance_mode.clone();
-        let replication_stopped = self.replication_stopped.clone();
         loop {
             // There is either...
             let running_recovery = self
@@ -861,15 +864,14 @@ impl Controller {
                     if let Some(req) = req {
                         let leader_ready = leader_ready.load(Ordering::Acquire);
                         let maintenance_mode = maintenance_mode.load(Ordering::Acquire);
-                        let replication_stopped = replication_stopped.load(Ordering::Acquire);
                         tokio::spawn(handle_controller_request(
                             req,
                             self.authority.clone(),
                             self.inner.clone(),
                             self.adapter_controller_channel.sender(),
+                            self.write_watermark.clone(),
                             leader_ready,
                             maintenance_mode,
-                            replication_stopped,
                         ));
                     }
                     else {
@@ -917,13 +919,16 @@ impl Controller {
                             ControllerMessage::ExitMaintenanceMode => {
                                 self.maintenance_mode.store(false, Ordering::Release);
                             }
-                            ControllerMessage::SnapshotStarting => {
+                            ControllerMessage::SnapshotStarting { catalog } => {
+                                self.snapshots_pending.insert(catalog);
                                 self.leader_ready.store(false, Ordering::Release);
                             },
-                            ControllerMessage::SnapshotDone => {
-                                self.leader_ready.store(true, Ordering::Release);
-
-                                self.maybe_recreate_caches().await?;
+                            ControllerMessage::SnapshotDone { catalog } => {
+                                self.snapshots_pending.remove(&catalog);
+                                if self.snapshots_pending.is_empty() {
+                                    self.leader_ready.store(true, Ordering::Release);
+                                    self.maybe_recreate_caches().await?;
+                                }
                                 let now = now();
                                 if let Err(error) = self.authority.update_persistent_stats(|stats| {
                                     let mut stats = stats.unwrap_or_default();
@@ -933,19 +938,19 @@ impl Controller {
                                     error!(%error, "Failed to persist stats in the Authority");
                                 }
                             },
-                            ControllerMessage::ReplicationStarted => {
+                            ControllerMessage::ReplicationStarted { catalog } => {
                                 let now = now();
                                 if let Err(error) = self.authority.update_persistent_stats(|stats| {
                                     let mut stats = stats.unwrap_or_default();
                                     stats.last_started_replication = Some(now);
                                     // Clear the last replicator error if we have started the main loop.
-                                    stats.last_replicator_error = None;
+                                    stats.set_replicator_error(catalog.clone(), None);
                                     Ok(stats)
                                 }).await {
                                     error!(%error, "Failed to persist stats in the Authority");
                                 }
                             },
-                            ControllerMessage::RecoverableError(e) => {
+                            ControllerMessage::RecoverableError { catalog, error: e } => {
                                 if let Err(error) = self.authority.update_persistent_stats(|stats| {
                                     let mut stats = stats.unwrap_or_default();
                                     let error = if let ReadySetError::ReplicationFailed(msg) = &e {
@@ -954,7 +959,26 @@ impl Controller {
                                     } else {
                                         e.to_string()
                                     };
-                                    stats.last_replicator_error = Some(error);
+                                    stats.set_replicator_error(catalog.clone(), Some(error));
+                                    Ok(stats)
+                                }).await {
+                                    error!(%error, "Failed to persist stats in the Authority");
+                                }
+                            },
+                            ControllerMessage::CatalogDropped { catalog } => {
+                                if let Some(cache_ddl) = &mut self.cache_ddl {
+                                    cache_ddl.retain(|req| req.catalog.as_ref() != Some(&catalog));
+                                }
+                                let catalog = Some(catalog);
+                                if self.snapshots_pending.remove(&catalog)
+                                    && self.snapshots_pending.is_empty()
+                                {
+                                    self.leader_ready.store(true, Ordering::Release);
+                                    self.maybe_recreate_caches().await?;
+                                }
+                                if let Err(error) = self.authority.update_persistent_stats(|stats| {
+                                    let mut stats = stats.unwrap_or_default();
+                                    stats.set_replicator_error(catalog.clone(), None);
                                     Ok(stats)
                                 }).await {
                                     error!(%error, "Failed to persist stats in the Authority");
@@ -981,22 +1005,21 @@ impl Controller {
                         // requests (avoids deadlock). The failover_mutex
                         // serializes them to prevent race conditions.
                         let inner = self.inner.clone();
-                        let stopped = self.replication_stopped.clone();
                         let mutex = self.failover_mutex.clone();
                         match cmd {
-                            AdminCommand::StopReplication(response_tx) => {
-                                Self::spawn_failover_handler(mutex, response_tx, async move {
-                                    Self::handle_stop_replication(inner, stopped).await
+                            AdminCommand::StopReplication { channel, response } => {
+                                Self::spawn_failover_handler(mutex, response, async move {
+                                    Self::handle_stop_replication(inner, channel).await
                                 });
                             },
-                            AdminCommand::StartReplication(response_tx) => {
+                            AdminCommand::StartReplication { channel, response } => {
                                 let controller_tx = self.controller_channel.sender();
                                 let telemetry_sender = self.telemetry_sender.clone();
                                 let shutdown_rx = self.shutdown_rx.clone();
-                                Self::spawn_failover_handler(mutex, response_tx, async move {
+                                Self::spawn_failover_handler(mutex, response, async move {
                                     Self::handle_start_replication(
                                         inner,
-                                        stopped,
+                                        channel,
                                         controller_tx,
                                         telemetry_sender,
                                         shutdown_rx,
@@ -1004,11 +1027,11 @@ impl Controller {
                                     .await
                                 });
                             },
-                            AdminCommand::SetReplicationPosition { position, response } => {
+                            AdminCommand::SetReplicationPosition { position, channel, response } => {
                                 let authority = self.authority.clone();
                                 Self::spawn_failover_handler(mutex, response, async move {
                                     Self::handle_set_replication_position(
-                                        inner, stopped, authority, position,
+                                        inner, authority, position, channel,
                                     )
                                     .await
                                 });
@@ -1020,7 +1043,6 @@ impl Controller {
                                 Self::spawn_failover_handler(mutex, response, async move {
                                     Self::handle_change_cdc_url(
                                         inner,
-                                        stopped,
                                         url,
                                         controller_tx,
                                         telemetry_sender,
@@ -1036,10 +1058,35 @@ impl Controller {
                                 Self::spawn_failover_handler(mutex, response, async move {
                                     Self::handle_reload_upstream_servers(
                                         inner,
-                                        stopped,
                                         controller_tx,
                                         telemetry_sender,
                                         shutdown_rx,
+                                    )
+                                    .await
+                                });
+                            },
+                            AdminCommand::AddReplicationCatalogs { catalogs, response } => {
+                                let controller_tx = self.controller_channel.sender();
+                                let telemetry_sender = self.telemetry_sender.clone();
+                                let shutdown_rx = self.shutdown_rx.clone();
+                                Self::spawn_failover_handler(mutex, response, async move {
+                                    Self::handle_add_replication_catalogs(
+                                        inner,
+                                        catalogs,
+                                        controller_tx,
+                                        telemetry_sender,
+                                        shutdown_rx,
+                                    )
+                                    .await
+                                });
+                            },
+                            AdminCommand::DropReplicationCatalogs { catalogs, response } => {
+                                let controller_tx = self.controller_channel.sender();
+                                Self::spawn_failover_handler(mutex, response, async move {
+                                    Self::handle_drop_replication_catalogs(
+                                        inner,
+                                        catalogs,
+                                        controller_tx,
                                     )
                                     .await
                                 });
@@ -1096,178 +1143,392 @@ impl Controller {
         });
     }
 
-    /// Handle STOP REPLICATION: signal the replicator task to stop and await its completion.
+    /// Handle STOP REPLICATION: stop the replication channel `channel`, or all running channels
+    /// if `channel` is `None`.
     ///
     /// This is a standalone associated function (not `&mut self`) so it can be spawned as a
     /// separate tokio task from the controller event loop without blocking it.
-    ///
-    /// The write lock on LeaderHandle is held only briefly to extract the stop channel
-    /// and task handle. The actual await on the JoinHandle happens without any lock held
-    /// to avoid blocking all controller HTTP operations.
     async fn handle_stop_replication(
         inner: Arc<LeaderHandle>,
-        replication_stopped: Arc<AtomicBool>,
+        channel: Option<String>,
     ) -> ReadySetResult<()> {
-        if replication_stopped.load(Ordering::Acquire) {
-            return Err(ReadySetError::Internal(
-                "replication is already stopped".into(),
-            ));
-        }
-
-        // Take the stop channel and task handle under a short write lock,
-        // then drop the lock before awaiting the handle.
-        let (stop_tx, handle) = {
-            let mut guard = inner.write().await;
-            if let Some(ref mut leader) = *guard {
-                let stop_tx = leader.replicator_stop_tx.take();
-                let handle = leader.replicator_handle.take();
-                if stop_tx.is_none() && handle.is_none() {
-                    return Err(ReadySetError::Internal(
-                        "no replicator task is running".into(),
-                    ));
-                }
-                (stop_tx, handle)
-            } else {
+        let catalogs: Vec<_> = {
+            let guard = inner.read().await;
+            let Some(leader) = guard.as_ref() else {
                 return Err(ReadySetError::NotLeader);
+            };
+            leader
+                .channel_catalogs(channel.as_deref())?
+                .into_iter()
+                .filter(|catalog| leader.replication_channels.contains_key(catalog))
+                .collect()
+        };
+        if catalogs.is_empty() {
+            match channel {
+                Some(channel) => internal!("replication channel '{channel}' is already stopped"),
+                None => internal!("replication is already stopped"),
             }
+        }
+        Self::stop_channels(inner, catalogs).await
+    }
+
+    /// Stop the running replication channels of `catalogs` and await their tasks.
+    ///
+    /// The write lock on LeaderHandle is held only briefly to take the channels. The tasks are
+    /// awaited without any lock held to avoid blocking all controller HTTP operations.
+    async fn stop_channels(
+        inner: Arc<LeaderHandle>,
+        catalogs: Vec<Option<SqlIdentifier>>,
+    ) -> ReadySetResult<()> {
+        let (catalogs, channels): (Vec<_>, Vec<_>) = {
+            let mut guard = inner.write().await;
+            let Some(leader) = guard.as_mut() else {
+                return Err(ReadySetError::NotLeader);
+            };
+            catalogs
+                .into_iter()
+                .filter_map(|catalog| {
+                    let channel = leader.replication_channels.remove(&catalog)?;
+                    Some((catalog, channel))
+                })
+                .unzip()
         };
 
-        // Signal the replicator to stop
-        if let Some(stop_tx) = stop_tx {
-            let _ = stop_tx.send(true);
-        }
+        let results = join_all(
+            channels
+                .into_iter()
+                .map(|channel| channel.stop(REPLICATOR_STOP_TIMEOUT)),
+        )
+        .await;
+        results.into_iter().collect::<ReadySetResult<()>>()?;
 
-        // Await the replicator task with a timeout (no lock held)
-        if let Some(handle) = handle {
-            let abort = handle.abort_handle();
-            match tokio::time::timeout(REPLICATOR_STOP_TIMEOUT, handle).await {
-                Ok(Ok(())) => {}
-                Ok(Err(e)) => {
-                    error!(%e, "Replicator task panicked during shutdown");
-                    replication_stopped.store(true, Ordering::Release);
-                    return Err(ReadySetError::Internal(format!(
-                        "replicator panicked during shutdown: {e}"
-                    )));
-                }
-                Err(_) => {
-                    abort.abort();
-                    replication_stopped.store(true, Ordering::Release);
-                    return Err(ReadySetError::Internal(
-                        "replicator did not stop within timeout; aborted".into(),
-                    ));
-                }
-            }
-        }
-
-        replication_stopped.store(true, Ordering::Release);
-
-        // Log the position (re-acquire read lock briefly)
-        let position = {
-            let guard = inner.read().await;
-            if let Some(ref leader) = *guard {
-                leader
-                    .dataflow_state_handle
-                    .read()
-                    .await
-                    .replication_offsets()
+        // Log the positions (re-acquire read lock briefly)
+        let guard = inner.read().await;
+        if let Some(ref leader) = *guard {
+            let ds = leader.dataflow_state_handle.read().await;
+            for catalog in &catalogs {
+                let position = ds
+                    .replication_offsets(catalog.as_ref())
                     .await
                     .ok()
-                    .and_then(|offsets| offsets.min_present_offset().ok().flatten().cloned())
-            } else {
-                None
+                    .and_then(|offsets| offsets.min_present_offset().ok().flatten().cloned());
+                let catalog = catalog.as_ref().map(|c| c.as_str());
+                match position {
+                    Some(pos) => info!(%pos, catalog, "Replication stopped"),
+                    None => info!(catalog, "Replication stopped"),
+                }
             }
-        };
-        match position {
-            Some(pos) => info!(%pos, "Replication stopped"),
-            None => info!("Replication stopped"),
         }
         Ok(())
     }
 
-    /// Handle START REPLICATION: respawn the replicator task with current config.
+    /// Handle START REPLICATION: start the replication channel `channel`, or all stopped channels
+    /// if `channel` is `None`.
     ///
     /// Spawned as a separate tokio task to avoid blocking the controller event loop.
     async fn handle_start_replication(
         inner: Arc<LeaderHandle>,
-        replication_stopped: Arc<AtomicBool>,
+        channel: Option<String>,
         controller_tx: UnboundedSender<ControllerMessage>,
         telemetry_sender: TelemetrySender,
         shutdown_rx: ShutdownReceiver,
     ) -> ReadySetResult<()> {
-        if !replication_stopped.load(Ordering::Acquire) {
-            return Err(ReadySetError::Internal("replication is not stopped".into()));
-        }
-
-        let mut guard = inner.write().await;
-        if let Some(ref mut leader) = *guard {
-            // Create a new replicator channel pair for the restarted task
-            let (replicator_tx, replicator_rx) =
-                tokio::sync::mpsc::unbounded_channel::<ReplicatorMessage>();
-            leader.replicator_tx = replicator_tx;
-
-            let started = leader
-                .start_replication_task(
-                    controller_tx,
-                    replicator_rx,
-                    telemetry_sender,
-                    shutdown_rx,
-                    false, // not server_startup: skip resnapshot, resume from current position
-                )
-                .await;
-
-            if !started {
-                return Err(ReadySetError::Internal(
-                    "replication could not be started; check server configuration".into(),
-                ));
+        let catalogs: Vec<_> = {
+            let guard = inner.read().await;
+            let Some(leader) = guard.as_ref() else {
+                return Err(ReadySetError::NotLeader);
+            };
+            leader
+                .channel_catalogs(channel.as_deref())?
+                .into_iter()
+                .filter(|catalog| leader.channel_stopped(catalog))
+                .collect()
+        };
+        if catalogs.is_empty() {
+            match channel {
+                Some(channel) => internal!("replication channel '{channel}' is not stopped"),
+                None => internal!("replication is not stopped"),
             }
-
-            replication_stopped.store(false, Ordering::Release);
-            info!("Replication started");
-            Ok(())
-        } else {
-            Err(ReadySetError::NotLeader)
         }
+        Self::start_channels(
+            inner,
+            catalogs,
+            controller_tx,
+            telemetry_sender,
+            shutdown_rx,
+        )
+        .await
     }
 
-    /// Handle SET REPLICATION POSITION: update replication offsets for all tables.
+    /// Spawn the replication channels of `catalogs` with the current config.
+    async fn start_channels(
+        inner: Arc<LeaderHandle>,
+        catalogs: Vec<Option<SqlIdentifier>>,
+        controller_tx: UnboundedSender<ControllerMessage>,
+        telemetry_sender: TelemetrySender,
+        shutdown_rx: ShutdownReceiver,
+    ) -> ReadySetResult<()> {
+        let mut guard = inner.write().await;
+        let Some(leader) = guard.as_mut() else {
+            return Err(ReadySetError::NotLeader);
+        };
+        for catalog in catalogs {
+            let Some(channel) = leader
+                .spawn_replicator(
+                    catalog.clone(),
+                    controller_tx.clone(),
+                    telemetry_sender.clone(),
+                    shutdown_rx.clone(),
+                    false, // not server_startup: skip resnapshot, resume from current position
+                )
+                .await
+            else {
+                internal!("replication could not be started; check server configuration");
+            };
+            info!(
+                catalog = catalog.as_ref().map(|c| c.as_str()),
+                "Replication started"
+            );
+            leader.replication_channels.insert(catalog, channel);
+        }
+        Ok(())
+    }
+
+    /// Handle ADD DATABASES: check the new catalogs without a lock, add them to the list in the
+    /// Authority, then start their replication channels, which snapshot them.
+    ///
+    /// Spawned as a separate tokio task to avoid blocking the controller event loop.
+    async fn handle_add_replication_catalogs(
+        inner: Arc<LeaderHandle>,
+        catalogs: Vec<String>,
+        controller_tx: UnboundedSender<ControllerMessage>,
+        telemetry_sender: TelemetrySender,
+        shutdown_rx: ShutdownReceiver,
+    ) -> ReadySetResult<()> {
+        let guard = inner.read().await;
+        let Some(leader) = guard.as_ref() else {
+            return Err(ReadySetError::NotLeader);
+        };
+        let mut config = leader.replicator_config.clone();
+        let url_channel = leader.replication_channels.get(&None);
+        let active = url_channel.and_then(|channel| channel.active_cdc_server());
+        let authority = Arc::clone(&leader.authority);
+        drop(guard);
+
+        if !config.replication_enabled {
+            return Err(ReadySetError::BadRequest("replication is disabled".into()));
+        }
+        let expected = config.replication_catalogs.clone();
+        if let Some(catalog) = catalogs.iter().find(|catalog| expected.contains(catalog)) {
+            return Err(ReadySetError::BadRequest(format!(
+                "database {catalog} is already replicated"
+            )));
+        }
+        config.replication_catalogs.extend(catalogs.iter().cloned());
+        verify_replication_catalogs(&config)?;
+
+        // Connect to the server from which the URL database's channel replicates.
+        let servers = config.cdc_servers()?;
+        let server = active
+            .and_then(|active| servers.position(&active))
+            .and_then(|position| servers.get(position))
+            .unwrap_or_else(|| servers.preferred());
+        let verification = config.server_cert_verification().await?;
+        for (i, catalog) in catalogs.iter().enumerate() {
+            let mut url = server.url().clone();
+            url.set_db_name(catalog.clone());
+            let mut conn = url
+                .connect_bounded(&verification, config.upstream_connect_timeout)
+                .await
+                .map_err(|e| {
+                    ReadySetError::BadRequest(format!("cannot connect to database {catalog}: {e}"))
+                })?;
+            let catalog = SqlIdentifier::from(catalog.as_str());
+            verify_replication_slot(&mut conn, &config, Some(&catalog)).await?;
+            if i == 0 {
+                verify_replication_limits(&mut conn, &config, &config.replication_catalogs).await?;
+            }
+        }
+
+        authority
+            .add_replication_catalogs(expected, catalogs.clone())
+            .await?;
+        let mut guard = inner.write().await;
+        let Some(leader) = guard.as_mut() else {
+            return Err(ReadySetError::NotLeader);
+        };
+        let replicated = &mut leader.replicator_config.replication_catalogs;
+        replicated.extend(catalogs.iter().cloned());
+        drop(guard);
+        info!(?catalogs, "Replicated databases added");
+
+        let catalogs: Vec<Option<SqlIdentifier>> =
+            catalogs.iter().map(|c| Some(c.as_str().into())).collect();
+        // The leader refuses new caches until the snapshots of the new catalogs end.
+        for catalog in &catalogs {
+            let catalog = catalog.clone();
+            let _ = controller_tx.send(ControllerMessage::SnapshotStarting { catalog });
+        }
+        Self::start_channels(
+            inner,
+            catalogs,
+            controller_tx,
+            telemetry_sender,
+            shutdown_rx,
+        )
+        .await
+    }
+
+    /// Handle DROP DATABASES: stop the replication channels of `catalogs`, drop their relations
+    /// and caches, clean up their upstream databases, then remove them from the list in the
+    /// Authority. The list is updated last, so the statement can be run again after a failure.
+    ///
+    /// Spawned as a separate tokio task to avoid blocking the controller event loop.
+    async fn handle_drop_replication_catalogs(
+        inner: Arc<LeaderHandle>,
+        catalogs: Vec<String>,
+        controller_tx: UnboundedSender<ControllerMessage>,
+    ) -> ReadySetResult<()> {
+        let guard = inner.read().await;
+        let Some(leader) = guard.as_ref() else {
+            return Err(ReadySetError::NotLeader);
+        };
+        let config = leader.replicator_config.clone();
+        let url_channel = leader.replication_channels.get(&None);
+        let active = url_channel.and_then(|channel| channel.active_cdc_server());
+        let authority = Arc::clone(&leader.authority);
+        drop(guard);
+
+        if !config.replication_enabled {
+            return Err(ReadySetError::BadRequest("replication is disabled".into()));
+        }
+        let servers = config.cdc_servers()?;
+        for (i, catalog) in catalogs.iter().enumerate() {
+            if Some(catalog.as_str()) == servers.db_name() {
+                return Err(ReadySetError::BadRequest(format!(
+                    "{catalog} is the CDC URL's database"
+                )));
+            }
+            if !config.replication_catalogs.contains(catalog) {
+                return Err(ReadySetError::BadRequest(format!(
+                    "database {catalog} is not replicated"
+                )));
+            }
+            if catalogs[..i].contains(catalog) {
+                return Err(ReadySetError::BadRequest(format!(
+                    "database {catalog} listed more than once"
+                )));
+            }
+        }
+        let dropped: Vec<SqlIdentifier> = catalogs.iter().map(|c| c.as_str().into()).collect();
+
+        let channels = dropped.iter().cloned().map(Some).collect();
+        Self::stop_channels(Arc::clone(&inner), channels).await?;
+
+        let guard = inner.read().await;
+        let Some(leader) = guard.as_ref() else {
+            return Err(ReadySetError::NotLeader);
+        };
+        let mut writer = leader.dataflow_state_handle.write().await;
+        let mut table_statuses = HashMap::new();
+        for catalog in &dropped {
+            let writer = writer.as_mut();
+            writer.remove_catalog(catalog, &mut table_statuses).await?;
+        }
+        leader
+            .dataflow_state_handle
+            .commit(writer, &authority)
+            .await?;
+        for status in table_statuses {
+            if let Err(error) = leader.table_status_tx.send(status) {
+                warn!(%error, "Failed to notify controller of dropped table");
+            }
+        }
+        drop(guard);
+
+        // Connect to the server from which the URL database's channel replicates.
+        let server = active
+            .and_then(|active| servers.position(&active))
+            .and_then(|position| servers.get(position))
+            .unwrap_or_else(|| servers.preferred());
+        for catalog in &dropped {
+            authority
+                .remove_cache_ddl_requests_for_catalog(catalog)
+                .await?;
+            cleanup_catalog(&config, server.url(), Some(catalog.clone())).await?;
+        }
+
+        authority
+            .remove_replication_catalogs(catalogs.clone())
+            .await?;
+        let mut guard = inner.write().await;
+        let Some(leader) = guard.as_mut() else {
+            return Err(ReadySetError::NotLeader);
+        };
+        let replicated = &mut leader.replicator_config.replication_catalogs;
+        replicated.retain(|catalog| !catalogs.contains(catalog));
+        drop(guard);
+        info!(?catalogs, "Replicated databases dropped");
+
+        for catalog in dropped {
+            if let Err(error) = controller_tx.send(ControllerMessage::CatalogDropped { catalog }) {
+                warn!(%error, "Failed to notify controller of dropped database");
+            }
+        }
+        Ok(())
+    }
+
+    /// Handle SET REPLICATION POSITION: update the replication offsets of the tables of the
+    /// replication channel `channel`. Without a channel, there must be a single channel.
     ///
     /// Spawned as a separate tokio task because it makes RPC calls (via ReadySetHandle)
     /// that route back through the controller's HTTP handler. Running this inline in the
     /// select loop would deadlock since the loop couldn't process those RPCs.
     async fn handle_set_replication_position(
         inner: Arc<LeaderHandle>,
-        replication_stopped: Arc<AtomicBool>,
         authority: Arc<Authority>,
         position: String,
+        channel: Option<String>,
     ) -> ReadySetResult<()> {
-        if !replication_stopped.load(Ordering::Acquire) {
-            return Err(ReadySetError::Internal(
-                "replication must be stopped before setting position".into(),
-            ));
-        }
-
-        let (tables, offset) = {
+        let channel = channel.as_deref();
+        let (catalog, tables, offset) = {
             let guard = inner.read().await;
             if let Some(ref leader) = *guard {
+                let catalog = match leader.channel_catalogs(channel)?.as_slice() {
+                    [catalog] => catalog.clone(),
+                    _ => {
+                        return Err(ReadySetError::BadRequest(
+                            "SET REPLICATION POSITION requires FOR CHANNEL with multiple \
+                             replication channels"
+                                .into(),
+                        ));
+                    }
+                };
+                let channel = channel.unwrap_or_default();
+                if !leader.channel_stopped(&catalog) {
+                    internal!(
+                        "replication channel '{channel}' must be stopped before setting position"
+                    );
+                }
                 let ds = leader.dataflow_state_handle.read().await;
                 let offset: ReplicationOffset = position.parse()?;
 
-                let replication_offsets = ds.replication_offsets().await?;
+                let replication_offsets = ds.replication_offsets(catalog.as_ref()).await?;
 
                 // Block cross-dialect position changes (e.g. MySQL -> PostgreSQL)
                 // but allow switching between MySQL offset types (file+pos <-> GTID).
                 if let Some(current) = replication_offsets.max_offset()? {
                     if current.dialect() != offset.dialect() {
-                        return Err(ReadySetError::Internal(format!(
+                        internal!(
                             "cannot change replication position from {} to {}",
                             current.dialect(),
                             offset.dialect(),
-                        )));
+                        );
                     }
                 }
 
                 let tables: Vec<Relation> = replication_offsets.tables.keys().cloned().collect();
-                (tables, offset)
+                (catalog, tables, offset)
             } else {
                 return Err(ReadySetError::NotLeader);
             }
@@ -1281,9 +1542,11 @@ impl Controller {
             table_handle.set_replication_offset(offset.clone()).await?;
         }
 
-        noria.set_schema_replication_offset(Some(&offset)).await?;
+        noria
+            .set_schema_replication_offset(catalog, Some(&offset))
+            .await?;
 
-        info!(%position, "Replication position updated");
+        info!(%position, ?channel, "Replication position updated");
         Ok(())
     }
 
@@ -1350,16 +1613,14 @@ impl Controller {
     /// while waiting on the LeaderHandle write lock.
     async fn handle_change_cdc_url(
         inner: Arc<LeaderHandle>,
-        replication_stopped: Arc<AtomicBool>,
         url: String,
         controller_tx: UnboundedSender<ControllerMessage>,
         telemetry_sender: TelemetrySender,
         shutdown_rx: ShutdownReceiver,
     ) -> ReadySetResult<()> {
         // Avoid including the parse error in the message as it may contain credentials.
-        let servers: database_utils::UpstreamServers = url
-            .parse()
-            .map_err(|_| ReadySetError::Internal("invalid CDC URL".into()))?;
+        let servers: database_utils::UpstreamServers =
+            url.parse().map_err(|_| internal_err!("invalid CDC URL"))?;
 
         let (config, current, authority) = {
             let guard = inner.read().await;
@@ -1370,9 +1631,9 @@ impl Controller {
             let expected_dialect: readyset_sql::Dialect = ds.recipe.dialect().into();
             let dialect = readyset_sql::Dialect::from(servers.database_type());
             if dialect != expected_dialect {
-                return Err(ReadySetError::Internal(format!(
+                internal!(
                     "CDC URL dialect mismatch: expected {expected_dialect:?}, got {dialect:?}"
-                )));
+                );
             }
             drop(ds);
             let current = leader
@@ -1387,7 +1648,7 @@ impl Controller {
             )
         };
 
-        let verification = ServerCertVerification::from(&config).await?;
+        let verification = config.server_cert_verification().await?;
         let outcome = validate_servers(
             current.as_ref(),
             &servers,
@@ -1415,7 +1676,6 @@ impl Controller {
 
         Self::apply_cdc_servers(
             inner,
-            replication_stopped,
             |config| config.cdc_db_url = servers.into_vec(),
             controller_tx,
             telemetry_sender,
@@ -1428,7 +1688,6 @@ impl Controller {
     /// already validated and stored them. With `--cdc-db-url` unset, this changes the CDC list.
     async fn handle_reload_upstream_servers(
         inner: Arc<LeaderHandle>,
-        replication_stopped: Arc<AtomicBool>,
         controller_tx: UnboundedSender<ControllerMessage>,
         telemetry_sender: TelemetrySender,
         shutdown_rx: ShutdownReceiver,
@@ -1457,7 +1716,6 @@ impl Controller {
 
         Self::apply_cdc_servers(
             inner,
-            replication_stopped,
             |config| {
                 config.upstream_db_url = upstream;
                 config.cdc_db_url = cdc;
@@ -1470,17 +1728,16 @@ impl Controller {
     }
 
     /// Apply `update` to the leader's replicator config and point replication at the resulting
-    /// CDC list. Replication restarts only if its current server left the list.
+    /// CDC list. A replication channel restarts only if its current server left the list.
     async fn apply_cdc_servers(
         inner: Arc<LeaderHandle>,
-        replication_stopped: Arc<AtomicBool>,
         update: impl FnOnce(&mut UpstreamConfig),
         controller_tx: UnboundedSender<ControllerMessage>,
         telemetry_sender: TelemetrySender,
         shutdown_rx: ShutdownReceiver,
     ) -> ReadySetResult<()> {
-        // Re-read the active server under the lock, in case a failover ran meanwhile.
-        let restart = {
+        // Re-read the active servers under the lock, in case a failover ran meanwhile.
+        let restart: Vec<_> = {
             let mut guard = inner.write().await;
             let Some(leader) = guard.as_mut() else {
                 return Err(ReadySetError::NotLeader);
@@ -1491,14 +1748,16 @@ impl Controller {
                 return Ok(());
             };
             info!(servers = %servers.displays().join(", "), "CDC server list changed");
-            let active = leader
-                .active_cdc_server
-                .read()
-                .unwrap_or_else(|e| e.into_inner())
-                .clone();
-            let running = !replication_stopped.load(Ordering::Acquire);
-            let restart =
-                running && active.is_some_and(|active| servers.position(&active).is_none());
+            let restart = leader
+                .replication_channels
+                .iter()
+                .filter(|(_, channel)| {
+                    channel
+                        .active_cdc_server()
+                        .is_some_and(|active| servers.position(&active).is_none())
+                })
+                .map(|(catalog, _)| catalog.clone())
+                .collect();
             *leader
                 .cdc_server_list
                 .write()
@@ -1506,18 +1765,11 @@ impl Controller {
             restart
         };
 
-        if restart {
+        if !restart.is_empty() {
             info!("The active CDC server left the list; restarting replication on the new list");
-            Self::handle_stop_replication(Arc::clone(&inner), Arc::clone(&replication_stopped))
+            Self::stop_channels(Arc::clone(&inner), restart.clone()).await?;
+            Self::start_channels(inner, restart, controller_tx, telemetry_sender, shutdown_rx)
                 .await?;
-            Self::handle_start_replication(
-                inner,
-                replication_stopped,
-                controller_tx,
-                telemetry_sender,
-                shutdown_rx,
-            )
-            .await?;
         }
         Ok(())
     }
@@ -1529,208 +1781,111 @@ impl Controller {
                 return Ok(());
             }
 
-            // We have to re-create in caches that share the same schema search path, but in
-            // practice they will likely all have the same schema search path.
-            // We also have to separate out the changelists into CreateCache ones and Drop ones so
-            // that the Drop ones can properly find the caches to drop.
-            let changelists = self
-                .separate_changelists_by_schema_search_path_and_change_type(caches.clone())
-                .await?;
-
-            for changelist in changelists {
+            let mut restored = 0;
+            for changelist in self.cache_ddl_changelists(caches.clone()).await? {
                 let mut guard = self.inner.write().await;
                 if let Some(ref mut inner) = *guard {
-                    let n_caches = changelist.changes.len();
-                    match retry_with_exponential_backoff!(
-                        || async {
-                            let mut changelist = changelist.clone();
-                            let mut writer = inner.dataflow_state_handle.write().await;
-                            let ds = writer.as_mut();
-                            changelist =
-                                changelist.with_schema_generation(ds.schema_generation());
-                            ds.extend_recipe(changelist.into(), false, None).await?;
-                            ReadySetResult::Ok(writer)
-                        },
-                        retries: 5,
-                        delay: 250,
-                        backoff: 2,
-                    ) {
+                    let restore = || async {
+                        let mut changelist = changelist.clone();
+                        let mut writer = inner.dataflow_state_handle.write().await;
+                        let ds = writer.as_mut();
+                        changelist = changelist.with_schema_generation(ds.schema_generation());
+                        ds.extend_recipe(changelist.into(), false, None).await?;
+                        ReadySetResult::Ok(writer)
+                    };
+                    let result = match restore().await {
+                        Err(error) if error.is_transient() => retry_with_exponential_backoff!(
+                            restore,
+                            retries: 5,
+                            delay: 250,
+                            backoff: 2,
+                        ),
+                        result => result,
+                    };
+                    match result {
                         Ok(writer) => {
                             inner
                                 .dataflow_state_handle
                                 .commit(writer, &self.authority)
                                 .await?;
-                            info!("Successfully restored {n_caches} caches");
+                            restored += 1;
                         }
-                        Err(error) => {
-                            error!(n_failed_caches=%n_caches, %error, "Failed to restore caches!");
-                        }
+                        Err(error) => error!(%error, "Failed to restore a cache!"),
                     }
                 } else {
                     return Err(ReadySetError::NotLeader);
                 }
             }
+            info!("Successfully restored {restored} caches");
 
             self.cache_ddl = None;
         }
         Ok(())
     }
 
-    /// Separates a vector of CacheDDLRequest into a vector of ChangeList based on the schema search
-    /// path and the type of change (CreateCache or Drop). Each ChangeList will contain either only
-    /// CreateCache changes or only Drop changes. For Drop changes, the schema search path is not
-    /// set.
-    async fn separate_changelists_by_schema_search_path_and_change_type(
+    /// Converts persisted cache DDL requests, in order, into a [`ChangeList`] each. A request that
+    /// no longer parses is logged and skipped.
+    async fn cache_ddl_changelists(
         &self,
         ddl_reqs: Vec<CacheDDLRequest>,
     ) -> ReadySetResult<Vec<ChangeList>> {
-        let (adapter_rewrite_params, schema_catalog) =
+        let (adapter_rewrite_params, schema_catalog, dialect) =
             if let Some(ref inner) = *self.inner.read().await {
                 let ds = inner.dataflow_state_handle.read().await;
                 (
                     ds.recipe.adapter_rewrite_params(),
                     Arc::new(ds.recipe.schema_catalog(ds.schema_generation())),
+                    ds.recipe.dialect(),
                 )
             } else {
                 return Err(ReadySetError::NotLeader);
             };
+        let url_database: Option<SqlIdentifier> = self
+            .config
+            .replicator_config
+            .preferred_cdc_url()
+            .ok()
+            .and_then(|url| url.connection_db_name().map(Into::into));
 
-        debug_assert!(
-            ddl_reqs
-                .iter()
-                .filter(|req| matches!(
-                    {
-                        let rewrite_context = schema_catalog::RewriteContext::new(
-                            req.dialect,
-                            schema_catalog.clone(),
-                            req.schema_search_path.clone(),
-                        );
-                        Change::from_cache_ddl_request(
-                            req,
-                            adapter_rewrite_params,
-                            &rewrite_context,
-                            self.parsing_preset,
-                            Some(rewrite_context.schema_generation()),
-                        )
-                    },
-                    Ok(Change::Drop { .. })
-                ))
-                .all(|req| req.dialect == ddl_reqs[0].dialect),
-            "All Drop statements should have the same dialect"
-        );
-
-        debug_assert!(
-            ddl_reqs
-                .iter()
-                .filter(|req| matches!(
-                    {
-                        let rewrite_context = schema_catalog::RewriteContext::new(
-                            req.dialect,
-                            schema_catalog.clone(),
-                            req.schema_search_path.clone(),
-                        );
-                        Change::from_cache_ddl_request(
-                            req,
-                            adapter_rewrite_params,
-                            &rewrite_context,
-                            self.parsing_preset,
-                            Some(rewrite_context.schema_generation()),
-                        )
-                    },
-                    Ok(Change::Drop { .. })
-                ))
-                .all(|req| req.schema_search_path.is_empty()),
-            "Drop changes should have an empty schema search path"
-        );
-
-        debug_assert!(
-            ddl_reqs
-                .iter()
-                .filter(|req| matches!(
-                    {
-                        let rewrite_context = schema_catalog::RewriteContext::new(
-                            req.dialect,
-                            schema_catalog.clone(),
-                            req.schema_search_path.clone(),
-                        );
-                        Change::from_cache_ddl_request(
-                            req,
-                            adapter_rewrite_params,
-                            &rewrite_context,
-                            self.parsing_preset,
-                            Some(rewrite_context.schema_generation()),
-                        )
-                    },
-                    Ok(Change::CreateCache(_))
-                ))
-                .all(|req| req.dialect == ddl_reqs[0].dialect),
-            "All CreateCache statements should have the same dialect"
-        );
-
-        let mut changelists = vec![];
-        let mut current_changes = vec![];
-        let mut current_dialect = None;
-        let mut current_schema_search_path = None;
-        let mut last_was_drop = false;
-
-        for ddl_req in ddl_reqs {
-            let rewrite_context = schema_catalog::RewriteContext::new(
-                ddl_req.dialect,
-                schema_catalog.clone(),
-                ddl_req.schema_search_path.clone(),
-            );
-            match Change::from_cache_ddl_request(
-                &ddl_req,
-                adapter_rewrite_params,
-                &rewrite_context,
-                self.parsing_preset,
-                Some(rewrite_context.schema_generation()),
-            ) {
-                Ok(change) => {
-                    let is_drop = matches!(change, Change::Drop { .. });
-
-                    // When the change type switches, push the current list and start a new one
-                    if current_changes.is_empty() || last_was_drop != is_drop {
-                        if !current_changes.is_empty() {
-                            changelists.push(ChangeList {
-                                changes: current_changes,
-                                schema_search_path: current_schema_search_path.unwrap_or_default(),
-                                dialect: ddl_req.dialect,
-                            });
-                            current_changes = Vec::new();
-                        }
-                        current_dialect = Some(ddl_req.dialect);
-                        current_schema_search_path = if is_drop {
-                            None
-                        } else {
-                            Some(ddl_req.schema_search_path.clone())
-                        };
+        Ok(ddl_reqs
+            .into_iter()
+            .filter_map(|ddl_req| {
+                // The upstream may have been upgraded since the request was saved, so the cache
+                // uses its current version.
+                let ddl_req = CacheDDLRequest { dialect, ..ddl_req };
+                let rewrite_context = schema_catalog::RewriteContext::new(
+                    ddl_req.dialect,
+                    schema_catalog.clone(),
+                    ddl_req.schema_search_path.clone(),
+                    ddl_req.catalog.clone(),
+                )
+                .with_url_database(url_database.clone());
+                match Change::from_cache_ddl_request(
+                    &ddl_req,
+                    adapter_rewrite_params,
+                    &rewrite_context,
+                    self.parsing_preset,
+                    Some(rewrite_context.schema_generation()),
+                ) {
+                    Ok(change) => Some(ChangeList {
+                        changes: vec![change],
+                        schema_search_path: ddl_req.schema_search_path,
+                        catalog: ddl_req.catalog,
+                        dialect: ddl_req.dialect,
+                    }),
+                    Err(error) => {
+                        error!(%error, "Failed to re-parse change");
+                        None
                     }
-
-                    current_changes.push(change);
-                    last_was_drop = is_drop;
                 }
-                Err(error) => {
-                    error!(%error, "Failed to re-parse change");
-                }
-            }
-        }
-
-        if !current_changes.is_empty() {
-            changelists.push(ChangeList {
-                changes: current_changes,
-                schema_search_path: current_schema_search_path.unwrap_or_default(),
-                dialect: current_dialect.expect("Dialect should be set for the last batch"),
-            });
-        }
-
-        Ok(changelists)
+            })
+            .collect())
     }
 }
 
 /// Drains worker-reported domain-exit notifications and forwards each one to
-/// [`Leader::handle_failed_domain`] (which distinguishes intentional teardown from
-/// unexpected death by consulting its own state).
+/// [`Leader::handle_failed_domain`]. Workers report only exits of the domain instances they still
+/// run, so a domain the controller killed or replaced never reaches it.
 ///
 /// Runs in its own task so it is never starved by long-running work in the controller's main
 /// `select!` loop (notably `maybe_recreate_caches`, which performs multiple migrations
@@ -1776,6 +1931,27 @@ async fn domain_exited_consumer(
     }
 }
 
+/// Parse a persisted schema catalog entry into changes that put its table or view in the entry's
+/// catalog. A view's definition is left as it was persisted.
+fn schema_catalog_entry_changes(
+    entry: SchemaCatalogEntry,
+    dialect: Dialect,
+) -> ReadySetResult<Vec<Change>> {
+    let mut changes = ChangeList::from_strings(vec![entry.unparsed_stmt], dialect)?.changes;
+    if let Some(catalog) = &entry.catalog {
+        for change in &mut changes {
+            match change {
+                Change::CreateTable { statement, .. } => {
+                    statement.set_catalog(catalog);
+                }
+                Change::CreateView(stmt) => stmt.name.catalog = Some(catalog.clone()),
+                _ => internal!("Schema catalog entry is not CREATE TABLE or CREATE VIEW"),
+            }
+        }
+    }
+    Ok(changes)
+}
+
 /// Manages this authority's leader election state and sends update
 /// along `event_tx` when the state changes.
 struct AuthorityLeaderElectionState {
@@ -1790,7 +1966,7 @@ struct AuthorityLeaderElectionState {
     /// Whether or not to treat failed writes to base nodes as no-ops
     permissive_writes: bool,
     /// Explicit dialect to use when creating ControllerState
-    dialect: Option<readyset_sql::Dialect>,
+    dialect: Option<Dialect>,
 }
 
 impl AuthorityLeaderElectionState {
@@ -1801,7 +1977,7 @@ impl AuthorityLeaderElectionState {
         permissive_writes: bool,
         config: Config,
         leader_eligible: bool,
-        dialect: Option<readyset_sql::Dialect>,
+        dialect: Option<Dialect>,
     ) -> Self {
         Self {
             event_tx,
@@ -1838,32 +2014,63 @@ impl AuthorityLeaderElectionState {
         }
 
         let dialect = state.dataflow_state.recipe.dialect();
-        let mut changes: Vec<Change> = Vec::new();
+        // Changes grouped by the search path they are applied with. Tables have an empty search
+        // path, so they are applied before views.
+        let mut changes: BTreeMap<Vec<SqlIdentifier>, Vec<Change>> = BTreeMap::new();
+        let unqualified = changes.entry(Vec::new()).or_default();
 
         // Custom types first; table DDL may reference them.
         for entry in custom_types {
-            changes.push(Change::CreateType {
+            unqualified.push(Change::CreateType {
                 name: entry.name,
                 ty: entry.ty,
             });
         }
         for relation in non_replicated {
-            changes.push(Change::AddNonReplicatedRelation(relation));
+            unqualified.push(Change::AddNonReplicatedRelation(relation));
         }
-        if !ddl_entries.is_empty() {
-            let stmts: Vec<String> = ddl_entries.into_iter().map(|e| e.unparsed_stmt).collect();
-            let ddl = ChangeList::from_strings(stmts, dialect)?;
-            changes.extend(ddl.changes);
+        for entry in ddl_entries {
+            let schema_search_path = entry.schema_search_path.clone();
+            changes
+                .entry(schema_search_path)
+                .or_default()
+                .extend(schema_catalog_entry_changes(entry, dialect)?);
         }
 
-        let n_changes = changes.len();
-        let changelist = ChangeList::from_changes(changes, dialect);
-        state
-            .dataflow_state
-            .extend_recipe(changelist.into(), false, None)
-            .await?;
+        let mut n_changes = 0;
+        for (schema_search_path, changes) in changes {
+            n_changes += changes.len();
+            let changelist = ChangeList::from_changes(changes, dialect)
+                .with_schema_search_path(schema_search_path);
+            state
+                .dataflow_state
+                .extend_recipe(changelist.into(), false, None)
+                .await?;
+        }
         info!(n_changes, "Replayed persisted schema catalog");
         Ok(())
+    }
+
+    /// Return the stored catalogs replicated in addition to the URL's catalog, storing
+    /// `--replication-databases` if none are stored yet. Without replication, return none and
+    /// leave the stored value alone.
+    async fn replication_catalogs(&self) -> ReadySetResult<Vec<String>> {
+        let config = &self.config.replicator_config;
+        if !config.replication_enabled {
+            return Ok(Vec::new());
+        }
+        let stored = self
+            .authority
+            .load_or_init_replication_catalogs(config.replication_catalogs.clone())
+            .await?;
+        if BTreeSet::from_iter(&stored) != BTreeSet::from_iter(&config.replication_catalogs) {
+            warn!(
+                ?stored,
+                "Using the replicated databases stored in the Authority; \
+                 --replication-databases is ignored after the first start"
+            );
+        }
+        Ok(stored)
     }
 
     async fn update_leader_state(&mut self) -> ReadySetResult<()> {
@@ -1898,7 +2105,7 @@ impl AuthorityLeaderElectionState {
 
             // Build a fresh ControllerState from authority-persisted inputs. The previously
             // persisted ControllerState is intentionally not consulted: the inputs needed at
-            // startup are config (from CLI), schema replication offset, schema catalog
+            // startup are config (from CLI), schema replication offsets, schema catalog
             // (tables, views, custom types, non-replicated markers), and cache DDL. The
             // dataflow graph is regenerated from these on every leader election.
             let schema_replication_offset = self
@@ -1906,11 +2113,21 @@ impl AuthorityLeaderElectionState {
                 .schema_replication_offset()
                 .await
                 .unwrap_or_default();
+            let catalog_schema_replication_offsets = self
+                .authority
+                .catalog_schema_replication_offsets()
+                .await
+                .unwrap_or_default();
             let mut state =
                 ControllerState::new(self.config.clone(), self.permissive_writes, self.dialect);
             state
                 .dataflow_state
-                .set_schema_replication_offset(schema_replication_offset);
+                .set_schema_replication_offset(None, schema_replication_offset);
+            for (catalog, offset) in catalog_schema_replication_offsets {
+                state
+                    .dataflow_state
+                    .set_schema_replication_offset(Some(catalog), Some(offset));
+            }
             if let Err(error) =
                 Self::replay_persisted_schema_catalog(&self.authority, &mut state).await
             {
@@ -1918,18 +2135,20 @@ impl AuthorityLeaderElectionState {
                     %error,
                     "Schema catalog replay failed; forcing upstream resnapshot"
                 );
-                state.dataflow_state.set_schema_replication_offset(None);
+                state.dataflow_state.clear_schema_replication_offsets();
             }
             let cache_ddl = match self.authority.cache_ddl_requests().await? {
                 res if res.is_empty() => None,
                 res => Some(res),
             };
+            let replication_catalogs = self.replication_catalogs().await?;
 
             // Notify our worker that we have won the leader election.
             self.event_tx
                 .send(AuthorityUpdate::WonLeaderElection(LeaderElectionResults {
                     controller_state: state,
                     cache_ddl,
+                    replication_catalogs,
                 }))
                 .await
                 .map_err(|_| internal_err!("failed to announce who won leader election"))?;
@@ -2049,7 +2268,7 @@ async fn authority_inner(
     worker_descriptor: WorkerDescriptor,
     config: Config,
     permissive_writes: bool,
-    dialect: Option<readyset_sql::Dialect>,
+    dialect: Option<Dialect>,
 ) -> anyhow::Result<()> {
     authority.init().await?;
 
@@ -2114,7 +2333,7 @@ pub(crate) async fn authority_runner(
     worker_descriptor: WorkerDescriptor,
     config: Config,
     permissive_writes: bool,
-    dialect: Option<readyset_sql::Dialect>,
+    dialect: Option<Dialect>,
     mut shutdown_rx: ShutdownReceiver,
 ) -> anyhow::Result<()> {
     tokio::select! {
@@ -2157,91 +2376,83 @@ async fn handle_failover_request(
     body: &Bytes,
     command_tx: &UnboundedSender<AdminCommand>,
 ) -> Option<ReadySetResult<Vec<u8>>> {
-    let await_response = |rx: tokio::sync::oneshot::Receiver<ReadySetResult<()>>| async move {
-        let result = tokio::time::timeout(FAILOVER_RESPONSE_TIMEOUT, rx)
-            .await
-            .map_err(|_| ReadySetError::Internal("failover command timed out".into()))?
-            .map_err(|_| ReadySetError::Internal("controller dropped".into()))?;
-        result?;
-        Ok(bincode::serialize(&())?)
+    if *method != Method::POST {
+        return None;
+    }
+    let (response, rx) = tokio::sync::oneshot::channel();
+    let command = match path {
+        "/stop_replication" => bincode::deserialize(body)
+            .map(|channel| AdminCommand::StopReplication { channel, response }),
+        "/start_replication" => bincode::deserialize(body)
+            .map(|channel| AdminCommand::StartReplication { channel, response }),
+        "/set_replication_position" => bincode::deserialize(body).map(|(position, channel)| {
+            AdminCommand::SetReplicationPosition {
+                position,
+                channel,
+                response,
+            }
+        }),
+        "/reload_upstream_servers" => Ok(AdminCommand::ReloadUpstreamServers(response)),
+        "/change_cdc_url" => {
+            bincode::deserialize(body).map(|url| AdminCommand::ChangeCdcUrl { url, response })
+        }
+        "/add_replication_catalogs" => bincode::deserialize(body)
+            .map(|catalogs| AdminCommand::AddReplicationCatalogs { catalogs, response }),
+        "/drop_replication_catalogs" => bincode::deserialize(body)
+            .map(|catalogs| AdminCommand::DropReplicationCatalogs { catalogs, response }),
+        _ => return None,
     };
 
-    match (method, path) {
-        (&Method::POST, "/stop_replication") => {
-            let (tx, rx) = tokio::sync::oneshot::channel();
-            if command_tx.send(AdminCommand::StopReplication(tx)).is_err() {
-                return Some(Err(ReadySetError::Internal(
-                    "controller channel closed".into(),
-                )));
-            }
-            Some(await_response(rx).await)
-        }
-        (&Method::POST, "/start_replication") => {
-            let (tx, rx) = tokio::sync::oneshot::channel();
-            if command_tx.send(AdminCommand::StartReplication(tx)).is_err() {
-                return Some(Err(ReadySetError::Internal(
-                    "controller channel closed".into(),
-                )));
-            }
-            Some(await_response(rx).await)
-        }
-        (&Method::POST, "/set_replication_position") => {
-            let position: String = match bincode::deserialize(body) {
-                Ok(p) => p,
-                Err(e) => {
-                    return Some(Err(ReadySetError::Internal(format!(
-                        "deserialize error: {e}"
-                    ))))
-                }
-            };
-            let (tx, rx) = tokio::sync::oneshot::channel();
-            if command_tx
-                .send(AdminCommand::SetReplicationPosition {
-                    position,
-                    response: tx,
-                })
-                .is_err()
-            {
-                return Some(Err(ReadySetError::Internal(
-                    "controller channel closed".into(),
-                )));
-            }
-            Some(await_response(rx).await)
-        }
-        (&Method::POST, "/reload_upstream_servers") => {
-            let (tx, rx) = tokio::sync::oneshot::channel();
-            if command_tx
-                .send(AdminCommand::ReloadUpstreamServers(tx))
-                .is_err()
-            {
-                return Some(Err(ReadySetError::Internal(
-                    "controller channel closed".into(),
-                )));
-            }
-            Some(await_response(rx).await)
-        }
-        (&Method::POST, "/change_cdc_url") => {
-            let url: String = match bincode::deserialize(body) {
-                Ok(u) => u,
-                Err(e) => {
-                    return Some(Err(ReadySetError::Internal(format!(
-                        "deserialize error: {e}"
-                    ))))
-                }
-            };
-            let (tx, rx) = tokio::sync::oneshot::channel();
-            if command_tx
-                .send(AdminCommand::ChangeCdcUrl { url, response: tx })
-                .is_err()
-            {
-                return Some(Err(ReadySetError::Internal(
-                    "controller channel closed".into(),
-                )));
-            }
-            Some(await_response(rx).await)
-        }
-        _ => None,
-    }
+    Some(match command {
+        Ok(command) => send_admin_command(command_tx, command, rx).await,
+        Err(error) => Err(error.into()),
+    })
+}
+
+/// Send `command` to the controller event loop and await its response on `rx`.
+async fn send_admin_command(
+    command_tx: &UnboundedSender<AdminCommand>,
+    command: AdminCommand,
+    rx: tokio::sync::oneshot::Receiver<ReadySetResult<()>>,
+) -> ReadySetResult<Vec<u8>> {
+    command_tx
+        .send(command)
+        .map_err(|_| internal_err!("controller channel closed"))?;
+    tokio::time::timeout(FAILOVER_RESPONSE_TIMEOUT, rx)
+        .await
+        .map_err(|_| internal_err!("failover command timed out"))?
+        .map_err(|_| internal_err!("controller dropped"))??;
+    Ok(bincode::serialize(&())?)
+}
+
+/// Waits for the replicator to apply the writes named in `body`, a serialized
+/// `(WritePosition, Duration)` of the writes and the longest time to wait. Answers with the
+/// `WriteWait` that ended the wait.
+async fn wait_for_write(body: &Bytes, write_watermark: &WriteWatermark) -> ReadySetResult<Vec<u8>> {
+    let (position, timeout): (WritePosition, Duration) = bincode::deserialize(body)?;
+    Ok(bincode::serialize(
+        &write_watermark.wait_for(&position, timeout).await,
+    )?)
+}
+
+/// Waits until every cache over the tables named in `body`, a serialized `Vec<Relation>`, has
+/// applied the writes those tables have acknowledged. The Leader and the dataflow state are
+/// locked only while the barrier starts, so a slow domain holds up no migration.
+async fn write_barrier(
+    body: &Bytes,
+    leader_handle: &LeaderHandle,
+) -> Result<ReadySetResult<Vec<u8>>, ReadySetError> {
+    let tables: Vec<Relation> = match bincode::deserialize(body) {
+        Ok(tables) => tables,
+        Err(error) => return Ok(Err(error.into())),
+    };
+    let barrier = {
+        let leader = leader_handle.read().await;
+        let leader = leader.as_ref().ok_or(ReadySetError::NotLeader)?;
+        let barrier = (leader.dataflow_state_handle.read().await).write_barrier(&tables);
+        barrier
+    };
+    Ok(async { Ok(bincode::serialize(&barrier?.await?)?) }.await)
 }
 
 async fn handle_controller_request(
@@ -2249,9 +2460,9 @@ async fn handle_controller_request(
     authority: Arc<Authority>,
     leader_handle: Arc<LeaderHandle>,
     command_tx: UnboundedSender<AdminCommand>,
+    write_watermark: WriteWatermark,
     leader_ready: bool,
     maintenance_mode: bool,
-    replication_stopped: bool,
 ) {
     let ControllerRequest {
         method,
@@ -2270,6 +2481,17 @@ async fn handle_controller_request(
             handle_failover_request(&method, &path, &body, &command_tx).await
         {
             Ok(result)
+        } else if (&method, path.as_str()) == (&Method::POST, "/wait_for_write") {
+            // Check leadership under the Leader read lock, then release it: the wait can last as
+            // long as the caller's timeout.
+            let is_leader = leader_handle.read().await.is_some();
+            if is_leader {
+                Ok(wait_for_write(&body, &write_watermark).await)
+            } else {
+                Err(ReadySetError::NotLeader)
+            }
+        } else if (&method, path.as_str()) == (&Method::POST, "/write_barrier") {
+            write_barrier(&body, &leader_handle).await
         } else {
             let guard = leader_handle.read().await;
             if let Some(ref ci) = *guard {
@@ -2282,7 +2504,6 @@ async fn handle_controller_request(
                         &authority,
                         leader_ready,
                         maintenance_mode,
-                        replication_stopped,
                     )
                     .await)
             } else {
@@ -2320,12 +2541,13 @@ async fn handle_controller_request(
 #[cfg(test)]
 mod tests {
     use std::assert_matches;
-    use std::collections::HashSet;
+    use std::collections::{HashMap, HashSet};
     use std::time::Duration;
 
     use petgraph::visit::IntoNodeReferences;
 
     use dataflow::DomainIndex;
+    use readyset_client::consensus::SchemaCatalogEntry;
     use readyset_client::debug::info::KeyCount;
     use readyset_client::recipe::changelist::{Change, ChangeList};
     use readyset_client::{PersistencePoint, TableOperation, TableStatus, ViewCreateRequest};
@@ -2335,10 +2557,14 @@ mod tests {
     use readyset_sql_parsing::parse_create_table;
     use readyset_sql_parsing::parse_select;
     use readyset_util::eventually;
-    use replication_offset::ReplicationOffset;
+    use replication_offset::postgres::{Lsn, PostgresPosition};
+    use replication_offset::{ReplicationOffset, WritePosition, WriteWait};
+    use replicators::write_watermark::WriteWatermark;
     use replicators::MySqlPosition;
 
-    use crate::integration_utils::start_simple;
+    use super::{schema_catalog_entry_changes, wait_for_write};
+    use crate::integration_utils::{get_persistence_params, start_simple};
+    use crate::Builder;
 
     #[tokio::test(flavor = "multi_thread")]
     async fn remove_query() {
@@ -2411,7 +2637,7 @@ mod tests {
         );
 
         noria
-            .set_schema_replication_offset(Some(&offset))
+            .set_schema_replication_offset(None, Some(&offset))
             .await
             .unwrap();
         eventually! {
@@ -2446,7 +2672,7 @@ mod tests {
         .await
         .unwrap();
 
-        let offsets = noria.replication_offsets().await.unwrap();
+        let offsets = noria.replication_offsets(None).await.unwrap();
 
         let mysql_pos: MySqlPosition = offsets.schema.unwrap().try_into().unwrap();
         assert_eq!(mysql_pos.position, 1);
@@ -2466,6 +2692,86 @@ mod tests {
         assert_eq!(mysql_pos.position, 3);
 
         assert_eq!(offsets.tables[&"t3".into()], None);
+
+        shutdown_tx.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn replication_offsets_by_catalog() {
+        readyset_tracing::init_test_logging();
+        let mut builder = Builder::for_tests();
+        builder.set_dialect(Dialect::PostgreSQL);
+        builder.set_persistence(get_persistence_params("replication_offsets_by_catalog"));
+        let (mut noria, shutdown_tx) = builder.start_local().await.unwrap();
+
+        let t1 =
+            parse_create_table(Dialect::PostgreSQL, "CREATE TABLE public.t1 (id int);").unwrap();
+        let mut t2 =
+            parse_create_table(Dialect::PostgreSQL, "CREATE TABLE public.t2 (id int);").unwrap();
+        t2.table.catalog = Some("db2".into());
+        let (t1_name, t2_name) = (t1.table.clone(), t2.table.clone());
+        let t1_offset = ReplicationOffset::from(PostgresPosition::commit_start(0x200.into()));
+        let t2_offset = ReplicationOffset::from(PostgresPosition::commit_start(0x100.into()));
+        eventually! {
+            noria
+                .extend_recipe_with_offset(
+                    ChangeList::from_changes(
+                        vec![Change::CreateTable { statement: t1.clone(), pg_meta: None }],
+                        DataDialect::DEFAULT_POSTGRESQL,
+                    ),
+                    None,
+                    &t1_offset,
+                    false,
+                )
+                .await
+                .is_ok()
+        }
+        // db2's DDL is applied even though its offset is below db1's.
+        noria
+            .extend_recipe_with_offset(
+                ChangeList::from_changes(
+                    vec![Change::CreateTable {
+                        statement: t2,
+                        pg_meta: None,
+                    }],
+                    DataDialect::DEFAULT_POSTGRESQL,
+                ),
+                Some("db2".into()),
+                &t2_offset,
+                false,
+            )
+            .await
+            .unwrap();
+
+        let mut table = noria.table(t1_name.clone()).await.unwrap();
+        table
+            .set_replication_offset(t1_offset.clone())
+            .await
+            .unwrap();
+        let mut table = noria.table(t2_name.clone()).await.unwrap();
+        table
+            .set_replication_offset(t2_offset.clone())
+            .await
+            .unwrap();
+
+        let offsets = noria.replication_offsets(None).await.unwrap();
+        assert_eq!(offsets.schema.as_ref(), Some(&t1_offset));
+        assert_eq!(offsets.tables, HashMap::from([(t1_name, Some(t1_offset))]));
+        let offsets = noria.replication_offsets(Some("db2".into())).await.unwrap();
+        assert_eq!(offsets.schema.as_ref(), Some(&t2_offset));
+        assert_eq!(offsets.tables, HashMap::from([(t2_name, Some(t2_offset))]));
+
+        shutdown_tx.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn replication_catalogs() {
+        let mut builder = Builder::for_tests();
+        builder.set_dialect(Dialect::PostgreSQL);
+        builder.set_replication_catalogs(vec!["db2".into()]);
+        let (mut noria, shutdown_tx) = builder.start_local().await.unwrap();
+
+        eventually!(noria.replication_catalogs().await.ok() == Some(vec!["db2".to_owned()]));
 
         shutdown_tx.shutdown().await;
     }
@@ -2639,17 +2945,11 @@ mod tests {
                 .extend_recipe(ChangeList::from_changes(
                     vec![
                         Change::AddNonReplicatedRelation(NonReplicatedRelation {
-                            name: Relation {
-                                schema: Some("s1".into()),
-                                name: "t".into(),
-                            },
+                            name: Relation::new(Some("s1".into()), "t".into()),
                             reason: NotReplicatedReason::Default,
                         }),
                         Change::AddNonReplicatedRelation(NonReplicatedRelation {
-                            name: Relation {
-                                schema: Some("s2".into()),
-                                name: "t".into(),
-                            },
+                            name: Relation::new(Some("s2".into()), "t".into()),
                             reason: NotReplicatedReason::Default,
                         }),
                     ],
@@ -2663,17 +2963,11 @@ mod tests {
 
         let expected = vec![
             (NonReplicatedRelation {
-                name: Relation {
-                    schema: Some("s1".into()),
-                    name: "t".into(),
-                },
+                name: Relation::new(Some("s1".into()), "t".into()),
                 reason: NotReplicatedReason::Default,
             }),
             (NonReplicatedRelation {
-                name: Relation {
-                    schema: Some("s2".into()),
-                    name: "t".into(),
-                },
+                name: Relation::new(Some("s2".into()), "t".into()),
                 reason: NotReplicatedReason::Default,
             }),
         ]
@@ -2692,10 +2986,7 @@ mod tests {
                 .extend_recipe(ChangeList::from_changes(
                     vec![
                         Change::AddNonReplicatedRelation(NonReplicatedRelation {
-                            name: Relation {
-                                schema: Some("s1".into()),
-                                name: "t".into(),
-                            },
+                            name: Relation::new(Some("s1".into()), "t".into()),
                             reason: NotReplicatedReason::Configuration,
                         }),
                         Change::CreateTable {
@@ -2722,10 +3013,7 @@ mod tests {
         }
 
         noria
-            .table(Relation {
-                schema: Some("s2".into()),
-                name: "snapshotting_t".into(),
-            })
+            .table(Relation::new(Some("s2".into()), "snapshotting_t".into()))
             .await
             .unwrap()
             .set_snapshot_mode(true)
@@ -2733,10 +3021,7 @@ mod tests {
             .unwrap();
 
         let mut snapshotted = noria
-            .table(Relation {
-                schema: Some("s2".into()),
-                name: "snapshotted_t".into(),
-            })
+            .table(Relation::new(Some("s2".into()), "snapshotted_t".into()))
             .await
             .unwrap();
         snapshotted.set_snapshot_mode(false).await.unwrap();
@@ -2749,42 +3034,27 @@ mod tests {
 
         let res = noria.table_statuses(false).await.unwrap();
         assert_matches!(
-            res.get(&Relation {
-                schema: Some("s2".into()),
-                name: "snapshotting_t".into(),
-            }),
+            res.get(&Relation::new(Some("s2".into()), "snapshotting_t".into())),
             Some(TableStatus::Snapshotting(..))
         );
         assert_matches!(
-            res.get(&Relation {
-                schema: Some("s2".into()),
-                name: "snapshotted_t".into(),
-            }),
+            res.get(&Relation::new(Some("s2".into()), "snapshotted_t".into())),
             Some(TableStatus::Online | TableStatus::Compacting(..))
         );
 
         let res = noria.table_statuses(true).await.unwrap();
         assert_matches!(
-            res.get(&Relation {
-                schema: Some("s1".into()),
-                name: "t".into(),
-            }),
+            res.get(&Relation::new(Some("s1".into()), "t".into())),
             Some(TableStatus::NotReplicated(
                 NotReplicatedReason::Configuration
             ))
         );
         assert_matches!(
-            res.get(&Relation {
-                schema: Some("s2".into()),
-                name: "snapshotting_t".into(),
-            }),
+            res.get(&Relation::new(Some("s2".into()), "snapshotting_t".into())),
             Some(TableStatus::Snapshotting(..))
         );
         assert_matches!(
-            res.get(&Relation {
-                schema: Some("s2".into()),
-                name: "snapshotted_t".into(),
-            }),
+            res.get(&Relation::new(Some("s2".into()), "snapshotted_t".into())),
             Some(TableStatus::Online | TableStatus::Compacting(..))
         );
 
@@ -3322,7 +3592,7 @@ mod tests {
                 .is_ok()
         }
 
-        let min_persisted_offset = noria.min_persisted_replication_offset().await.unwrap();
+        let min_persisted_offset = noria.min_persisted_replication_offset(None).await.unwrap();
 
         assert_eq!(min_persisted_offset, PersistencePoint::Persisted);
 
@@ -3355,10 +3625,124 @@ mod tests {
             .await
             .unwrap();
 
-        let min_persisted_offset = noria.min_persisted_replication_offset().await.unwrap();
+        let min_persisted_offset = noria.min_persisted_replication_offset(None).await.unwrap();
 
         assert_eq!(min_persisted_offset, PersistencePoint::UpTo(offset1));
 
+        shutdown_tx.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn min_persisted_replication_offset_by_catalog() {
+        let mut builder = Builder::for_tests();
+        builder.set_dialect(Dialect::PostgreSQL);
+        builder.set_persistence(get_persistence_params("min_persisted_by_catalog"));
+        let (mut noria, shutdown_tx) = builder.start_local().await.unwrap();
+
+        let t1 =
+            parse_create_table(Dialect::PostgreSQL, "CREATE TABLE public.t1 (id int)").unwrap();
+        let mut t2 =
+            parse_create_table(Dialect::PostgreSQL, "CREATE TABLE public.t2 (id int)").unwrap();
+        t2.table.catalog = Some("db2".into());
+        let (t1_name, t2_name) = (t1.table.clone(), t2.table.clone());
+        eventually! {
+            noria
+                .extend_recipe(ChangeList::from_changes(
+                    vec![
+                        Change::CreateTable { statement: t1.clone(), pg_meta: None },
+                        Change::CreateTable { statement: t2.clone(), pg_meta: None },
+                    ],
+                    DataDialect::DEFAULT_POSTGRESQL,
+                ))
+                .await
+                .is_ok()
+        }
+
+        // t1 lags behind t2, and holds back only its own catalog's minimum.
+        let t1_offset = ReplicationOffset::from(PostgresPosition::commit_start(0x100.into()));
+        let t2_offset = ReplicationOffset::from(PostgresPosition::commit_start(0x200.into()));
+        for (name, offset) in [(t1_name, &t1_offset), (t2_name, &t2_offset)] {
+            let mut table = noria.table(name).await.unwrap();
+            table
+                .perform_all([
+                    TableOperation::Insert(vec![1.into()]),
+                    TableOperation::SetReplicationOffset(offset.clone()),
+                ])
+                .await
+                .unwrap();
+        }
+
+        let min = noria.min_persisted_replication_offset(None).await.unwrap();
+        assert_eq!(min, PersistencePoint::UpTo(t1_offset));
+        let min = noria
+            .min_persisted_replication_offset(Some("db2".into()))
+            .await
+            .unwrap();
+        assert_eq!(min, PersistencePoint::UpTo(t2_offset));
+
+        shutdown_tx.shutdown().await;
+    }
+
+    fn entry_changes(unparsed_stmt: &str, catalog: Option<&str>) -> Vec<Change> {
+        let entry = SchemaCatalogEntry {
+            unparsed_stmt: unparsed_stmt.into(),
+            schema_search_path: vec![],
+            dialect: DataDialect::DEFAULT_POSTGRESQL,
+            catalog: catalog.map(Into::into),
+        };
+        schema_catalog_entry_changes(entry, DataDialect::DEFAULT_POSTGRESQL).unwrap()
+    }
+
+    #[test]
+    fn schema_catalog_entry_changes_set_catalog() {
+        let table = r#"CREATE TABLE "public"."t" ("id" INT)"#;
+        let [Change::CreateTable { statement, .. }] = &entry_changes(table, None)[..] else {
+            panic!("expected CREATE TABLE");
+        };
+        assert_eq!(statement.table.catalog, None);
+        let [Change::CreateTable { statement, .. }] = &entry_changes(table, Some("db2"))[..] else {
+            panic!("expected CREATE TABLE");
+        };
+        assert_eq!(statement.table.catalog, Some("db2".into()));
+
+        let view = r#"CREATE VIEW "public"."v" AS SELECT "id" FROM "public"."t""#;
+        let [Change::CreateView(url_view)] = &entry_changes(view, None)[..] else {
+            panic!("expected CREATE VIEW");
+        };
+        let [Change::CreateView(db2_view)] = &entry_changes(view, Some("db2"))[..] else {
+            panic!("expected CREATE VIEW");
+        };
+        assert_eq!(url_view.name.catalog, None);
+        assert_eq!(db2_view.name.catalog, Some("db2".into()));
+        assert_eq!(db2_view.definition, url_view.definition);
+    }
+
+    async fn marker_applied(write_watermark: &WriteWatermark, lsn: i64) -> bool {
+        let position = WritePosition::Lsn(Lsn::from(lsn));
+        let body = bincode::serialize(&(position, Duration::from_millis(10)))
+            .unwrap()
+            .into();
+        let reply = wait_for_write(&body, write_watermark).await.unwrap();
+        bincode::deserialize::<WriteWait>(&reply).unwrap() == WriteWait::Applied
+    }
+
+    #[tokio::test]
+    async fn wait_for_write_answers_whether_the_marker_was_applied() {
+        let write_watermark = WriteWatermark::default();
+        write_watermark.advance(&WritePosition::Lsn(Lsn::from(10)));
+        assert!(marker_applied(&write_watermark, 10).await);
+        assert!(!marker_applied(&write_watermark, 11).await);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn wait_for_write_rpc_gives_up_without_a_marker() {
+        let (mut noria, shutdown_tx) = start_simple("wait_for_write_rpc").await;
+        noria.backend_ready().await;
+        let wait = noria
+            .wait_for_write(WritePosition::Lsn(Lsn::from(1)), Duration::from_millis(10))
+            .await
+            .unwrap();
+        assert_eq!(wait, WriteWait::TimedOut);
         shutdown_tx.shutdown().await;
     }
 }

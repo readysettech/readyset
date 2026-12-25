@@ -5,8 +5,8 @@ use clap::Parser;
 use database_utils::TlsMode;
 use readyset_errors::ReadySetResult;
 use readyset_psql::{AuthenticationMethod, PostgreSqlQueryHandler, PostgreSqlUpstream};
+use readyset_tls::TlsAcceptor;
 use tokio::net;
-use tokio_native_tls::TlsAcceptor;
 use tracing::error;
 
 use crate::ConnectionHandler;

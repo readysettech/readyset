@@ -4,10 +4,11 @@ use std::time::Duration;
 
 use tracing::info;
 
-use database_utils::{tls::ServerCertVerification, DatabaseURL, QueryableConnection};
+use database_utils::{DatabaseURL, QueryableConnection};
 use readyset_client::status::CurrentStatus;
 use readyset_data::{Collation, DfValue, Dialect};
 use readyset_sql::{ast::ShowStatement, DialectDisplay};
+use readyset_tls::ServerCertVerification;
 
 pub mod generate;
 pub mod multi_thread;

@@ -1,0 +1,40 @@
+# An inner join returns its right-hand key's own value where it compares equal to the left key but
+# differs from it. The table that sorts first is the left side of the join.
+
+skipif readyset
+statement ok
+create extension if not exists citext;
+
+statement ok
+create table ci_a (id int primary key, s citext)
+
+statement ok
+create table ci_b (id int primary key, s citext)
+
+statement ok
+insert into ci_a (id, s) values (1, 'Foo')
+
+statement ok
+insert into ci_b (id, s) values (1, 'foo')
+
+query T nosort
+select ci_b.s from ci_a join ci_b on ci_a.s = ci_b.s where ci_a.id = 1
+----
+foo
+
+statement ok
+create table num_a (id int primary key, n numeric)
+
+statement ok
+create table num_b (id int primary key, n numeric)
+
+statement ok
+insert into num_a (id, n) values (1, 1.0)
+
+statement ok
+insert into num_b (id, n) values (1, 1.00)
+
+query T nosort
+select num_b.n from num_a join num_b on num_a.n = num_b.n where num_a.id = 1
+----
+1.00

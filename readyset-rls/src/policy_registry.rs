@@ -62,6 +62,41 @@ struct RelationName {
     name: String,
 }
 
+/// Catalog an OID belongs to. An OID is unique only within its catalog, so a dependency is
+/// identified by both.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum OidKind {
+    /// `pg_class`: a table, partitioned table, view, or materialized view.
+    Rel,
+    /// `pg_proc`.
+    Func,
+}
+
+/// Per-function attributes from `pg_proc`, plus the relations and functions its body reads. Only
+/// SQL-standard bodies (PG 14+) record what they read, so `deps` is empty for any other function.
+#[derive(Debug, Clone, Default)]
+pub struct FuncInfo {
+    pub schema: String,
+    pub name: String,
+    /// `provolatile`: `b'i'` immutable, `b's'` stable, `b'v'` volatile.
+    pub provolatile: u8,
+    /// `prosecdef`: the function runs as its owner.
+    pub security_definer: bool,
+    /// Function Dependencies.
+    pub deps: Vec<(OidKind, Oid)>,
+    /// `pronargs`: the number of input arguments.
+    pub nargs: u16,
+}
+
+/// Per-view catalog state: the relations and functions the view reads, and its definition.
+#[derive(Debug, Default)]
+pub struct ViewInfo {
+    /// Relations and functions recorded in `pg_depend` for the view.
+    pub dependencies: Box<[(OidKind, Oid)]>,
+    /// `pg_get_viewdef`: the view's `SELECT`, deparsed.
+    pub definition: Box<str>,
+}
+
 /// Snapshot of the catalog tables that drive RLS evaluation.
 ///
 /// Independent typed maps share one `seize::Collector` so each getter is
@@ -72,7 +107,8 @@ pub struct PolicyRegistry {
     policies: ConcurrentMap<Oid, Arc<Vec<Policy>>>,
     flags: ConcurrentMap<Oid, RelationFlags>,
     roles: ConcurrentMap<Oid, RoleAttrs>,
-    view_underlying: ConcurrentMap<Oid, Arc<Vec<Oid>>>,
+    view_underlying: ConcurrentMap<Oid, Arc<ViewInfo>>,
+    functions: ConcurrentMap<Oid, Arc<FuncInfo>>,
     role_gucs: ConcurrentMap<Oid, Arc<HashMap<String, String>>>,
     relations_by_name: ConcurrentMap<RelationName, Oid>,
     roles_by_name: ConcurrentMap<String, Oid>,
@@ -106,6 +142,7 @@ impl PolicyRegistry {
             flags: new_table(),
             roles: new_table(),
             view_underlying: new_table(),
+            functions: new_table(),
             role_gucs: new_table(),
             relations_by_name: new_table(),
             roles_by_name: new_table(),
@@ -149,7 +186,7 @@ impl PolicyRegistry {
         self.policies.pin().get(&relid).map(Arc::clone)
     }
 
-    pub fn flags_for(&self, relid: Oid) -> Option<RelationFlags> {
+    pub fn flags_for_rel(&self, relid: Oid) -> Option<RelationFlags> {
         self.flags.pin().get(&relid).copied()
     }
 
@@ -157,8 +194,12 @@ impl PolicyRegistry {
         self.roles.pin().get(&roleid).copied()
     }
 
-    pub fn view_underlying(&self, view_oid: Oid) -> Option<Arc<Vec<Oid>>> {
+    pub fn view_underlying(&self, view_oid: Oid) -> Option<Arc<ViewInfo>> {
         self.view_underlying.pin().get(&view_oid).map(Arc::clone)
+    }
+
+    pub fn func_info(&self, func_oid: Oid) -> Option<Arc<FuncInfo>> {
+        self.functions.pin().get(&func_oid).map(Arc::clone)
     }
 
     /// Resolve a `(schema, table)` reference to an OID.
@@ -210,14 +251,18 @@ impl PolicyRegistry {
         self.flags.pin().insert(relid, flags);
     }
 
-    /// Drop every trace of a relation: its policies, flags, view dependencies,
-    /// and any name-index entry that resolves to it, so a dropped table cannot
-    /// leave stale `relrowsecurity` flags or a name mapping behind.
+    /// Drop a relation's policies, flags, and any name-index entry that resolves
+    /// to it, so a dropped table cannot leave stale `relrowsecurity` flags or a
+    /// name mapping behind. View dependencies are dropped by [`Self::remove_view_deps`].
     pub fn remove_relation(&self, relid: Oid) {
         self.policies.pin().remove(&relid);
         self.flags.pin().remove(&relid);
-        self.view_underlying.pin().remove(&relid);
         self.relations_by_name.pin().retain(|_, &oid| oid != relid);
+    }
+
+    /// Drop a view's dependency list, leaving the view unloaded so the analyzer refuses it.
+    pub fn remove_view_deps(&self, view_oid: Oid) {
+        self.view_underlying.pin().remove(&view_oid);
     }
 
     pub fn set_role(&self, roleid: Oid, attrs: RoleAttrs) {
@@ -256,10 +301,18 @@ impl PolicyRegistry {
             .unwrap_or(false)
     }
 
-    pub fn set_view_underlying(&self, view_oid: Oid, underlying: Vec<Oid>) {
+    pub fn set_view_underlying(&self, view_oid: Oid, view_info: ViewInfo) {
         self.view_underlying
             .pin()
-            .insert(view_oid, Arc::new(underlying));
+            .insert(view_oid, Arc::new(view_info));
+    }
+
+    pub fn set_func_info(&self, func_oid: Oid, info: FuncInfo) {
+        self.functions.pin().insert(func_oid, Arc::new(info));
+    }
+
+    pub fn remove_func_info(&self, func_oid: Oid) {
+        self.functions.pin().remove(&func_oid);
     }
 
     pub fn set_role_default_gucs(&self, roleid: Oid, gucs: HashMap<String, String>) {
@@ -315,7 +368,7 @@ mod tests {
         let policies = r.policies_for(100).expect("policies");
         assert_eq!(policies.len(), 1);
         assert_eq!(policies[0].name, "owner_policy");
-        assert!(r.flags_for(100).unwrap().relrowsecurity);
+        assert!(r.flags_for_rel(100).unwrap().relrowsecurity);
         assert!(!r.role_attrs(10).unwrap().rolbypassrls);
     }
 
@@ -324,12 +377,19 @@ mod tests {
         let r = PolicyRegistry::new();
         r.set_flags(100, RelationFlags::default());
         r.set_policies(100, vec![]);
-        r.set_view_underlying(100, vec![7]);
+        r.set_view_underlying(
+            100,
+            ViewInfo {
+                dependencies: Box::new([(OidKind::Rel, 7)]),
+                ..Default::default()
+            },
+        );
         r.set_relation_name("public", "widgets", 100);
 
         r.remove_relation(100);
+        r.remove_view_deps(100);
 
-        assert!(r.flags_for(100).is_none());
+        assert!(r.flags_for_rel(100).is_none());
         assert!(r.policies_for(100).is_none());
         assert!(r.view_underlying(100).is_none());
         assert!(r.relid_for(Some("public"), "widgets").is_none());

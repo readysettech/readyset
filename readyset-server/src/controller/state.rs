@@ -14,6 +14,7 @@
 
 use std::cell;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::future::Future;
 use std::net::SocketAddr;
 use std::ops::Deref;
 use std::path::Path;
@@ -23,7 +24,8 @@ use std::time::Instant;
 use common::{IndexPair, Tag};
 use dataflow::domain::replay_paths::ReplayPath;
 use dataflow::node::{self, Column};
-use dataflow::payload::{packets::Evict, Eviction};
+use dataflow::payload::packets::{Evict, RemoveEgressTx};
+use dataflow::payload::Eviction;
 use dataflow::prelude::{ChannelCoordinator, DomainIndex, DomainNodes, Graph, NodeIndex};
 use dataflow::{
     BaseTableState, DomainBuilder, DomainConfig, DomainRequest, DurabilityMode, NodeMap, Packet,
@@ -31,7 +33,7 @@ use dataflow::{
 };
 use failpoint_macros::set_failpoint;
 use futures::stream::{self, FuturesUnordered, StreamExt, TryStreamExt};
-use futures::{FutureExt, TryFutureExt, TryStream};
+use futures::{FutureExt, SinkExt, TryFutureExt, TryStream};
 use metrics::{counter, gauge, histogram};
 use petgraph::visit::{Bfs, IntoNodeReferences};
 use petgraph::Direction;
@@ -138,8 +140,8 @@ pub struct DfState {
 
     /// Current recipe
     pub(super) recipe: Recipe,
-    /// Latest replication position for the schema if from replica or binlog
-    schema_replication_offset: Option<ReplicationOffset>,
+    /// Latest replication position for the schema of each catalog if from replica or binlog
+    schema_replication_offsets: HashMap<Option<SqlIdentifier>, ReplicationOffset>,
     /// Schema generation number, incremented on every successful migration commit.
     /// Used to detect when cache creation attempts are using stale schema information.
     ///
@@ -174,7 +176,7 @@ impl DfState {
         persistence: PersistenceParameters,
         materializations: Materializations,
         recipe: Recipe,
-        schema_replication_offset: Option<ReplicationOffset>,
+        schema_replication_offsets: HashMap<Option<SqlIdentifier>, ReplicationOffset>,
         channel_coordinator: Arc<ChannelCoordinator>,
     ) -> Self {
         Self {
@@ -185,7 +187,7 @@ impl DfState {
             persistence,
             materializations,
             recipe,
-            schema_replication_offset,
+            schema_replication_offsets,
             schema_generation: SchemaGeneration::INITIAL,
             domains: Default::default(),
             domain_nodes: Default::default(),
@@ -196,8 +198,11 @@ impl DfState {
         }
     }
 
-    pub(super) fn schema_replication_offset(&self) -> &Option<ReplicationOffset> {
-        &self.schema_replication_offset
+    pub(super) fn schema_replication_offset(
+        &self,
+        catalog: Option<&SqlIdentifier>,
+    ) -> Option<&ReplicationOffset> {
+        self.schema_replication_offsets.get(&catalog.cloned())
     }
 
     fn reader_node_index(&self, query: &Relation) -> ReadySetResult<NodeIndex> {
@@ -314,6 +319,7 @@ impl DfState {
                     match query {
                         RecipeExpr::Cache {
                             name,
+                            catalog,
                             statement,
                             trx_cache_policy,
                             cache_type,
@@ -326,6 +332,7 @@ impl DfState {
                         {
                             Some(CacheExpr {
                                 name,
+                                catalog,
                                 statement,
                                 trx_cache_policy,
                                 cache_type,
@@ -370,7 +377,13 @@ impl DfState {
         // metric. since we know that the reader must be relatively close, a BFS search is the way
         // to go.
         let mut bfs = Bfs::new(&self.ingredients, node);
-        while let Some(child) = bfs.next(&self.ingredients) {
+        let below = std::iter::from_fn(|| bfs.next(&self.ingredients));
+        // Migration planning can reroute a reader onto copies of `node` and its ancestors. The
+        // reader is still for `node`, but it is not below `node`.
+        let rerouted = self
+            .ingredients
+            .externals(petgraph::EdgeDirection::Outgoing);
+        for child in below.chain(rerouted) {
             if self.ingredients[child].is_reader_for(node) && self.ingredients[child].name() == name
             {
                 // Check for any filter requirements we can satisfy when
@@ -585,6 +598,42 @@ impl DfState {
         }
     }
 
+    /// Starts a write barrier below the base node of each of `tables`. The returned future
+    /// borrows nothing from the dataflow state, and resolves once every domain downstream has
+    /// applied the updates the tables had sent out.
+    pub(super) fn write_barrier(
+        &self,
+        tables: &[Relation],
+    ) -> ReadySetResult<impl Future<Output = ReadySetResult<()>>> {
+        let mut nodes: HashMap<&WorkerIdentifier, Vec<_>> = HashMap::new();
+        for table in tables {
+            // A table dropped since it was written has nothing downstream left to wait for.
+            let Some(node) = (self.recipe.node_addr_for(table).ok())
+                .and_then(|ni| self.ingredients.node_weight(ni))
+                .filter(|node| node.is_base() && !node.is_dropped())
+            else {
+                continue;
+            };
+            let domain = node.domain();
+            let worker = (self.domains.get(&domain))
+                .and_then(|dh| dh.worker())
+                .ok_or_else(|| ReadySetError::DomainNotFound {
+                    domain_index: domain.index(),
+                })?;
+            (nodes.entry(worker).or_default()).push((domain, node.local_addr()));
+        }
+
+        let barriers = nodes
+            .into_iter()
+            .map(|(uri, nodes)| {
+                let worker = (self.workers.get(uri).cloned())
+                    .ok_or_else(|| ReadySetError::WorkerFailed { uri: uri.clone() })?;
+                Ok(async move { worker.write_barrier(nodes).await })
+            })
+            .collect::<ReadySetResult<Vec<_>>>()?;
+        Ok(futures::future::try_join_all(barriers).map_ok(|_| ()))
+    }
+
     /// Obtain a TableBuilder that can be used to construct a Table to perform writes and deletes
     /// from the given named base node.
     pub(super) fn table_builder(&self, name: &Relation) -> ReadySetResult<Option<TableBuilder>> {
@@ -596,6 +645,11 @@ impl DfState {
                 schema: name.schema.clone().map(Into::into),
             })?;
         self.table_builder_by_index(ni)
+    }
+
+    /// Return whether `name` is a base table.
+    pub(super) fn has_table(&self, name: &Relation) -> bool {
+        matches!(self.table_builder(name), Ok(Some(_)))
     }
 
     pub(super) fn table_builder_by_index(
@@ -782,7 +836,7 @@ impl DfState {
         let reader_ni = self.reader_node_index(cache)?;
         let reachable = reachable_from(&self.ingredients, reader_ni, Direction::Incoming);
 
-        // Perf: only RPC domains that contain reachable nodes
+        // Perf: only read the sizes of domains that contain reachable nodes
         let sizes = self
             .node_sizes_for(
                 self.domain_node_index_pairs
@@ -884,19 +938,20 @@ impl DfState {
     }
 
     /// Each base table has an offset up to which data has been persisted to disk, and this
-    /// method returns the minimum of those offsets. If no base tables have unpersisted data,
-    /// this method returns `PersistencePoint::Persisted`.
+    /// method returns the minimum of those offsets over the base tables in `catalog`. If none of
+    /// those tables have unpersisted data, this method returns `PersistencePoint::Persisted`.
     ///
     /// See [the documentation for PersistentState](::readyset_dataflow::state::persistent_state)
     /// for more information about replication offsets.
     pub(super) async fn min_persisted_replication_offset(
         &self,
+        catalog: Option<&SqlIdentifier>,
     ) -> ReadySetResult<PersistencePoint> {
         let domains = self.domains_with_base_tables().await?;
+        let catalog = catalog.cloned();
+        let request = DomainRequest::RequestMinPersistedReplicationOffset { catalog };
         let mut min_persisted_offsets = self.query_domains::<_, BaseTableState<PersistencePoint>>(
-            domains
-                .into_iter()
-                .map(|domain| (domain, DomainRequest::RequestMinPersistedReplicationOffset)),
+            domains.into_iter().map(|domain| (domain, request.clone())),
         );
 
         let mut cur_min = PersistencePoint::Persisted;
@@ -925,13 +980,17 @@ impl DfState {
         Ok(cur_min)
     }
 
-    /// Returns a struct containing the set of all replication offsets within the system, including
-    /// the replication offset for the schema stored in the controller and the replication offsets
-    /// of all base tables
+    /// Returns a struct containing the replication offset for the schema stored in the controller
+    /// and the replication offsets of the base tables in `catalog`
+    ///
+    /// This waits for the domains, so the offsets include the writes that the domains are applying.
     ///
     /// See [the documentation for PersistentState](::readyset_dataflow::state::persistent_state)
     /// for more information about replication offsets.
-    pub(super) async fn replication_offsets(&self) -> ReadySetResult<ReplicationOffsets> {
+    pub(super) async fn replication_offsets(
+        &self,
+        catalog: Option<&SqlIdentifier>,
+    ) -> ReadySetResult<ReplicationOffsets> {
         let domains = self.domains_with_base_tables().await?;
         self.query_domains::<_, NodeMap<BaseTableState<Option<ReplicationOffset>>>>(
             domains
@@ -939,36 +998,74 @@ impl DfState {
                 .map(|domain| (domain, DomainRequest::RequestReplicationOffsets)),
         )
         .try_fold(
-            ReplicationOffsets::with_schema_offset(self.schema_replication_offset.clone()),
+            ReplicationOffsets::with_schema_offset(
+                self.schema_replication_offset(catalog).cloned(),
+            ),
             |mut acc, (domain, domain_offs)| async move {
-                for (lni, offset) in domain_offs {
-                    let ni = self.domain_nodes[&domain].get(lni).ok_or_else(|| {
-                        internal_err!("Domain {} returned nonexistent local node {}", domain, lni)
-                    })?;
-
-                    if !self.ingredients[*ni].is_base() {
-                        continue;
-                    }
-
-                    let table_name = self.ingredients[*ni].name();
-                    match offset {
-                        BaseTableState::Initialized(offset) => {
-                            acc.tables.insert(table_name.clone(), offset);
-                        }
-                        BaseTableState::Pending => {
-                            internal!(
-                                "Table {} does not have a replication offset because it is \
-                                 not ready yet. The caller should wait for all tables to \
-                                 be ready before requesting replication offsets",
-                                table_name.display_unquoted()
-                            );
-                        }
-                    }
-                }
+                self.add_replication_offsets(&mut acc, catalog, domain, domain_offs)?;
                 Ok(acc)
             },
         )
         .await
+    }
+
+    /// Like [`Self::replication_offsets`], but return the offsets that the domains last published.
+    /// This doesn't wait for the domains, so a write that a domain is applying is not included.
+    pub(super) async fn published_replication_offsets(
+        &self,
+        catalog: Option<&SqlIdentifier>,
+    ) -> ReadySetResult<ReplicationOffsets> {
+        let mut offsets = ReplicationOffsets::with_schema_offset(
+            self.schema_replication_offset(catalog).cloned(),
+        );
+        for domain in self.domains_with_base_tables().await? {
+            let published = self.channel_coordinator.published_state(&domain).ok_or(
+                ReadySetError::DomainNotFound {
+                    domain_index: domain.index(),
+                },
+            )?;
+            let domain_offs = published.replication_offsets();
+            self.add_replication_offsets(&mut offsets, catalog, domain, domain_offs)?;
+        }
+        Ok(offsets)
+    }
+
+    /// Add the offsets of the base tables of `domain` that are in `catalog` to `offsets`.
+    fn add_replication_offsets(
+        &self,
+        offsets: &mut ReplicationOffsets,
+        catalog: Option<&SqlIdentifier>,
+        domain: DomainIndex,
+        domain_offs: NodeMap<BaseTableState<Option<ReplicationOffset>>>,
+    ) -> ReadySetResult<()> {
+        for (lni, offset) in domain_offs {
+            let ni = self.domain_nodes[&domain].get(lni).ok_or_else(|| {
+                internal_err!("Domain {} returned nonexistent local node {}", domain, lni)
+            })?;
+
+            if !self.ingredients[*ni].is_base() {
+                continue;
+            }
+
+            let table_name = self.ingredients[*ni].name();
+            if table_name.catalog.as_ref() != catalog {
+                continue;
+            }
+            match offset {
+                BaseTableState::Initialized(offset) => {
+                    offsets.tables.insert(table_name.clone(), offset);
+                }
+                BaseTableState::Pending => {
+                    internal!(
+                        "Table {} does not have a replication offset because it is \
+                         not ready yet. The caller should wait for all tables to \
+                         be ready before requesting replication offsets",
+                        table_name.display_unquoted()
+                    );
+                }
+            }
+        }
+        Ok(())
     }
 
     pub(super) fn known_domains(&self) -> HashSet<DomainIndex> {
@@ -1066,48 +1163,22 @@ impl DfState {
         self.node_sizes_for(self.domains.keys().copied()).await
     }
 
-    /// Like [`Self::node_sizes`], but only queries the given domains.
+    /// Like [`Self::node_sizes`], but only for `domains`. Omit domains that are down.
     async fn node_sizes_for(
         &self,
         domains: impl Iterator<Item = DomainIndex>,
     ) -> ReadySetResult<HashMap<NodeIndex, NodeSize>> {
-        // Copying the keys into a vec here is a workaround for a higher order
-        // lifetime compile error in `external_request` that occurs if we simply
-        // use keys().map() to pass into query_domains directly.
-        let counts_per_domain: Vec<(DomainIndex, Option<Vec<(NodeIndex, NodeSize)>>)> = {
-            let requests = domains
-                .map(|di| (di, DomainRequest::RequestNodeSizes))
-                .collect::<Vec<_>>();
-
-            stream::iter(requests)
-                .map(move |(domain, request)| {
-                    let handle = self.domains.get(&domain).ok_or_else(|| {
-                        internal_err!(
-                            "Domain {domain:?} is not yet available \
-                                 — the server may still be recovering"
-                        )
-                    });
-                    async move {
-                        let r = handle?
-                            .try_send::<Vec<(NodeIndex, NodeSize)>>(request, &self.workers)
-                            .await?;
-                        Ok::<_, ReadySetError>((domain, r))
-                    }
-                })
-                .buffer_unordered(CONCURRENT_REQUESTS)
-        }
-        .try_collect()
-        .await?;
-
-        let mut res = HashMap::new();
-        for (_domain, counts) in counts_per_domain {
-            for (node_index, count) in counts.into_iter().flatten() {
-                res.entry(node_index)
-                    .and_modify(|s| *s += count)
-                    .or_insert(count);
-            }
-        }
-        Ok(res)
+        let published_states: Vec<_> = domains
+            .filter_map(|domain| self.channel_coordinator.published_state(&domain))
+            .collect();
+        tokio::task::spawn_blocking(move || {
+            published_states
+                .iter()
+                .flat_map(|state| state.node_sizes())
+                .collect()
+        })
+        .await
+        .map_err(|e| internal_err!("Failed to read node sizes: {e}"))
     }
 
     // ** Modify operations **
@@ -1269,8 +1340,19 @@ impl DfState {
         Ok(())
     }
 
-    pub(super) fn set_schema_replication_offset(&mut self, offset: Option<ReplicationOffset>) {
-        self.schema_replication_offset = offset;
+    pub(super) fn set_schema_replication_offset(
+        &mut self,
+        catalog: Option<SqlIdentifier>,
+        offset: Option<ReplicationOffset>,
+    ) {
+        match offset {
+            Some(offset) => self.schema_replication_offsets.insert(catalog, offset),
+            None => self.schema_replication_offsets.remove(&catalog),
+        };
+    }
+
+    pub(super) fn clear_schema_replication_offsets(&mut self) {
+        self.schema_replication_offsets.clear();
     }
 
     pub(super) async fn flush_partial(&mut self) -> ReadySetResult<u64> {
@@ -1407,6 +1489,46 @@ impl DfState {
         Ok(res)
     }
 
+    /// *Test only API*
+    /// Evicts `key` from the partial index of `node` and propagates the eviction downstream, as
+    /// memory pressure can. Returns whether the eviction freed anything.
+    pub(super) async fn evict_key(
+        &self,
+        node: NodeIndex,
+        key: Vec<DfValue>,
+    ) -> ReadySetResult<bool> {
+        let bad_request =
+            |reason| ReadySetError::BadRequest(format!("node {}: {reason}", node.index()));
+        let tag = {
+            let mut paths = self
+                .materializations
+                .paths
+                .get(&node)
+                .filter(|_| self.materializations.is_partial(node))
+                .into_iter()
+                .flat_map(|p| p.iter());
+            let Some((tag, (index, _))) = paths.next() else {
+                return Err(bad_request("no partial index"));
+            };
+            if paths.any(|(_, (other, _))| other != index) {
+                return Err(bad_request("more than one partial index"));
+            }
+            if key.len() != index.columns.len() {
+                return Err(bad_request("the key does not fit the partial index"));
+            }
+            u32::from(*tag)
+        };
+        let domain_idx = self
+            .domain_for_node(&node)
+            .ok_or_else(|| internal_err!("Cannot find the Domain for node {:?}", node))?;
+        let eviction = SingleKeyEviction {
+            domain_idx,
+            tag,
+            key,
+        };
+        Ok(self.evict_single(Some(eviction)).await?.is_some())
+    }
+
     /// Iterate over all nodes stored in `self::domain_nodes` to find the [`Domain`] that owns the
     /// given `node`.
     ///
@@ -1489,9 +1611,9 @@ impl DfState {
         // Drop recipes from the replicator that we have already processed.
         if let (Some(new), Some(current)) = (
             &recipe_spec.replication_offset,
-            &self.schema_replication_offset,
+            self.schema_replication_offset(recipe_spec.catalog.as_ref()),
         ) {
-            if current >= new {
+            if current >= new.as_ref() {
                 // no-op
                 return Ok(());
             }
@@ -1532,7 +1654,11 @@ impl DfState {
             Ok(x) => {
                 if let Some(offset) = &recipe_spec.replication_offset {
                     debug!(%offset, "Updating schema replication offset");
-                    offset.try_max_into(&mut self.schema_replication_offset)?
+                    let mut current = self
+                        .schema_replication_offset(recipe_spec.catalog.as_ref())
+                        .cloned();
+                    offset.try_max_into(&mut current)?;
+                    self.set_schema_replication_offset(recipe_spec.catalog, current);
                 }
                 if !dry_run && should_increment_schema_generation {
                     self.schema_generation = self.schema_generation.next();
@@ -1591,6 +1717,28 @@ impl DfState {
         .await
     }
 
+    /// Drop the caches, views, tables and custom types in `catalog`, and its schema replication
+    /// offset. Record the status of the dropped relations in `table_statuses`.
+    pub(super) async fn remove_catalog(
+        &mut self,
+        catalog: &SqlIdentifier,
+        table_statuses: &mut HashMap<Relation, TableStatus>,
+    ) -> ReadySetResult<()> {
+        let relations = self.recipe.relations_in_catalog(catalog);
+        if !relations.is_empty() {
+            let changes = relations.into_iter().map(|name| Change::Drop {
+                name,
+                if_exists: true,
+            });
+            let changes = changes.collect::<Vec<_>>();
+            let changelist = ChangeList::from_changes(changes, Dialect::DEFAULT_POSTGRESQL);
+            self.extend_recipe(changelist.into(), false, Some(table_statuses))
+                .await?;
+        }
+        self.set_schema_replication_offset(Some(catalog.clone()), None);
+        Ok(())
+    }
+
     /// Reset the dataflow state to empty, removing all base tables, caches, views, and domain
     /// state. Preserves configuration (dialect, sql/mir config, persistence, etc.).
     ///
@@ -1628,7 +1776,7 @@ impl DfState {
             self.persistence.clone(),
             materializations,
             recipe,
-            None,
+            Default::default(),
             channel_coordinator,
         );
 
@@ -1822,6 +1970,38 @@ impl DfState {
             .collect()
     }
 
+    /// Tell the live domains that feed `orphaned` to stop sending to them. Otherwise, the live
+    /// domains copy every write for a dead domain, and write barriers that reach it time out.
+    ///
+    /// Send a packet and not a request, because a request waits until the domain is idle. Barriers
+    /// use the same queue, so later barriers see the change.
+    async fn disconnect_orphaned_domains(&self, orphaned: &HashSet<DomainIndex>) {
+        for nodes in orphaned.iter().filter_map(|di| self.domain_nodes.get(di)) {
+            for (_, &ingress_node) in nodes {
+                for sender in self
+                    .ingredients
+                    .neighbors_directed(ingress_node, petgraph::Direction::Incoming)
+                {
+                    let egress = &self.ingredients[sender];
+                    if !egress.is_egress() || orphaned.contains(&egress.domain()) {
+                        continue;
+                    }
+                    let packet = Packet::RemoveEgressTx(RemoveEgressTx {
+                        egress_node: egress.local_addr(),
+                        ingress_node,
+                    });
+                    let sent = match self.channel_coordinator.connect_to(&egress.domain()) {
+                        Ok(mut tx) => tx.send(packet).await.map_err(Into::into),
+                        Err(error) => Err(error),
+                    };
+                    if let Err(error) = sent {
+                        warn!(%error, domain = %egress.domain(), "Failed to disconnect domain");
+                    }
+                }
+            }
+        }
+    }
+
     /// Kill the runtime threads of any orphaned domains and purge their bookkeeping from the
     /// controller (`self.domains`, `self.domain_nodes`, `self.domain_node_index_pairs`,
     /// [`ChannelCoordinator`], and [`Materializations`] entries) and flag any non-dropped
@@ -1848,6 +2028,13 @@ impl DfState {
             .filter_map(|di| self.domains.get(di))
             .flat_map(|dh| dh.assignments().map(|(addr, _)| addr))
             .collect();
+
+        self.disconnect_orphaned_domains(&orphaned).await;
+
+        // A domain that has no address returns its barrier credits when it shuts down.
+        for &addr in &domains_to_evict {
+            self.channel_coordinator.remove_addr(addr);
+        }
 
         if let Err(e) = self.kill_domains(orphaned.iter().copied()).await {
             warn!(
@@ -1897,6 +2084,7 @@ impl DfState {
                 }
             }
             self.materializations.paths.remove(ni);
+            self.materializations.replay_constants.remove(ni);
             self.materializations.redundant_partial.remove(ni);
         }
         // `redundant_partial` maps partial-parent → full-duplicate; if either side is gone,
@@ -1958,7 +2146,7 @@ impl DfState {
         let mut new = HashSet::new();
         {
             for (domain, nodes) in domain_nodes {
-                let worker = schedule_domain(self, &None, domain, &nodes[..])?;
+                let worker = schedule_domain(self, &None, domain)?;
 
                 let already_placed = self.domains.get(&domain).is_some_and(|dh| dh.is_placed());
                 if !already_placed && worker.is_none() {
@@ -1973,8 +2161,24 @@ impl DfState {
 
         routing::connect(&self.ingredients, &mut dmp, &new)?;
 
-        self.materializations
-            .extend(&mut self.ingredients, &new, &dmp)?;
+        if let Some(edge) = self
+            .materializations
+            .extend(&mut self.ingredients, &new, &dmp)?
+        {
+            antithesis_sdk::assert_unreachable!(
+                "recovery got a rejected materialization plan",
+                &serde_json::json!({
+                    "parent": edge.parent.index(),
+                    "child": edge.child.index(),
+                })
+            );
+            internal!(
+                "recovery got a materialization plan that needs a reroute of the edge from node \
+                 {} to node {}",
+                edge.parent.index(),
+                edge.child.index()
+            );
+        }
 
         self.materializations
             .commit(&mut self.ingredients, &new, &mut dmp)?;
@@ -2103,9 +2307,13 @@ impl DfStateHandle {
         writer: DfStateWriter<'_>,
         authority: &Arc<Authority>,
     ) -> ReadySetResult<()> {
-        let previous_generation = {
+        let (previous_generation, had_catalog_offsets) = {
             let guard = self.reader.read().await;
-            guard.state.schema_generation()
+            let mut catalogs = guard.state.schema_replication_offsets.keys();
+            (
+                guard.state.schema_generation(),
+                catalogs.any(Option::is_some),
+            )
         };
         let new_state = &writer.state;
 
@@ -2157,12 +2365,25 @@ impl DfStateHandle {
         }
 
         if schema_persisted {
-            if let Some(offset) = new_state.schema_replication_offset() {
+            if let Some(offset) = new_state.schema_replication_offset(None) {
                 if let Err(error) = authority
                     .overwrite_schema_replication_offset(offset.clone())
                     .await
                 {
                     error!(%error, "Failed to persist schema replication offset");
+                }
+            }
+            let catalog_offsets: HashMap<_, _> = new_state
+                .schema_replication_offsets
+                .iter()
+                .filter_map(|(catalog, offset)| Some((catalog.clone()?, offset.clone())))
+                .collect();
+            if !catalog_offsets.is_empty() || had_catalog_offsets {
+                if let Err(error) = authority
+                    .overwrite_catalog_schema_replication_offsets(catalog_offsets)
+                    .await
+                {
+                    error!(%error, "Failed to persist catalog schema replication offsets");
                 }
             }
         } else {

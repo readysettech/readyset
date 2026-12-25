@@ -230,6 +230,15 @@ where
         self.shared.inner.write().await.retain(|_, v| v != val);
     }
 
+    /// Remove the entry associated with the given value from the local version of this cache.
+    /// O(size).
+    pub fn remove_local_val<U>(&mut self, val: &U)
+    where
+        V: PartialEq<U>,
+    {
+        self.local.retain(|_, v| v != val);
+    }
+
     /// Completely clear the shared and local versions of this cache
     pub async fn clear(&mut self) {
         self.local.clear();

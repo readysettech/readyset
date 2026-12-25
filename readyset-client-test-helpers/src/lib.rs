@@ -13,7 +13,6 @@ use std::time::{Duration, SystemTime};
 
 use async_trait::async_trait;
 use crossbeam_skiplist::SkipSet;
-use database_utils::tls::ServerCertVerification;
 use database_utils::{
     DatabaseConnection, QueryableConnection, ReplicationServerId, SharedUpstreamRegistry,
     UpstreamHealthMonitor, UpstreamServers,
@@ -29,14 +28,14 @@ use readyset_adapter::cache_grants_vrel::AclCacheGrants;
 use readyset_adapter::query_status_cache::{
     InlineLiteralRecovery, MigrationStyle, QscSchemaChangeAdapter, QueryStatusCache,
 };
-use readyset_adapter::rls_coordinator::RlsCoordinator;
+use readyset_adapter::rls_coordinator::{RlsCatalog, RlsCatalogs};
 use readyset_adapter::shallow_refresh_pool::ShallowRefreshPool;
 use readyset_adapter::{
     recreate_inline_literal_caches, recreate_shallow_caches, Backend, ConnectionInfo, QueryHandler,
     ReadySetStatusReporter, UpstreamConfig, UpstreamDatabase, ViewsSynchronizer,
 };
 use readyset_client::consensus::{
-    Authority, AuthorityControl, LocalAuthorityStore, UpstreamServerStore,
+    Authority, AuthorityControl, CacheDDLRequest, LocalAuthorityStore, UpstreamServerStore,
 };
 use readyset_client::status::CurrentStatus;
 use readyset_client_metrics::QueryLogMode;
@@ -50,7 +49,7 @@ use readyset_query_logger::QueryLogger;
 use readyset_schema::ReadysetSchema;
 use readyset_server::{Builder, DurabilityMode, Handle, LocalAuthority, ReadySetHandle};
 use readyset_shallow::CacheManager;
-use readyset_sql::ast::Relation;
+use readyset_sql::ast::{Relation, SqlIdentifier};
 use readyset_sql_parsing::ParsingPreset;
 use readyset_sql_passes::adapter_rewrites;
 use readyset_util::redacted::RedactedString;
@@ -203,6 +202,7 @@ pub trait Adapter: Send {
             UpstreamConfig::from_url(addr).expect("valid upstream URL"),
             None,
             None,
+            None,
             false,
         )
         .await
@@ -270,9 +270,11 @@ pub struct TestBuilder {
     straddled_joins: bool,
     parsing_preset: ParsingPreset,
     replication_tables: Option<String>,
+    replication_catalogs: Vec<String>,
     require_gtid: bool,
     replication_lag_interval: Option<u16>,
     replication_heartbeat: bool,
+    group_commit_wait: Option<Duration>,
     auth_plugin: AuthPlugin,
     upstream_only_db: Option<String>,
     rls: bool,
@@ -314,9 +316,11 @@ impl TestBuilder {
             straddled_joins: false,
             parsing_preset: ParsingPreset::for_tests(),
             replication_tables: None,
+            replication_catalogs: Vec::new(),
             require_gtid: false,
             replication_lag_interval: None,
             replication_heartbeat: false,
+            group_commit_wait: None,
             auth_plugin: AuthPlugin::default(),
             upstream_only_db: None,
             rls: false,
@@ -418,6 +422,13 @@ impl TestBuilder {
         self
     }
 
+    /// Configure the adapter to proxy to an upstream URL that doesn't have a database, without
+    /// the server replicating from it.
+    pub fn fallback_without_database(self) -> Self {
+        self.recreate_database(false)
+            .fallback_without_replication("")
+    }
+
     pub fn unsupported_set_mode(mut self, mode: UnsupportedSetMode) -> Self {
         self.backend_builder = self.backend_builder.unsupported_set_mode(mode);
         self
@@ -510,6 +521,12 @@ impl TestBuilder {
         self
     }
 
+    /// Replicate `catalogs` in addition to the URL's catalog.
+    pub fn replication_catalogs(mut self, catalogs: Vec<String>) -> Self {
+        self.replication_catalogs = catalogs;
+        self
+    }
+
     pub fn require_gtid(mut self, require: bool) -> Self {
         self.require_gtid = require;
         self
@@ -522,6 +539,12 @@ impl TestBuilder {
 
     pub fn replication_heartbeat(mut self, heartbeat: bool) -> Self {
         self.replication_heartbeat = heartbeat;
+        self
+    }
+
+    /// Set how long the replicator waits for more commits to apply in one batch.
+    pub fn group_commit_wait(mut self, wait: Duration) -> Self {
+        self.group_commit_wait = Some(wait);
         self
     }
 
@@ -595,6 +618,7 @@ impl TestBuilder {
                 A::DIALECT,
                 vec![],
                 SchemaCatalogHandle::new(),
+                None,
             );
             while let Some(event) = query_log_rx.recv().await {
                 logger.handle_event(&event).await;
@@ -642,6 +666,15 @@ impl TestBuilder {
             }
         }
 
+        let expr_dialect = match &cdc_url_and_db_name {
+            Some((url, _)) => A::make_upstream(url.clone())
+                .await
+                .map_or(A::EXPR_DIALECT, |upstream| {
+                    A::EXPR_DIALECT.with_version(&upstream.version())
+                }),
+            None => A::EXPR_DIALECT,
+        };
+
         let authority = self.authority.unwrap_or_else(|| {
             Arc::new(Authority::from(LocalAuthority::new_with_store(Arc::new(
                 LocalAuthorityStore::new(),
@@ -660,7 +693,7 @@ impl TestBuilder {
         builder.set_pagination(false);
         builder.set_mixed_comparisons(self.mixed_comparisons);
         builder.set_parsing_preset(self.parsing_preset);
-        builder.set_dialect(A::DIALECT);
+        builder.set_dialect(expr_dialect);
         builder.set_upquery_timeout(self.upquery_timeout);
         if let Some(external_addr) = self.external_addr {
             builder.set_external_addr(external_addr);
@@ -688,11 +721,15 @@ impl TestBuilder {
         }
 
         builder.set_replication_tables(self.replication_tables);
+        builder.set_replication_catalogs(self.replication_catalogs);
         builder.set_require_gtid(self.require_gtid);
         if let Some(interval) = self.replication_lag_interval {
             builder.set_replication_lag_interval(interval);
         }
         builder.set_replication_heartbeat(self.replication_heartbeat);
+        if let Some(wait) = self.group_commit_wait {
+            builder.set_group_commit_wait(wait);
+        }
 
         let (mut handle, shutdown_tx) = builder.start(authority.clone()).await.unwrap();
         if self.wait_for_backend {
@@ -706,6 +743,19 @@ impl TestBuilder {
         });
 
         let rewrite_params = handle.adapter_rewrite_params().await.unwrap();
+        let url_database: Option<SqlIdentifier> = cdc_url_and_db_name
+            .as_ref()
+            .map(|(url, _)| url)
+            .or(upstream_only_url.as_ref())
+            .and_then(|url| UpstreamConfig::from_url(url).ok())
+            .and_then(|config| {
+                Some(
+                    config
+                        .preferred_upstream_url()?
+                        .connection_db_name()?
+                        .into(),
+                )
+            });
         let (schema_catalog_synchronizer, schema_catalog) =
             SchemaCatalogSynchronizer::new(handle.clone());
         let schema_catalog_synchronizer =
@@ -715,6 +765,7 @@ impl TestBuilder {
                         schema_catalog: schema_catalog.clone(),
                         parsing_preset: self.parsing_preset,
                         rewrite_params,
+                        url_database: url_database.clone(),
                     },
                 ),
             ));
@@ -766,36 +817,25 @@ impl TestBuilder {
         }
         let shallow = Arc::new(shallow);
 
-        // Replay any persisted shallow caches, mirroring the production adapter startup.
-        let shallow_ddl = authority
-            .shallow_cache_ddl_requests()
+        // Replay any persisted caches that keep their literals inline with the current upstream
+        // version, mirroring the production adapter startup.
+        let cache_ddl = authority
+            .cache_ddl_requests()
             .await
-            .unwrap_or_default();
-        recreate_shallow_caches(
-            shallow.clone(),
-            query_status_cache,
-            shallow_ddl,
-            self.parsing_preset,
-            rewrite_params,
-            self.backend_builder.get_default_ttl_ms(),
-            self.backend_builder.get_default_coalesce_ms(),
-            self.backend_builder.get_cache_mode(),
-            // A freshly-started test authority has no persisted shallow DDL, so this
-            // replay is a no-op; no RLS registry or coordinator is needed here.
-            None,
-            None,
-        )
-        .await
-        .unwrap();
-
-        // Same for the caches that keep their literals inline.
-        let cache_ddl = authority.cache_ddl_requests().await.unwrap_or_default();
+            .unwrap_or_default()
+            .into_iter()
+            .map(|req| CacheDDLRequest {
+                dialect: expr_dialect,
+                ..req
+            })
+            .collect();
         recreate_inline_literal_caches(
             query_status_cache,
             schema_catalog.clone(),
             cache_ddl,
             self.parsing_preset,
             rewrite_params,
+            url_database,
         )
         .await
         .unwrap();
@@ -830,58 +870,65 @@ impl TestBuilder {
         };
         let schema_catalog_clone = schema_catalog.clone();
 
-        // Bootstrap the RLS registry + coordinator from the upstream when
-        // requested, mirroring the adapter binary. `bootstrap_from_url`
-        // synchronously loads the catalog snapshot, so the registry is seeded
-        // (and `CREATE CACHE` will see policies) before any connection is
-        // served. No-op for non-Postgres upstreams (returns `Ok(None)`).
+        // Load the RLS catalog from the upstream when requested, mirroring the adapter binary.
+        // Loading synchronously reads the catalog snapshot, so the registry is seeded (and
+        // `CREATE CACHE` will see policies) before any connection is served. No-op for
+        // non-Postgres upstreams.
         //
-        // The returned `BootstrapHandle` owns the poller's shutdown sender;
-        // dropping it closes the channel and stops the poller, so it is held
-        // alive for the adapter's lifetime (moved into the server task below) to
-        // keep catalog polling running.
-        let (rls_registry, rls_coordinator, rls_bootstrap_handle) = if self.rls {
-            match cdc_url.as_deref() {
-                Some(url) => {
-                    let sink = Arc::new(readyset_rls::DeferredSink::new());
-                    let rls_config = match self.rls_poll_interval {
-                        Some(interval) => {
-                            readyset_rls::RlsConfig::default().with_poll_interval(interval)
-                        }
-                        None => readyset_rls::RlsConfig::default(),
-                    };
-                    let verification = ServerCertVerification::from(&cdc_upstream_config)
-                        .await
-                        .expect("RLS bootstrap TLS config");
-                    match readyset_rls::bootstrap_from_url(
-                        url,
-                        verification,
-                        rls_config,
-                        Some(Arc::clone(&sink) as Arc<dyn readyset_rls::InvalidationSink>),
-                    )
-                    .await
-                    {
-                        Ok(Some(handle)) => {
-                            let registry = Arc::clone(&handle.registry);
-                            let coordinator = Arc::new(RlsCoordinator::new(
-                                Arc::clone(&registry),
-                                Arc::clone(&shallow),
-                                query_status_cache,
-                            ));
-                            sink.set(
-                                Arc::clone(&coordinator) as Arc<dyn readyset_rls::InvalidationSink>
-                            );
-                            (Some(registry), Some(coordinator), Some(handle))
-                        }
-                        Ok(None) => (None, None, None),
-                        Err(e) => panic!("RLS bootstrap failed in test harness: {e}"),
+        // The catalog owns the poller's shutdown sender; dropping it stops the poller, so it is
+        // held alive for the adapter's lifetime (moved into the server task below) to keep
+        // catalog polling running.
+        let rls_catalogs = match cdc_url.as_deref() {
+            Some(url) if self.rls => {
+                let rls_config = match self.rls_poll_interval {
+                    Some(interval) => {
+                        readyset_rls::RlsConfig::default().with_poll_interval(interval)
                     }
-                }
-                None => (None, None, None),
+                    None => readyset_rls::RlsConfig::default(),
+                };
+                let verification = cdc_upstream_config
+                    .server_cert_verification()
+                    .await
+                    .expect("RLS bootstrap TLS config");
+                RlsCatalog::load(
+                    url,
+                    None,
+                    verification,
+                    rls_config,
+                    Arc::clone(&shallow),
+                    query_status_cache,
+                )
+                .await
+                .unwrap_or_else(|e| panic!("RLS bootstrap failed in test harness: {e}"))
+                .map(|catalog| {
+                    Arc::new(RlsCatalogs::new(
+                        catalog,
+                        Arc::clone(&shared_upstream_config),
+                        rls_config,
+                    ))
+                })
             }
-        } else {
-            (None, None, None)
+            _ => None,
         };
+
+        // Replay any persisted shallow caches, mirroring the production adapter startup.
+        let shallow_ddl = authority
+            .shallow_cache_ddl_requests()
+            .await
+            .unwrap_or_default();
+        recreate_shallow_caches(
+            shallow.clone(),
+            query_status_cache,
+            shallow_ddl,
+            self.parsing_preset,
+            rewrite_params,
+            self.backend_builder.get_default_ttl_ms(),
+            self.backend_builder.get_default_coalesce_ms(),
+            self.backend_builder.get_cache_mode(),
+            rls_catalogs.clone(),
+        )
+        .await
+        .unwrap();
 
         let shallow_for_schema = Arc::clone(&shallow);
 
@@ -972,10 +1019,10 @@ impl TestBuilder {
         }
 
         tokio::spawn(async move {
-            // Keep the RLS bootstrap handle alive for the server's lifetime: it
-            // owns the poller's shutdown sender, so dropping it would stop catalog
-            // polling. It is released (poller stops) when this task ends.
-            let _rls_bootstrap_handle = rls_bootstrap_handle;
+            // Keep the RLS catalogs alive for the server's lifetime: they
+            // own the pollers' shutdown senders, so dropping them would stop catalog
+            // polling. They are released (pollers stop) when this task ends.
+            let _rls_catalogs = rls_catalogs.clone();
             let controller = ReadySetHandle::new(authority.clone()).await;
             let readyset_schema = ReadysetSchema::init(
                 "readyset",
@@ -1001,10 +1048,6 @@ impl TestBuilder {
                 loop {
                     let (s, _) = listener.accept().await.unwrap();
                     let backend_builder = self.backend_builder.clone();
-                    let backend_builder = match &rls_registry {
-                        Some(registry) => backend_builder.policy_registry(Arc::clone(registry)),
-                        None => backend_builder,
-                    };
                     let auto_increments = auto_increments.clone();
 
                     let upstream_url = match shared_upstream_config
@@ -1071,7 +1114,7 @@ impl TestBuilder {
                         auto_increments,
                         view_name_cache.new_local(),
                         view_cache.new_local(),
-                        A::EXPR_DIALECT,
+                        expr_dialect,
                         A::DIALECT,
                         sys_props.search_path,
                         adapter_rewrite_params,
@@ -1117,7 +1160,7 @@ impl TestBuilder {
                             status_reporter,
                             adapter_start_time,
                             shallow.clone(),
-                            rls_coordinator.clone(),
+                            rls_catalogs.clone(),
                             shallow_refresh_pool.clone(),
                         )
                         .await;
@@ -1144,7 +1187,10 @@ impl TestBuilder {
 
         (
             A::connection_opts_with_port(
-                cdc_url_and_db_name.as_ref().map(|(_, db)| db.as_str()),
+                cdc_url_and_db_name
+                    .as_ref()
+                    .map(|(_, db)| db.as_str())
+                    .or(upstream_only_db.as_deref()),
                 addr.port(),
             ),
             handle,
@@ -1178,6 +1224,11 @@ where
 
     pub fn subscribe(&self) -> ShutdownReceiver {
         self.shutdown_tx.subscribe()
+    }
+
+    /// The builder that a restart uses.
+    pub fn builder_mut(&mut self) -> &mut TestBuilder {
+        &mut self.builder
     }
 
     /// Restart using the same storage directory to simulate a restart with recovery.
@@ -1292,7 +1343,7 @@ pub async fn explain_last_statement(conn: &mut DatabaseConnection) -> QueryInfo 
         .get_single_row()
         .unwrap();
 
-    let destination = QueryDestination::try_from(row.get(0).unwrap().as_str()).unwrap();
+    let destination = row.get(0).unwrap().parse::<QueryDestination>().unwrap();
 
     QueryInfo {
         destination,

@@ -85,7 +85,7 @@ fn main() -> anyhow::Result<()> {
                 default_addresses: vec![SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 3307)],
                 connection_handler: MySqlHandler {
                     enable_statement_logging: options.tracing.statement_logging,
-                    tls_acceptor: options.tls_acceptor()?,
+                    tls_acceptor: options.tls_acceptor(&[])?,
                     tls_mode: options.tls_mode,
                     auth_cache: AuthCache::new(),
                     mysql_authentication_method: options.mysql_options.mysql_authentication_method,
@@ -106,7 +106,7 @@ fn main() -> anyhow::Result<()> {
             connection_handler: PsqlHandler::new(readyset::psql::Config {
                 options: options.psql_options.clone(),
                 enable_statement_logging: options.tracing.statement_logging,
-                tls_acceptor: options.tls_acceptor()?,
+                tls_acceptor: options.tls_acceptor(&[psql_srv::ALPN_PROTOCOL])?,
                 tls_mode: options.tls_mode,
                 connect_timeout: Duration::from_millis(options.client_connect_timeout_ms),
             })?,

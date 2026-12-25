@@ -14,17 +14,19 @@ use readyset_adapter::BackendBuilder;
 use readyset_client::status::CurrentStatus;
 use readyset_client_metrics::QueryDestination;
 use readyset_client_test_helpers::mysql_helpers::{last_query_info, MySQLAdapter};
+use readyset_client_test_helpers::TestShutdownSender;
 use readyset_client_test_helpers::{sleep, TestBuilder};
 use readyset_errors::ReadySetError;
 use readyset_server::Handle;
 use readyset_telemetry_reporter::{TelemetryEvent, TelemetryInitializer, TelemetryReporter};
-use readyset_client_test_helpers::TestShutdownSender;
 use readyset_util::{eventually, retry_with_exponential_backoff};
 use regex::Regex;
 use test_utils::skip_flaky_finder;
 use test_utils::{tags, upstream};
 
-async fn setup_with_mysql_flags<F>(set: F) -> (mysql_async::Opts, Handle, TestShutdownSender<MySQLAdapter>)
+async fn setup_with_mysql_flags<F>(
+    set: F,
+) -> (mysql_async::Opts, Handle, TestShutdownSender<MySQLAdapter>)
 where
     F: Fn(TestBuilder) -> TestBuilder,
 {
@@ -53,7 +55,12 @@ async fn setup() -> (mysql_async::Opts, Handle, TestShutdownSender<MySQLAdapter>
         .await
 }
 
-async fn setup_telemetry() -> (TelemetryReporter, mysql_async::Opts, Handle, TestShutdownSender<MySQLAdapter>) {
+async fn setup_telemetry() -> (
+    TelemetryReporter,
+    mysql_async::Opts,
+    Handle,
+    TestShutdownSender<MySQLAdapter>,
+) {
     let (sender, reporter) = TelemetryInitializer::test_init();
 
     let backend = BackendBuilder::new()
@@ -1900,18 +1907,18 @@ async fn create_query_cache_where_in() {
         .unwrap();
     sleep().await;
 
-    let queries: Vec<(String, String, String, String, String)> =
+    let queries: Vec<(String, String, String, String, String, String)> =
         conn.query("SHOW CACHES;").await.unwrap();
     assert!(queries
         .iter()
-        .any(|(_, query_name, _, properties, _)| query_name == "test"
+        .any(|(_, query_name, _, properties, ..)| query_name == "test"
             && !properties.contains("always")));
 
     conn.query_drop("CREATE CACHE test FROM SELECT id FROM t WHERE id IN (?, ?);")
         .await
         .unwrap();
     sleep().await;
-    let new_queries: Vec<(String, String, String, String, String)> =
+    let new_queries: Vec<(String, String, String, String, String, String)> =
         conn.query("SHOW CACHES;").await.unwrap();
     assert_eq!(new_queries.len(), queries.len());
 
@@ -1929,10 +1936,10 @@ async fn show_caches_with_always() {
         .await
         .unwrap();
     sleep().await;
-    let queries: Vec<(String, String, String, String, String)> =
+    let queries: Vec<(String, String, String, String, String, String)> =
         conn.query("SHOW CACHES;").await.unwrap();
     assert!(queries.iter().any(
-        |(_, query_name, _, properties, _)| query_name == "test_always"
+        |(_, query_name, _, properties, ..)| query_name == "test_always"
             && properties.contains("always")
     ));
 
@@ -2495,8 +2502,7 @@ async fn timestamp_client_timezone_binary() {
         .await
         .unwrap();
 
-    let (opts, _handle, shutdown_tx) =
-        setup_with_mysql_flags(|b| b.recreate_database(false)).await;
+    let (opts, _handle, shutdown_tx) = setup_with_mysql_flags(|b| b.recreate_database(false)).await;
     let mut conn = Conn::new(opts).await.unwrap();
     sleep().await;
 
@@ -2552,8 +2558,7 @@ async fn timestamp_client_timezone_text() {
         .await
         .unwrap();
 
-    let (opts, _handle, shutdown_tx) =
-        setup_with_mysql_flags(|b| b.recreate_database(false)).await;
+    let (opts, _handle, shutdown_tx) = setup_with_mysql_flags(|b| b.recreate_database(false)).await;
     let mut conn = Conn::new(opts).await.unwrap();
     sleep().await;
 
@@ -2605,8 +2610,7 @@ async fn timestamp_client_timezone_system_reset() {
         .await
         .unwrap();
 
-    let (opts, _handle, shutdown_tx) =
-        setup_with_mysql_flags(|b| b.recreate_database(false)).await;
+    let (opts, _handle, shutdown_tx) = setup_with_mysql_flags(|b| b.recreate_database(false)).await;
     let mut conn = Conn::new(opts).await.unwrap();
     sleep().await;
 
@@ -2617,10 +2621,14 @@ async fn timestamp_client_timezone_system_reset() {
 
     // Set a fixed offset first, then reset to SYSTEM on both connections.
     for c in [&mut direct_mysql, &mut conn] {
-        c.query_drop("SET SESSION time_zone = '+05:00'").await.unwrap();
+        c.query_drop("SET SESSION time_zone = '+05:00'")
+            .await
+            .unwrap();
     }
     for c in [&mut direct_mysql, &mut conn] {
-        c.query_drop("SET SESSION time_zone = 'SYSTEM'").await.unwrap();
+        c.query_drop("SET SESSION time_zone = 'SYSTEM'")
+            .await
+            .unwrap();
     }
 
     eventually!(run_test: {
@@ -2660,8 +2668,7 @@ async fn timestamp_client_named_timezone_binary() {
         .await
         .unwrap();
 
-    let (opts, _handle, shutdown_tx) =
-        setup_with_mysql_flags(|b| b.recreate_database(false)).await;
+    let (opts, _handle, shutdown_tx) = setup_with_mysql_flags(|b| b.recreate_database(false)).await;
     let mut conn = Conn::new(opts).await.unwrap();
     sleep().await;
 
@@ -2717,8 +2724,7 @@ async fn timestamp_client_named_timezone_text() {
         .await
         .unwrap();
 
-    let (opts, _handle, shutdown_tx) =
-        setup_with_mysql_flags(|b| b.recreate_database(false)).await;
+    let (opts, _handle, shutdown_tx) = setup_with_mysql_flags(|b| b.recreate_database(false)).await;
     let mut conn = Conn::new(opts).await.unwrap();
     sleep().await;
 
@@ -2762,8 +2768,7 @@ async fn timestamp_client_named_timezone_text() {
 #[tags(serial)]
 #[upstream(mysql, modern)]
 async fn set_time_zone_non_utc_errors() {
-    let (opts, _handle, shutdown_tx) =
-        setup_with_mysql_flags(|b| b.recreate_database(false)).await;
+    let (opts, _handle, shutdown_tx) = setup_with_mysql_flags(|b| b.recreate_database(false)).await;
     let mut conn = Conn::new(opts).await.unwrap();
     sleep().await;
 
@@ -3062,6 +3067,9 @@ async fn populate_all_data_types(direct_mysql: &mut Conn, table_name: &str, add_
 
         col_decimal DECIMAL(12,2) NOT NULL,             -- Fixed-point exact decimal (e.g., 99999999.99)
         col_numeric NUMERIC(10,2) NOT NULL,             -- Synonym for DECIMAL
+        col_decimal_10_0 DECIMAL(10,0) NOT NULL,        -- No digits after the point
+        col_decimal_2_1 DECIMAL(2,1) NOT NULL,
+        col_decimal_8_4 DECIMAL(8,4) NOT NULL,
 
         col_float FLOAT NOT NULL,                       -- 32-bit floating point (approximate value)
         col_double DOUBLE NOT NULL,                     -- 64-bit floating point (approximate value)
@@ -3108,6 +3116,7 @@ col_int, col_int_unsigned,
 col_bigint, col_bigint_unsigned,
 
 col_decimal, col_numeric,
+col_decimal_10_0, col_decimal_2_1, col_decimal_8_4,
 col_float, col_double, col_real,
 col_bit, col_boolean,
 
@@ -3130,6 +3139,7 @@ col_enum, col_json
 
 -- Fixed-point and floating types
 1234567890.12, 98765.43,
+3, 1.5, 0.0625,
 3.14, 2.71828, 1.618,
 
 -- Bit and boolean
@@ -3378,7 +3388,7 @@ async fn create_duplicate_unnamed_caches() {
         .await
         .unwrap();
 
-    let caches: Vec<(String, String, String, String, String)> =
+    let caches: Vec<(String, String, String, String, String, String)> =
         conn.query("SHOW CACHES").await.unwrap();
     assert_eq!(caches.len(), 1, "unexpected caches: {caches:?}");
 
@@ -3405,7 +3415,7 @@ async fn create_duplicate_named_caches() {
         .await
         .unwrap();
 
-    let caches: Vec<(String, String, String, String, String)> =
+    let caches: Vec<(String, String, String, String, String, String)> =
         conn.query("SHOW CACHES").await.unwrap();
     assert_eq!(caches.len(), 1, "unexpected caches: {caches:?}");
 
@@ -3435,7 +3445,7 @@ async fn create_duplicate_query_id_and_name_caches() {
         .await
         .unwrap();
 
-    let caches: Vec<(String, String, String, String, String)> =
+    let caches: Vec<(String, String, String, String, String, String)> =
         conn.query("SHOW CACHES").await.unwrap();
     assert_eq!(caches.len(), 1, "unexpected caches: {caches:?}");
 

@@ -265,7 +265,7 @@ pub(super) fn unwrap_all_preserved(query: &mut SelectStatement) {
     struct UnwrapPreservedVisitor;
 
     impl<'ast> VisitorMut<'ast> for UnwrapPreservedVisitor {
-        type Error = std::convert::Infallible;
+        type Error = !;
 
         fn visit_literal(&mut self, literal: &'ast mut Literal) -> Result<(), Self::Error> {
             unwrap_preserved(literal);
@@ -273,7 +273,7 @@ pub(super) fn unwrap_all_preserved(query: &mut SelectStatement) {
         }
     }
 
-    let Ok(()) = UnwrapPreservedVisitor.visit_select_statement(query);
+    UnwrapPreservedVisitor.visit_select_statement(query);
 }
 
 impl AutoParameterizeVisitor {
@@ -548,7 +548,7 @@ struct AnalyzeLiteralsVisitor {
 }
 
 impl<'ast> VisitorMut<'ast> for AnalyzeLiteralsVisitor {
-    type Error = std::convert::Infallible;
+    type Error = !;
 
     fn visit_select_statement(
         &mut self,
@@ -721,7 +721,7 @@ pub fn auto_parameterize_query(
         cap_predicates: cap_predicates.clone(),
         ..Default::default()
     };
-    visitor.visit_select_statement(query).unwrap();
+    visitor.visit_select_statement(query);
 
     let (autoparameterize_equals, autoparameterize_ranges) = if !autoparameterize {
         // Every literal the author wrote stays inline, which is the form a cache created with
@@ -934,7 +934,8 @@ mod tests {
     fn autoparam_keeps_preserved_literal_inline() {
         struct FreezeStrings;
         impl<'ast> VisitorMut<'ast> for FreezeStrings {
-            type Error = std::convert::Infallible;
+            type Error = !;
+
             fn visit_literal(&mut self, literal: &'ast mut Literal) -> Result<(), Self::Error> {
                 if matches!(literal, Literal::String(_)) {
                     let inner = mem::replace(literal, Literal::Null);
@@ -949,7 +950,7 @@ mod tests {
             "SELECT id FROM users WHERE name = \"frozen\" AND id = 5",
             dialect,
         );
-        FreezeStrings.visit_select_statement(&mut query).unwrap();
+        FreezeStrings.visit_select_statement(&mut query);
 
         let params = auto_parameterize_query(
             &mut query,
@@ -985,7 +986,8 @@ mod tests {
     fn autoparam_keeps_preserved_range_literal_inline() {
         struct FreezeIntoPreserved;
         impl<'ast> VisitorMut<'ast> for FreezeIntoPreserved {
-            type Error = std::convert::Infallible;
+            type Error = !;
+
             fn visit_literal(&mut self, literal: &'ast mut Literal) -> Result<(), Self::Error> {
                 // Freeze the range bound `10`, leaving the equality literal `5` to parameterize.
                 if matches!(literal, Literal::Integer(10) | Literal::UnsignedInteger(10)) {

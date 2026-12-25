@@ -19,7 +19,7 @@ pub mod types;
 pub use analyzer::{CacheSessionDeps, Cacheability, RefuseReason, analyze_cache};
 pub use policy_registry::PolicyRegistry;
 pub use poller::{ChangeEvent, ChangeKind, Fingerprints, PollerHealth, run_poller};
-pub use types::{FunctionMeta, RlsConfig, SessionInputType};
+pub use types::{FunctionMeta, InputSource, RlsConfig, SessionInput, SessionInputType};
 
 /// Postgres object identifier (a `pg_catalog` OID). RLS-specific; the generic shallow cache has no
 /// notion of catalog identity, so the type lives here rather than in `readyset-shallow`.
@@ -41,6 +41,12 @@ pub trait InvalidationSink: Send + Sync {
     /// RLS was enabled on `relid`: drop the pre-existing plain caches over it so they re-enter and
     /// come back scoped if still cacheable.
     fn on_rls_flag_enabled(&self, relid: Oid);
+    /// A view's definition changed (the relations it reads, or its `security_invoker`): drop
+    /// every cache over `relid`, plain and scoped, so they re-enter against the reloaded registry.
+    fn on_definition_changed(&self, relid: Oid);
+    /// A function's definition changed (what it reads, its volatility, or `SECURITY DEFINER`), or
+    /// it was dropped: drop every cache whose analysis reached `func`, plain and scoped.
+    fn on_function_changed(&self, func: Oid);
 }
 
 use std::sync::Arc;
@@ -48,9 +54,9 @@ use std::sync::OnceLock;
 use std::time::Duration;
 
 use database_utils::error::DatabaseURLParseError;
-use database_utils::tls::ServerCertVerification;
 use database_utils::{DatabaseConnection, DatabaseError, DatabaseURL};
 use metrics::counter;
+use readyset_tls::ServerCertVerification;
 
 /// An [`InvalidationSink`] whose real target is installed after construction.
 ///
@@ -99,6 +105,16 @@ impl InvalidationSink for DeferredSink {
             sink.on_rls_flag_enabled(relid);
         }
     }
+    fn on_definition_changed(&self, relid: Oid) {
+        if let Some(sink) = self.inner.get() {
+            sink.on_definition_changed(relid);
+        }
+    }
+    fn on_function_changed(&self, func: Oid) {
+        if let Some(sink) = self.inner.get() {
+            sink.on_function_changed(func);
+        }
+    }
 }
 
 /// Maximum number of `connect_with_driver` attempts made during adapter startup before bootstrap
@@ -110,8 +126,9 @@ const BOOTSTRAP_MAX_ATTEMPTS: u32 = 5;
 const BOOTSTRAP_BACKOFF_INITIAL: Duration = Duration::from_millis(200);
 const BOOTSTRAP_BACKOFF_MAX: Duration = Duration::from_secs(10);
 
-/// Connect to `upstream_url`, verifying its certificate per `verification`, retrying transient
-/// connect failures, then call [`bootstrap`]. The poller's reconnects use the same settings.
+/// Connect to `upstream_url`, or to `database` on its server when that is set, verifying its
+/// certificate per `verification`, retrying transient connect failures, then call [`bootstrap`].
+/// The poller's reconnects use the same settings.
 ///
 /// Returns `Ok(None)` for non-Postgres URLs; MySQL deployments leave the registry empty and the
 /// analyzer reports Cacheable for every query.
@@ -121,6 +138,7 @@ const BOOTSTRAP_BACKOFF_MAX: Duration = Duration::from_secs(10);
 /// `BootstrapError` is returned so the caller can decide whether to abort.
 pub async fn bootstrap_from_url(
     upstream_url: &str,
+    database: Option<&str>,
     verification: ServerCertVerification,
     config: RlsConfig,
     sink: Option<Arc<dyn InvalidationSink>>,
@@ -128,7 +146,11 @@ pub async fn bootstrap_from_url(
     if !upstream_url.starts_with("postgres://") && !upstream_url.starts_with("postgresql://") {
         return Ok(None);
     }
-    let upstream_url: Arc<DatabaseURL> = Arc::new(upstream_url.parse()?);
+    let mut upstream_url: DatabaseURL = upstream_url.parse()?;
+    if let Some(database) = database {
+        upstream_url.set_db_name(database.to_owned());
+    }
+    let upstream_url = Arc::new(upstream_url);
     let verification = Arc::new(verification);
 
     let mut backoff = BOOTSTRAP_BACKOFF_INITIAL;

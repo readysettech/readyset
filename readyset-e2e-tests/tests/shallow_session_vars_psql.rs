@@ -3,9 +3,12 @@ use std::panic::AssertUnwindSafe;
 
 use futures::FutureExt;
 use readyset_client_metrics::QueryDestination;
-use readyset_client_test_helpers::psql_helpers::{self, PostgreSQLAdapter, last_query_info};
+use readyset_client_test_helpers::psql_helpers::{
+    self, PostgreSQLAdapter, assert_shallow_hit, assert_shallow_miss, last_query_info,
+};
 use readyset_client_test_helpers::{TestBuilder, TestShutdownSender};
 use readyset_server::Handle;
+use readyset_sql_parsing::ParsingPreset;
 use readyset_util::eventually;
 use test_utils::{tags, upstream};
 use tokio_postgres::{Client, Config, SimpleQueryMessage};
@@ -17,10 +20,17 @@ use tokio_postgres::{Client, Config, SimpleQueryMessage};
 async fn setup(
     query: &str,
     options: &str,
-) -> (Client, Client, Config, Handle, TestShutdownSender<PostgreSQLAdapter>) {
+) -> (
+    Client,
+    Client,
+    Config,
+    Handle,
+    TestShutdownSender<PostgreSQLAdapter>,
+) {
     readyset_tracing::init_test_logging();
     let (opts, handle, shutdown_tx) = TestBuilder::default()
         .fallback(true)
+        .parsing_preset(ParsingPreset::for_prod())
         .build::<PostgreSQLAdapter>()
         .await;
     let conn = psql_helpers::connect(opts.clone()).await;
@@ -69,20 +79,6 @@ async fn with_database_default<F: Future<Output = ()>>(
     }
 }
 
-async fn assert_filled(conn: &Client) {
-    assert_matches!(
-        last_query_info(conn).await.destination,
-        QueryDestination::ReadysetThenUpstream(..)
-    );
-}
-
-async fn assert_hit(conn: &Client) {
-    assert_matches!(
-        last_query_info(conn).await.destination,
-        QueryDestination::ReadysetShallow(..)
-    );
-}
-
 /// Run `query` over the simple protocol and return its first column as wire text.
 async fn simple_texts(conn: &Client, query: &str) -> Vec<String> {
     conn.simple_query(query)
@@ -123,60 +119,87 @@ async fn timezone_abbreviations_partitions_entries() {
     let (a, _upstream, opts, _handle, shutdown_tx) = setup(QUERY, "").await;
 
     assert_eq!(simple_ids(&a, QUERY).await, vec![1]);
-    assert_filled(&a).await;
+    assert_shallow_miss(&a).await;
     assert_eq!(simple_ids(&a, QUERY).await, vec![1]);
-    assert_hit(&a).await;
+    assert_shallow_hit(&a).await;
 
     let b = psql_helpers::connect(opts).await;
     b.simple_query("SET timezone_abbreviations = 'Australia'")
         .await
         .unwrap();
     assert_eq!(simple_ids(&b, QUERY).await, vec![2]);
-    assert_filled(&b).await;
+    assert_shallow_miss(&b).await;
     assert_eq!(simple_ids(&b, QUERY).await, vec![2]);
-    assert_hit(&b).await;
+    assert_shallow_hit(&b).await;
 
     assert_eq!(simple_ids(&a, QUERY).await, vec![1]);
-    assert_hit(&a).await;
+    assert_shallow_hit(&a).await;
 
     // Extended protocol entries are keyed the same way.
     assert_eq!(extended_ids(&b, QUERY).await, vec![2]);
-    assert_filled(&b).await;
+    assert_shallow_miss(&b).await;
     assert_eq!(extended_ids(&a, QUERY).await, vec![1]);
-    assert_filled(&a).await;
+    assert_shallow_miss(&a).await;
     assert_eq!(extended_ids(&b, QUERY).await, vec![2]);
-    assert_hit(&b).await;
+    assert_shallow_hit(&b).await;
 
     b.simple_query("SET timezone_abbreviations = DEFAULT")
         .await
         .unwrap();
     assert_eq!(simple_ids(&b, QUERY).await, vec![1]);
-    assert_hit(&b).await;
+    assert_shallow_hit(&b).await;
 
     shutdown_tx.shutdown().await;
 }
 
+/// `RESET ALL` and `DISCARD ALL` return `timezone_abbreviations` to the value the session started
+/// with, so the session reads the entry of a session that never set it.
 #[tokio::test(flavor = "multi_thread")]
 #[tags(serial)]
 #[upstream(postgres)]
-async fn intervalstyle_partitions_entries() {
-    const QUERY: &str = "SELECT duration FROM events WHERE id = 2";
+async fn timezone_abbreviations_reset_by_reset_all_and_discard_all() {
+    const QUERY: &str = "SELECT id FROM events WHERE at = '2026-01-15 10:00 CST' ORDER BY id";
     let (a, _upstream, opts, _handle, shutdown_tx) = setup(QUERY, "").await;
 
-    assert_eq!(simple_texts(&a, QUERY).await, vec!["1 day 02:00:00"]);
-    assert_filled(&a).await;
+    assert_eq!(simple_ids(&a, QUERY).await, vec![1]);
+    assert_shallow_miss(&a).await;
 
     let b = psql_helpers::connect(opts).await;
-    b.simple_query("SET intervalstyle = 'iso_8601'")
+    for reset in ["RESET ALL", "DISCARD ALL"] {
+        b.simple_query("SET timezone_abbreviations = 'Australia'")
+            .await
+            .unwrap();
+        assert_eq!(simple_ids(&b, QUERY).await, vec![2]);
+        b.simple_query(reset).await.unwrap();
+        assert_eq!(simple_ids(&b, QUERY).await, vec![1], "{reset}");
+        assert_shallow_hit(&b).await;
+    }
+
+    shutdown_tx.shutdown().await;
+}
+
+/// A `RESET ALL` inside a transaction reverts at ROLLBACK, so the session reads the entry for the
+/// `timezone_abbreviations` it set before the transaction.
+#[tokio::test(flavor = "multi_thread")]
+#[tags(serial)]
+#[upstream(postgres)]
+async fn timezone_abbreviations_reset_all_in_rolled_back_transaction() {
+    const QUERY: &str = "SELECT id FROM events WHERE at = '2026-01-15 10:00 CST' ORDER BY id";
+    let (a, _upstream, _opts, _handle, shutdown_tx) = setup(QUERY, "").await;
+
+    a.simple_query("SET timezone_abbreviations = 'Australia'")
         .await
         .unwrap();
-    assert_eq!(simple_texts(&b, QUERY).await, vec!["P1DT2H"]);
-    assert_filled(&b).await;
-    assert_eq!(simple_texts(&b, QUERY).await, vec!["P1DT2H"]);
-    assert_hit(&b).await;
+    assert_eq!(simple_ids(&a, QUERY).await, vec![2]);
+    assert_shallow_miss(&a).await;
 
-    assert_eq!(simple_texts(&a, QUERY).await, vec!["1 day 02:00:00"]);
-    assert_hit(&a).await;
+    a.simple_query("BEGIN").await.unwrap();
+    a.simple_query("RESET ALL").await.unwrap();
+    assert_eq!(simple_ids(&a, QUERY).await, vec![1]);
+    a.simple_query("ROLLBACK").await.unwrap();
+
+    assert_eq!(simple_ids(&a, QUERY).await, vec![2]);
+    assert_shallow_hit(&a).await;
 
     shutdown_tx.shutdown().await;
 }
@@ -184,28 +207,18 @@ async fn intervalstyle_partitions_entries() {
 #[tokio::test(flavor = "multi_thread")]
 #[tags(serial)]
 #[upstream(postgres)]
-async fn inherited_intervalstyle_partitions_entries() {
+async fn inherited_non_postgres_intervalstyle_proxies() {
     const QUERY: &str = "SELECT duration FROM events WHERE id = 2";
-    let (a, _upstream, opts, _handle, shutdown_tx) = setup(QUERY, "").await;
-
-    assert_eq!(simple_texts(&a, QUERY).await, vec!["1 day 02:00:00"]);
-    assert_filled(&a).await;
+    let (_a, _upstream, opts, _handle, shutdown_tx) = setup(QUERY, "").await;
 
     let database = opts.get_dbname().unwrap();
     with_database_default(database, "intervalstyle", "'iso_8601'", async {
         let b = psql_helpers::connect(opts.clone()).await;
         assert_eq!(simple_texts(&b, QUERY).await, vec!["P1DT2H"]);
-        assert_filled(&b).await;
-        assert_eq!(simple_texts(&b, QUERY).await, vec!["P1DT2H"]);
-        assert_hit(&b).await;
-
-        assert_eq!(simple_texts(&a, QUERY).await, vec!["1 day 02:00:00"]);
-        assert_hit(&a).await;
-
-        // DEFAULT returns to the value the session started with.
-        b.simple_query("SET intervalstyle = DEFAULT").await.unwrap();
-        assert_eq!(simple_texts(&b, QUERY).await, vec!["P1DT2H"]);
-        assert_hit(&b).await;
+        assert_eq!(
+            last_query_info(&b).await.destination,
+            QueryDestination::Upstream
+        );
     })
     .await;
 
@@ -236,41 +249,6 @@ async fn inherited_non_iso_datestyle_proxies() {
 #[tokio::test(flavor = "multi_thread")]
 #[tags(serial)]
 #[upstream(postgres)]
-async fn intervalstyle_survives_refresh() {
-    const QUERY: &str = "SELECT duration FROM events ORDER BY id DESC LIMIT 1";
-    let (_a, upstream, opts, _handle, shutdown_tx) =
-        setup(QUERY, "POLICY TTL 60 SECONDS REFRESH EVERY 1 SECONDS").await;
-
-    let b = psql_helpers::connect(opts).await;
-    b.simple_query("SET intervalstyle = 'iso_8601'")
-        .await
-        .unwrap();
-    assert_eq!(simple_texts(&b, QUERY).await, vec!["P1DT2H"]);
-    assert_filled(&b).await;
-
-    upstream
-        .simple_query(
-            "INSERT INTO events (id, at, duration) VALUES (3, '2026-01-16 00:00:00+00', '3 days')",
-        )
-        .await
-        .unwrap();
-
-    eventually!(run_test: {
-        let texts = simple_texts(&b, QUERY).await;
-        let info = last_query_info(&b).await;
-        AssertUnwindSafe(move || (info, texts))
-    }, then_assert: |result| {
-        let (info, texts) = result();
-        assert_matches!(info.destination, QueryDestination::ReadysetShallow(..));
-        assert_eq!(texts, vec!["P3D"]);
-    });
-
-    shutdown_tx.shutdown().await;
-}
-
-#[tokio::test(flavor = "multi_thread")]
-#[tags(serial)]
-#[upstream(postgres)]
 async fn default_text_search_config_partitions_entries() {
     // "the" is a stopword in the english configuration but not in the simple one.
     const QUERY: &str = "SELECT id FROM events WHERE length(to_tsvector('the')) > 0 ORDER BY id";
@@ -280,19 +258,19 @@ async fn default_text_search_config_partitions_entries() {
         .await
         .unwrap();
     assert_eq!(simple_ids(&a, QUERY).await, Vec::<i32>::new());
-    assert_filled(&a).await;
+    assert_shallow_miss(&a).await;
 
     let b = psql_helpers::connect(opts).await;
     b.simple_query("SET default_text_search_config = 'pg_catalog.simple'")
         .await
         .unwrap();
     assert_eq!(simple_ids(&b, QUERY).await, vec![1, 2]);
-    assert_filled(&b).await;
+    assert_shallow_miss(&b).await;
     assert_eq!(simple_ids(&b, QUERY).await, vec![1, 2]);
-    assert_hit(&b).await;
+    assert_shallow_hit(&b).await;
 
     assert_eq!(simple_ids(&a, QUERY).await, Vec::<i32>::new());
-    assert_hit(&a).await;
+    assert_shallow_hit(&a).await;
 
     shutdown_tx.shutdown().await;
 }
@@ -310,7 +288,7 @@ async fn default_text_search_config_survives_refresh() {
         .await
         .unwrap();
     assert_eq!(simple_ids(&b, QUERY).await, vec![1, 2]);
-    assert_filled(&b).await;
+    assert_shallow_miss(&b).await;
 
     upstream
         .simple_query("INSERT INTO events (id) VALUES (3)")
@@ -343,7 +321,7 @@ async fn timezone_abbreviations_survives_refresh() {
         .await
         .unwrap();
     assert_eq!(simple_ids(&b, QUERY).await, vec![2]);
-    assert_filled(&b).await;
+    assert_shallow_miss(&b).await;
 
     upstream
         .simple_query("INSERT INTO events (id, at) VALUES (3, '2026-01-15 00:30:00+00')")

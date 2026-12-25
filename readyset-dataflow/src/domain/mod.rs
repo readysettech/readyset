@@ -1,20 +1,21 @@
 pub(crate) mod channel;
 mod domain_metrics;
 mod remapped_keys;
+mod replay_constants;
 pub mod replay_paths;
 
 use remapped_keys::RemappedKeys;
 use strum::IntoStaticStr;
 
 use std::borrow::Cow;
-use std::cell::RefMut;
+use std::cell::{OnceCell, RefMut};
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::convert::{TryFrom, TryInto};
 use std::fmt::Debug;
 use std::ops::Bound;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use std::{cell, cmp, mem, process, time};
 
@@ -23,7 +24,7 @@ use antithesis_sdk::assert_reachable;
 use common::LenMetric;
 use dataflow_state::{
     BaseTableState, EvictBytesResult, EvictKeysResult, EvictRandomResult, IndexBuildStatus,
-    MaterializedNodeState, PersistenceType, PointKey, RangeKey, RangeLookupResult,
+    MaterializedNodeState, PersistenceType, PointKey, RangeKey, RangeLookupResult, SizeReader,
 };
 use exponential_backoff::Backoff;
 use failpoint_macros::set_failpoint;
@@ -36,14 +37,14 @@ use merging_interval_tree::IntervalTreeSet;
 use metrics::{Gauge, counter, gauge, histogram};
 use petgraph::graph::NodeIndex;
 use readyset_alloc::StdThreadBuildWrapper;
-use readyset_client::debug::info::KeyCount;
+use readyset_client::debug::info::{KeyCount, NodeMaterializedSize, NodeSize};
 use readyset_client::internal::{self, Index};
 use readyset_client::{
     KeyComparison, KeyComparisonRef, PersistencePoint, ReaderAddress, ReplayKeys, TableStatus,
 };
 use readyset_data::DfType;
 use readyset_errors::{ReadySetError, ReadySetResult, internal, internal_err};
-use readyset_sql::ast::Relation;
+use readyset_sql::ast::{Relation, SqlIdentifier};
 use readyset_util::SizeOf;
 #[cfg(feature = "failure_injection")]
 use readyset_util::failpoints;
@@ -60,6 +61,7 @@ use tokio_stream::wrappers::UnboundedReceiverStream;
 use tracing::{Instrument, debug, error, info, info_span, trace, warn};
 use vec1::Vec1;
 
+pub use self::replay_constants::ReplayConstants;
 use self::replay_paths::{Destination, ReplayPathSpec, ReplayPaths, Target};
 pub use self::replay_paths::{ReplayPath, ReplayPathWithContext};
 use crate::domain::NodeOperator::Join;
@@ -74,7 +76,7 @@ use crate::payload::{
     ReplayPieceContext,
 };
 use crate::prelude::*;
-use crate::processing::ColumnMiss;
+use crate::processing::{ColumnMiss, IngredientLookupResult, LookupMode};
 use crate::{DomainRequest, Readers, backlog};
 
 const SLOW_LOOP_THRESHOLD: Duration = Duration::from_secs(1);
@@ -84,12 +86,6 @@ const MIGRATION_CACHE_NAME_STUB: &str = "migration";
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Config {
-    /// If set to `true`, the metric tracking the in-memory size of materialized state will be
-    /// updated after every packet is handled, rather than only when requested by the eviction
-    /// worker. This causes a (minor) runtime cost, with the upside being that the materialization
-    /// state sizes will never be out-of-date.
-    pub aggressively_update_state_sizes: bool,
-
     /// The amount of time to wait before timing out a view request to the domain.
     pub view_request_timeout: time::Duration,
 
@@ -601,7 +597,6 @@ impl DomainBuilder {
         self,
         readers: Readers,
         channel_coordinator: Arc<ChannelCoordinator>,
-        state_size: Arc<AtomicUsize>,
         init_state_tx: Sender<MaterializedState>,
         unquery: bool,
         table_status_tx: UnboundedSender<(Relation, TableStatus)>,
@@ -656,7 +651,7 @@ impl DomainBuilder {
             timed_purges: LenMetric::new_meta("timed_purges", &meta),
             pending_publishes: HashSet::new(),
             delayed_for_self: LenMetric::new_meta("delayed_for_self", &meta),
-            state_size,
+            published: Default::default(),
             total_time: Timer::new(),
             total_ptime: Timer::new(),
             wait_time: Timer::new(),
@@ -664,7 +659,6 @@ impl DomainBuilder {
             process_ptimes: TimerSet::new(),
             total_replay_time: Timer::new(),
             total_forward_time: Timer::new(),
-            aggressively_update_state_sizes: self.config.aggressively_update_state_sizes,
             metrics: domain_metrics::DomainMetrics::new(self.config.verbose_metrics),
             eviction_kind: self.config.eviction_kind,
             unquery_after_eviction: unquery,
@@ -679,6 +673,12 @@ impl DomainBuilder {
                 "shard" => self.shard.unwrap_or_default().to_string(),
             ),
         };
+        // Publish first. Otherwise, the controller could read an empty map of replication offsets
+        // before the base tables open.
+        domain.publish_state();
+        domain
+            .channel_coordinator
+            .insert_published_state(domain.index, &domain.published);
 
         (domain, replay_receiver)
     }
@@ -690,12 +690,73 @@ struct TimedPurge {
     view: LocalNodeIndex,
     keys: ReplayKeys,
 }
+
+#[derive(Clone)]
+enum PublishedNodeSize {
+    InMemory(NodeSize),
+    /// The size of a node with state in RocksDB. The estimate is slow, so only compute it when the
+    /// size is read.
+    Persistent {
+        reader: Arc<SizeReader>,
+        auxiliary_bytes: usize,
+    },
+}
+
+impl PublishedNodeSize {
+    fn read(&self) -> Option<NodeSize> {
+        match self {
+            Self::InMemory(size) => Some(*size),
+            Self::Persistent {
+                reader,
+                auxiliary_bytes,
+            } => {
+                let mut size = reader.read()?;
+                size.bytes.0 += auxiliary_bytes;
+                Some(size)
+            }
+        }
+    }
+}
+
+/// State of a domain that other threads can read without waiting for the domain.
+#[derive(Default)]
+pub struct PublishedState {
+    /// Bytes of in-memory state that is partially materialized. Eviction can free it.
+    pub partial: AtomicUsize,
+    /// Bytes of in-memory state that is fully materialized. Eviction can't free it.
+    pub full: AtomicUsize,
+    replication_offsets: Mutex<NodeMap<BaseTableState<Option<ReplicationOffset>>>>,
+    node_sizes: Mutex<Vec<(NodeIndex, PublishedNodeSize)>>,
+}
+
+impl PublishedState {
+    pub fn replication_offsets(&self) -> NodeMap<BaseTableState<Option<ReplicationOffset>>> {
+        self.replication_offsets
+            .lock()
+            .expect("poisoned mutex")
+            .clone()
+    }
+
+    /// Return the sizes of the nodes that have state. This reads from RocksDB, so it can block.
+    pub fn node_sizes(&self) -> Vec<(NodeIndex, NodeSize)> {
+        // Copy the entries so that the domain can publish during the reads
+        let node_sizes = self.node_sizes.lock().expect("poisoned mutex").clone();
+        node_sizes
+            .iter()
+            .filter_map(|(node, size)| Some((*node, size.read()?)))
+            .collect()
+    }
+}
+
 /// A [`Domain`] is a well-connected sub-graph of the overall dataflow graph, used as the unit
 /// of execution of the dataflow engine. The dataflow graph is split up into domains using
 /// [heuristics](../src/readyset_server/controller/migrate/assignment.rs.html)
 /// Domains are [scheduled](../src/readyset_server/controller/migrate/scheduling.rs.html)
 /// onto workers.
 pub struct Domain {
+    /// This must be the first field so that it is dropped as soon as the domain exits. Fields are
+    /// dropped in order, and `state` is slow to drop because it closes RocksDB.
+    published: Arc<PublishedState>,
     index: DomainIndex,
     shard: Option<usize>,
     _nshards: usize,
@@ -747,7 +808,6 @@ pub struct Domain {
     readers: Readers,
     channel_coordinator: Arc<ChannelCoordinator>,
     delayed_for_self: LenMetric<VecDeque<Packet>>,
-    state_size: Arc<AtomicUsize>,
     total_time: Timer<SimpleTracker, RealTime>,
     total_ptime: Timer<SimpleTracker, ThreadTime>,
     wait_time: Timer<SimpleTracker, RealTime>,
@@ -757,11 +817,6 @@ pub struct Domain {
     total_replay_time: Timer<SimpleTracker, RealTime>,
     /// time spent processing ordinary, forward updates
     total_forward_time: Timer<SimpleTracker, RealTime>,
-    /// If set to `true`, the metric tracking the in-memory size of materialized state will be
-    /// updated after every packet is handled, rather than only when requested by the eviction
-    /// worker. This causes a (minor) runtime cost, with the upside being that the materialization
-    /// state sizes will never be out-of-date.
-    pub aggressively_update_state_sizes: bool,
     metrics: domain_metrics::DomainMetrics,
     eviction_kind: crate::EvictionKind,
     unquery_after_eviction: bool,
@@ -781,6 +836,57 @@ pub struct Domain {
     replay_buffered_writes: Gauge,
 }
 
+/// Escape `-`, which separates the parts of a base table's RocksDB directory name, `/`, which
+/// separates path components, and `=`, the escape character, as `=` and the character's hex code.
+fn escape_file_name_part(s: &str) -> Cow<'_, str> {
+    if !s.contains(['=', '-', '/']) {
+        return Cow::Borrowed(s);
+    }
+    let mut escaped = String::with_capacity(s.len() + 4);
+    for c in s.chars() {
+        match c {
+            '=' => escaped.push_str("=3D"),
+            '-' => escaped.push_str("=2D"),
+            '/' => escaped.push_str("=2F"),
+            c => escaped.push(c),
+        }
+    }
+    Cow::Owned(escaped)
+}
+
+/// Return the name of a base table's RocksDB directory, with each part escaped so that `-` only
+/// appears between parts.
+///
+/// A table in a catalog always has a schema part, and a lone `=` stands for no schema, since
+/// escaping never produces it.
+fn base_table_file_name(prefix: &str, table: &Relation, shard: usize) -> String {
+    let prefix = prefix.replace('-', "_");
+    let name = escape_file_name_part(&table.name);
+    let schema = table.schema.as_deref().map(escape_file_name_part);
+    match (&table.catalog, schema) {
+        (Some(catalog), schema) => format!(
+            "{prefix}-{}-{}-{name}-{shard}",
+            escape_file_name_part(catalog),
+            schema.unwrap_or(Cow::Borrowed("="))
+        ),
+        (None, Some(schema)) => format!("{prefix}-{schema}-{name}-{shard}"),
+        (None, None) => format!("{prefix}-{name}-{shard}"),
+    }
+}
+
+/// Return the name of a base table's RocksDB directory from before schema and table names were
+/// escaped, or `None` for a table in a catalog, which never had such a name.
+fn legacy_base_table_file_name(prefix: &str, table: &Relation, shard: usize) -> Option<String> {
+    if table.catalog.is_some() {
+        return None;
+    }
+    let prefix = prefix.replace('-', "_");
+    Some(match &table.schema {
+        Some(schema) => format!("{prefix}-{schema}-{}-{shard}", table.name),
+        None => format!("{prefix}-{}-{shard}", table.name),
+    })
+}
+
 /// Creates the materialized node state for the given node.
 /// This is used to deferred the creation of the persistent state to a separate task, as we know
 /// it takes a lot of time for large tables.
@@ -791,8 +897,10 @@ async fn initialize_state(
     node_idx: LocalNodeIndex,
     indices: HashSet<Index>,
     base_name: String,
+    legacy_name: Option<String>,
     table: Relation,
     unique_keys: Vec<Box<[usize]>>,
+    column_types: Vec<DfType>,
     persistence_params: PersistenceParameters,
     sender: Sender<MaterializedState>,
     table_status_tx: UnboundedSender<(Relation, TableStatus)>,
@@ -820,13 +928,25 @@ async fn initialize_state(
             {
                 let base_name = base_name.clone();
                 tokio::task::spawn_blocking(move || {
-                    PersistentState::new(
+                    if let Some(legacy_name) = legacy_name.filter(|n| *n != base_name) {
+                        match persistence_params.rename_legacy_db(&legacy_name, &base_name) {
+                            Ok(true) => info!(%legacy_name, %base_name, "Renamed base table state"),
+                            Ok(false) => {}
+                            Err(error) => warn!(
+                                %error,
+                                %legacy_name,
+                                %base_name,
+                                "Failed to rename base table state"
+                            ),
+                        }
+                    }
+                    PersistentState::new_base_table(
                         base_name,
-                        Some(table),
+                        table,
                         unique_keys,
+                        &column_types,
                         &persistence_params,
-                        PersistenceType::BaseTable,
-                        Some(table_status_tx),
+                        table_status_tx,
                     )
                     .map_err(|e| ReadySetError::from(e))
                 })
@@ -844,17 +964,15 @@ async fn initialize_state(
     } else {
         trace!("done initializing persistent state! notifying replica");
     }
-    sender
-        .send(MaterializedState {
-            node: node_idx,
-            state: Box::new(s),
-        })
-        .await
-        .map_err(|_| {
-            internal_err!(
-                "an error occurred while sending materialized state to replica for node {node_idx}"
-            )
-        })
+    let state = MaterializedState {
+        node: node_idx,
+        state: Box::new(s),
+    };
+    // The receiver is gone once the domain has exited, as at shutdown; no one reads the state then.
+    if sender.send(state).await.is_err() {
+        info!(%base_name, %node_idx, "Domain exited before its base table state was initialized");
+    }
+    Ok(())
 }
 
 impl Domain {
@@ -967,7 +1085,19 @@ impl Domain {
         cache_name: Relation,
         dst_index: Option<&Index>,
     ) -> ReadySetResult<()> {
-        let tags = self.find_tags(&miss_keys, miss_columns, dst, target, dst_index, "upquery")?;
+        let tags = self
+            .find_tags(&miss_keys, miss_columns, dst, target, dst_index, "upquery")
+            .inspect_err(|_| {
+                antithesis_sdk::assert_unreachable!(
+                    "upquery found no replay path for a miss",
+                    &serde_json::json!({
+                        "node": dst.0.id(),
+                        "target": target.0.id(),
+                        "cols": miss_columns,
+                        "extended": dst_index.is_some(),
+                    })
+                );
+            })?;
 
         for &tag in &tags {
             let (miss_keys, cache_name) = (miss_keys.clone(), cache_name.clone());
@@ -1020,27 +1150,31 @@ impl Domain {
         // For straddled joins, handle_upquery returns a pair of misses. One from left and one
         // for right. We only take the first miss/upquery path (left) and the other side will
         // be triggered in on_input when we have the join conditions.
-        let lhs_misses = if let Join(join) =
-            self.nodes[miss_in].borrow_mut().as_mut_internal().unwrap()
-        {
-            if !join.is_rhs_full_mat() {
-                remapped.clone()
-            } else {
-                debug_assert!(remapped.len() == 2);
-                let side = join.side_to_trigger_upquery();
-                let (this_key, other_key) = match side {
-                    Side::Left => (remapped[0].clone(), remapped[1].clone()),
-                    Side::Right => (remapped[1].clone(), remapped[0].clone()),
-                };
+        let lhs_misses =
+            if let Join(join) = self.nodes[miss_in].borrow_mut().as_mut_internal().unwrap() {
+                if !join.is_rhs_full_mat() {
+                    remapped.clone()
+                } else {
+                    debug_assert!(remapped.len() == 2);
+                    let side = join.side_to_trigger_upquery();
+                    let (this_key, other_key) = match side {
+                        Side::Left => (remapped[0].clone(), remapped[1].clone()),
+                        Side::Right => (remapped[1].clone(), remapped[0].clone()),
+                    };
 
-                // Handle the case where multiple entries for the same column may exist in
-                // an IN(?, ?, ?)
-                join.add_missing_upquery(this_key.missed_keys.clone().to_vec(), side, other_key);
-                vec![this_key]
-            }
-        } else {
-            remapped
-        };
+                    // Handle the case where multiple entries for the same column may exist in
+                    // an IN(?, ?, ?)
+                    join.add_missing_upquery(
+                        this_key.missed_keys.clone().to_vec(),
+                        side,
+                        &miss_columns,
+                        other_key,
+                    );
+                    vec![this_key]
+                }
+            } else {
+                remapped
+            };
 
         invariant!(
             !lhs_misses.is_empty(),
@@ -1947,7 +2081,7 @@ impl Domain {
         let r = n.as_mut_reader().unwrap();
 
         let name2 = name.clone();
-        let (read, write) = backlog::new_partial(
+        let (read, mut write) = backlog::new_partial(
             num_columns,
             index,
             move |misses| Self::upquery(&txs, node, &name2, &cols, misses),
@@ -1955,6 +2089,7 @@ impl Domain {
             r.reader_processing().clone(),
             node_index,
         );
+        write.set_size_gauge(self.metrics.reader_state_size_gauge(&name));
 
         // TODO(ENG-838): Don't recreate every single node on leader failure.
         // This requires us to overwrite the existing reader.
@@ -1996,12 +2131,13 @@ impl Domain {
                 expected_type: ErrorNodeType::Reader,
             })?;
 
-        let (read, write) = backlog::new(
+        let (read, mut write) = backlog::new(
             num_columns,
             index,
             r.reader_processing().clone(),
             node_index,
         );
+        write.set_size_gauge(self.metrics.reader_state_size_gauge(&name));
 
         // TODO(ENG-838): Don't recreate every single node on leader failure.
         // This requires us to overwrite the existing reader.
@@ -2062,6 +2198,7 @@ impl Domain {
         path: Vec1<ReplayPathSegment>,
         notify_done: bool,
         trigger: crate::payload::TriggerEndpoint,
+        constants: Option<ReplayConstants>,
     ) -> ReadySetResult<Option<Vec<u8>>> {
         if notify_done {
             debug!(
@@ -2069,6 +2206,7 @@ impl Domain {
                 ?source,
                 ?source_index,
                 path = %PrettyReplayPath(&path),
+                ?constants,
                 "told about terminating replay path",
             );
             // NOTE: we set self.replaying_to when we first receive a replay with
@@ -2079,6 +2217,7 @@ impl Domain {
                 ?source,
                 ?source_index,
                 path = %PrettyReplayPath(&path),
+                ?constants,
                 "told about replay path"
             );
         }
@@ -2101,6 +2240,7 @@ impl Domain {
             path,
             notify_done,
             trigger,
+            constants,
         })?;
         Ok(None)
     }
@@ -2339,22 +2479,15 @@ impl Domain {
                 | (Some(base), &DurabilityMode::Permanent) => {
                     let node = node_ref.borrow();
                     let node_name = node.name();
-                    let base_name = format!(
-                        "{}-{}{}-{}",
-                        self.persistence_parameters
-                            .db_filename_prefix
-                            .replace('-', "_"),
-                        match &node_name.schema {
-                            Some(schema) => format!("{schema}-"),
-                            _ => "".into(),
-                        },
-                        node_name.name,
-                        self.shard.unwrap_or(0),
-                    );
+                    let prefix = &self.persistence_parameters.db_filename_prefix;
+                    let shard = self.shard.unwrap_or(0);
+                    let base_name = base_table_file_name(prefix, node_name, shard);
+                    let legacy_name = legacy_base_table_file_name(prefix, node_name, shard);
 
                     let persistence_params = self.persistence_parameters.clone();
                     let init_state_tx = self.init_state_tx.clone();
                     let unique_keys = base.all_unique_keys();
+                    let column_types = node.columns().iter().map(|c| c.ty().clone()).collect();
 
                     // run the base table initialization in a separate task, as we know
                     // this might take a lot of time for large
@@ -2368,8 +2501,10 @@ impl Domain {
                             node_idx,
                             index,
                             base_name.clone(),
+                            legacy_name,
                             node_name.clone(),
                             unique_keys,
+                            column_types,
                             persistence_params,
                             init_state_tx,
                             self.table_status_tx.clone(),
@@ -2507,32 +2642,6 @@ impl Domain {
     }
 
     #[inline(always)]
-    fn handle_request_node_sizes(&mut self) -> ReadySetResult<Option<Vec<u8>>> {
-        let mut res = Vec::new();
-        for (local_index, node_ref) in self.nodes.iter() {
-            let node = node_ref.borrow();
-            if node.is_reader() {
-                if let Some(wh) = self.reader_write_handles.get(local_index) {
-                    res.push((
-                        node.global_addr(),
-                        KeyCount::ExactKeyCount(wh.len()),
-                        wh.deep_size_of(),
-                    ));
-                }
-            } else if let Some(state) = self.state.get(local_index) {
-                // non-reader node with state; auxiliary operator state counts toward its total
-                let size = state.deep_size_of()
-                    + self
-                        .auxiliary_node_states
-                        .get(local_index)
-                        .map_or(0, SizeOf::deep_size_of);
-                res.push((node.global_addr(), state.key_count(), size))
-            }
-        }
-        Ok(Some(bincode::serialize(&res)?))
-    }
-
-    #[inline(always)]
     fn handle_query_replay_done(
         &mut self,
         node: LocalNodeIndex,
@@ -2661,9 +2770,16 @@ impl Domain {
                 path,
                 notify_done,
                 trigger,
-            } => {
-                self.handle_setup_replay_path(tag, source, source_index, path, notify_done, trigger)
-            }
+                constants,
+            } => self.handle_setup_replay_path(
+                tag,
+                source,
+                source_index,
+                path,
+                notify_done,
+                trigger,
+                constants,
+            ),
             DomainRequest::StartReplay {
                 tag,
                 from,
@@ -2675,16 +2791,15 @@ impl Domain {
                 index,
             } => self.handle_ready(node_idx, purge, index),
             DomainRequest::GetStatistics => self.handle_get_statistics(),
-            DomainRequest::RequestMinPersistedReplicationOffset => Ok(Some(bincode::serialize(
-                &self.min_persisted_replication_offset()?,
-            )?)),
+            DomainRequest::RequestMinPersistedReplicationOffset { catalog } => Ok(Some(
+                bincode::serialize(&self.min_persisted_replication_offset(catalog.as_ref())?)?,
+            )),
             DomainRequest::RequestReplicationOffsets => {
                 Ok(Some(bincode::serialize(&self.replication_offsets())?))
             }
             DomainRequest::RequestSnapshottingTables => {
                 Ok(Some(bincode::serialize(&self.snapshotting_base_nodes())?))
             }
-            DomainRequest::RequestNodeSizes => self.handle_request_node_sizes(),
             DomainRequest::RequestReplayPaths => {
                 let paths: BTreeMap<Tag, ReplayPath> = (&self.replay_paths)
                     .into_iter()
@@ -2698,6 +2813,7 @@ impl Domain {
                                 path: path.path.clone(),
                                 notify_done: path.notify_done,
                                 trigger: path.trigger.clone(),
+                                constants: path.constants.clone(),
                             },
                         )
                     })
@@ -2763,14 +2879,21 @@ impl Domain {
             return Ok(());
         };
 
-        let tags = self.find_tags(
-            &keys,
-            cols,
-            Destination(node),
-            Target(node),
-            None,
-            "eviction",
-        )?;
+        let tags = self
+            .find_tags(
+                &keys,
+                cols,
+                Destination(node),
+                Target(node),
+                None,
+                "eviction",
+            )
+            .inspect_err(|_| {
+                antithesis_sdk::assert_unreachable!(
+                    "eviction found no replay path for a key",
+                    &serde_json::json!({ "node": node.id(), "cols": cols })
+                );
+            })?;
 
         for tag in tags {
             if self.replay_paths[tag].trigger.is_local() {
@@ -2802,96 +2925,55 @@ impl Domain {
         tag: Tag,
         keys: Vec<KeyComparison>,
     ) -> ReadySetResult<()> {
-        let (src, index, dst) = self.lookup_replay(tag)?;
-        let Some(node) = Self::get_node(&self.nodes, src)? else {
-            return Ok(());
-        };
+        let (src, index, dst, _) = Self::lookup_replay(&self.replay_paths, tag)?;
 
-        let is_base = node.is_base();
-        drop(node);
-
-        if is_base {
+        // A source whose state is not partial (a base table or a fully materialized node) holds
+        // every key, so it is never a target of eviction: only the path below it evicts.
+        let source_is_partial = self.state.get(src).is_some_and(|state| state.is_partial());
+        if !source_is_partial {
             self.handle_eviction_keys(ex, dst, tag, keys)?;
         } else {
-            let cols = &index.columns;
-            let is_generated = self.replay_paths.columns_are_generated(src, cols);
-            let mut evictions: HashMap<_, Vec<KeyComparison>> = Default::default();
-            let column_indices: Arc<[_]> = Arc::from(cols.as_slice());
-
-            for key in keys {
-                let m = ColumnMiss {
+            let column_indices: Arc<[_]> = Arc::from(index.columns.as_slice());
+            let mut misses = keys
+                .into_iter()
+                .map(|key| ColumnMiss {
                     node: src,
                     column_indices: Arc::clone(&column_indices),
                     missed_keys: vec1![key],
-                };
-                let keys = if is_generated {
-                    // No need to store remapping; if it's not there, we don't have the key.
-                    let mut missed_keys = self.nodes[src].borrow_mut().handle_upquery(m)?;
-                    missed_keys.retain(|upstream_miss| {
-                        self.state
-                            .get(upstream_miss.node)
-                            .map(|state| state.is_partial())
-                            .unwrap_or(false)
-                    });
+                })
+                .collect::<Vec<_>>();
+            let mut evictions: HashMap<_, Vec<KeyComparison>> = Default::default();
 
-                    if let Some(Join(join)) = self.nodes[src].borrow_mut().as_mut_internal() {
-                        let other_side = join.side_to_trigger_upquery().other_side();
-                        missed_keys.iter_mut().for_each(|miss| {
-                            match other_side {
-                                Side::Left => {
-                                    if join.node_is_lhs(miss.node) {
-                                        // lookup the remapped key for the right side
-                                        if let Some(remapped_keys) = self.remapped_keys.get(
-                                            src,
-                                            cols,
-                                            miss.node,
-                                            &miss.column_indices,
-                                            &miss.missed_keys,
-                                        ) {
-                                            let mut column_indices = join.on_left();
-                                            column_indices.extend_from_slice(&miss.column_indices);
-                                            miss.column_indices = column_indices.into();
-                                            if let Ok(remapped_keys_vec1) =
-                                                Vec1::try_from_vec(remapped_keys)
-                                            {
-                                                miss.missed_keys = remapped_keys_vec1;
-                                            }
-                                        }
-                                    }
-                                }
-                                Side::Right => {
-                                    if join.node_is_rhs(miss.node) {
-                                        // lookup the remapped key for the left side
-                                        if let Some(remapped_keys) = self.remapped_keys.get(
-                                            src,
-                                            cols,
-                                            miss.node,
-                                            &miss.column_indices,
-                                            &miss.missed_keys,
-                                        ) {
-                                            let mut column_indices = join.on_right();
-                                            column_indices.extend_from_slice(&miss.column_indices);
-                                            miss.column_indices = column_indices.into();
-                                            if let Ok(remapped_keys_vec1) =
-                                                Vec1::try_from_vec(remapped_keys)
-                                            {
-                                                miss.missed_keys = remapped_keys_vec1;
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        });
-                    }
-                    missed_keys
-                } else {
-                    vec![m]
-                };
-
-                for m in keys {
-                    let e = evictions.entry((m.node, m.column_indices)).or_default();
+            // Replay paths fill columns that a node generates from that node's inputs, so a key
+            // in such columns is split, as an upquery splits it, until each part is in an index
+            // that replay paths fill. A join upqueries each input whose state is partial on that
+            // input's part of a straddled key, so that part is the key to evict there. The input
+            // can be a straddled join that generates the columns of its part in turn.
+            while let Some(m) = misses.pop() {
+                let node = m.node;
+                if !self
+                    .replay_paths
+                    .columns_are_generated(node, &*m.column_indices)
+                {
+                    let e = evictions.entry((node, m.column_indices)).or_default();
                     e.extend(m.missed_keys);
+                    continue;
                 }
+                if node != src {
+                    assert_reachable!("an eviction splits the part of a straddled key again");
+                }
+                // No need to store remapping; if it's not there, we don't have the key.
+                let mut missed_keys = self.nodes[node].borrow_mut().handle_upquery(m)?;
+                missed_keys.retain(|upstream_miss| {
+                    self.state
+                        .get(upstream_miss.node)
+                        .map(|state| state.is_partial())
+                        .unwrap_or(false)
+                });
+                if !missed_keys.is_empty() && self.nodes[node].borrow().is_join().unwrap_or(false) {
+                    assert_reachable!("an eviction splits a straddled key onto a join input");
+                }
+                misses.extend(missed_keys);
             }
 
             for ((target, cols), keys) in evictions {
@@ -3052,9 +3134,43 @@ impl Domain {
             Packet::RequestEviction(pkt) => {
                 self.handle_request_eviction(executor, pkt)?;
             }
+            Packet::WriteBarrier(pkt) => self.handle_write_barrier(executor, pkt)?,
+            Packet::RemoveEgressTx(pkt) => {
+                // A later request can drop the egress node before this packet arrives.
+                let mut node = Self::get_node(&self.nodes, pkt.egress_node)?;
+                if let Some(egress) = node.as_mut().and_then(|n| n.as_mut_egress()) {
+                    egress.remove_tx(pkt.ingress_node);
+                }
+            }
         }
 
         Ok(())
+    }
+
+    /// Passes a write barrier on to every domain fed by its node. Updates leave this domain
+    /// through the same egresses, in order, so each of those domains has applied them by the time
+    /// the barrier reaches it.
+    fn handle_write_barrier(
+        &mut self,
+        ex: &mut dyn Executor,
+        pkt: WriteBarrier,
+    ) -> ReadySetResult<()> {
+        let barrier = pkt.barrier.map(|c| Barrier::new(ex, c));
+
+        let mut seen = HashSet::new();
+        let mut pending = vec![pkt.node];
+        while let Some(node) = pending.pop() {
+            let Some(n) = self.nodes.get(node).filter(|_| seen.insert(node)) else {
+                continue;
+            };
+            let n = n.borrow();
+            if let Some(egress) = n.as_egress() {
+                egress.send_write_barrier(ex);
+            }
+            pending.extend_from_slice(n.children());
+        }
+
+        barrier.map_or(Ok(()), |b| b.flush(ex))
     }
 
     /// Timed purges happen when [`FrontierStrategy`] is not None, in which case all keys
@@ -3144,23 +3260,60 @@ impl Domain {
 
     /// Lookup the provided keys one by one, returns a vector of results, the set of the hit keys
     /// and a set of the misses
+    ///
+    /// Where a replay path fills `index`, a key misses at a hole there even if an index on a subset
+    /// of its columns holds the key's rows: an eviction from that other index would not reach the
+    /// entries this replay fills, while one from `index` does. An index that no replay path fills,
+    /// as one on the columns a node generates from another of its own indexes, is read through the
+    /// indexes under it.
     fn do_lookup_iter<'a>(
         &self,
         state: &'a MaterializedNodeState,
-        cols: &[usize],
+        source: LocalNodeIndex,
+        index: &Index,
         mut keys: ReplayKeys,
     ) -> ReadySetResult<StateLookupResult<'a>> {
+        let cols = &index.columns[..];
+        let filled_by_replay = OnceCell::new();
         let mut records = Vec::new();
         let mut replay_keys = HashSet::new();
         // Drain misses, and keep the hits
         keys.retain(|key| match key {
             KeyComparisonRef::Equal(equal) => {
-                match state.lookup(cols, &PointKey::from((*equal).clone())) {
+                let point = PointKey::from((*equal).clone());
+                let mut subset_probed = false;
+                let found = match state.lookup_in_index(cols, &point) {
+                    LookupResult::Missing
+                        if !*filled_by_replay
+                            .get_or_init(|| self.replay_paths.fills(source, index)) =>
+                    {
+                        if self.nodes[source].borrow().is_join().unwrap_or(false) {
+                            antithesis_sdk::assert_unreachable!(
+                                "a join's unfilled index is read through a subset index",
+                                &serde_json::json!({ "node": source.id(), "columns": cols })
+                            );
+                        }
+                        subset_probed = true;
+                        state.lookup(cols, &point)
+                    }
+                    found => found,
+                };
+                match found {
                     LookupResult::Some(record) => {
                         records.push(record);
                         true
                     }
                     LookupResult::Missing => {
+                        // Only failure-injection builds run this probe, because it only feeds
+                        // the assertion.
+                        if cfg!(feature = "failure_injection")
+                            && !subset_probed
+                            && state.lookup(cols, &point).is_some()
+                        {
+                            assert_reachable!(
+                                "replay missed at its index while a subset index held the key"
+                            );
+                        }
                         replay_keys
                             .insert(ReplayMiss::Point(KeyComparison::Equal((*equal).clone())));
                         false
@@ -3199,18 +3352,18 @@ impl Domain {
         &self,
         state: &MaterializedNodeState,
         source: LocalNodeIndex,
-        cols: &[usize],
+        index: &Index,
         keys: ReplayKeys,
     ) -> ReadySetResult<(Vec<Record>, ReplayKeys, HashSet<ReplayMiss>)> {
         let (records, found_keys, replay_keys) = if let Some(state) = state.as_persistent() {
-            let records = self.do_lookup_multi(state, cols, &keys);
+            let records = self.do_lookup_multi(state, &index.columns, &keys);
             (records, keys, HashSet::new()) // can't miss
         } else {
             let StateLookupResult {
                 records,
                 found_keys,
                 replay_keys,
-            } = self.do_lookup_iter(state, cols, keys)?;
+            } = self.do_lookup_iter(state, source, index, keys)?;
             (records, found_keys, replay_keys)
         };
 
@@ -3224,21 +3377,30 @@ impl Domain {
         Ok((seeded, found_keys, replay_keys))
     }
 
-    // returns (src, index, dst)
-    fn lookup_replay(&self, tag: Tag) -> ReadySetResult<(LocalNodeIndex, Index, LocalNodeIndex)> {
-        match &self.replay_paths[tag] {
+    // returns (src, index, dst, constants)
+    fn lookup_replay(
+        paths: &ReplayPaths,
+        tag: Tag,
+    ) -> ReadySetResult<(
+        LocalNodeIndex,
+        Index,
+        LocalNodeIndex,
+        Option<&ReplayConstants>,
+    )> {
+        match &paths[tag] {
             ReplayPath {
                 source: Some(src),
                 trigger: TriggerEndpoint::Start(index) | TriggerEndpoint::Local(index),
                 path,
+                constants,
                 ..
-            } => Ok((*src, index.clone(), path[0].node)),
+            } => Ok((*src, index.clone(), path[0].node, constants.as_ref())),
             _ => internal!(),
         }
     }
 
     fn seed_all(&mut self, ex: &mut dyn Executor, pkt: RequestPartialReplay) -> ReadySetResult<()> {
-        let (src, index, dst) = self.lookup_replay(pkt.tag)?;
+        let (src, index, dst, constants) = Self::lookup_replay(&self.replay_paths, pkt.tag)?;
         let Some(node) = Self::get_node(&self.nodes, src)? else {
             return Ok(());
         };
@@ -3253,12 +3415,26 @@ impl Domain {
         if node.is_base() {
             self.metrics
                 .inc_base_table_lookups(&pkt.cache_name, node.name());
+            if let Some(constants) = constants {
+                let lookups = constants.lookups_per_key() * pkt.keys.len();
+                self.metrics
+                    .inc_base_table_constant_lookups(&pkt.cache_name, node.name(), lookups);
+            }
         }
         drop(node);
 
         let keys = pkt.keys.into_iter().collect();
-        let (records, found_keys, replay_keys) =
-            self.do_lookup(state, src, &index.columns, keys)?;
+        let (records, found_keys, replay_keys) = match constants {
+            // Look up each key once per combination of the constants
+            Some(constants) => {
+                let prefixed = constants.prefixed_keys(&keys);
+                let (records, ..) = self.do_lookup(state, src, constants.index(), prefixed)?;
+                // Only a base table gets constants, and a base table has all its rows, so nothing
+                // misses and all requested keys count as found
+                (records, keys, HashSet::new())
+            }
+            None => self.do_lookup(state, src, &index, keys)?,
+        };
 
         if !replay_keys.is_empty() {
             trace!(%pkt.tag, ?replay_keys, "replay request miss");
@@ -3503,6 +3679,10 @@ impl Domain {
                         .tags_for_generated_columns(segment.node, cols)
                 });
 
+                // The redos whose last hole this straddled half fills
+                let mut straddled_fills: Vec<Redo> = Vec::new();
+                let is_join = matches!(n.as_internal(), Some(Join(_)));
+
                 // are we about to fill a hole?
                 if let Some(backfill_keys) = &backfill_keys {
                     if is_target {
@@ -3526,7 +3706,7 @@ impl Domain {
                                 }
                             }
                         }
-                    } else if tags_for_generated.is_some() {
+                    } else if let Some(tags) = &tags_for_generated {
                         // If we're processing a replay that ends at a set of generated
                         // columns, and there's some downstream replay that's waiting on us,
                         // we need to mark that downstream replay's key as filled before
@@ -3567,21 +3747,49 @@ impl Domain {
                                         for redo in redos {
                                             // Are we about to satisfy the last hole
                                             // this redo was waiting for?
-                                            if waiting.holes.get(redo) == Some(&1) {
-                                                trace!(
-                                                    key = ?redo.replay_key,
-                                                    tag = ?redo.tag,
-                                                    local = %segment.node,
-                                                    "Marking remapped hole filled"
-                                                );
-                                                state.mark_filled(redo.replay_key.clone(), redo.tag)
+                                            if waiting.holes.get(redo) != Some(&1) {
+                                                continue;
                                             }
+                                            if is_join {
+                                                // A join fills only keys of the index this
+                                                // path replays to, and a range key filled since
+                                                // this redo missed already holds its rows.
+                                                let trigger = &self.replay_paths[redo.tag].trigger;
+                                                if !tags.contains(&redo.tag)
+                                                    || range_key_filled(
+                                                        state,
+                                                        trigger,
+                                                        &redo.replay_key,
+                                                    )
+                                                {
+                                                    continue;
+                                                }
+                                                straddled_fills.push(redo.clone());
+                                            }
+                                            trace!(
+                                                key = ?redo.replay_key,
+                                                tag = ?redo.tag,
+                                                local = %segment.node,
+                                                "Marking remapped hole filled"
+                                            );
+                                            state.mark_filled(redo.replay_key.clone(), redo.tag)
                                         }
                                     }
                                 }
                             }
                         }
                     }
+                }
+
+                if let Some(Join(join)) = n.as_mut_internal() {
+                    // Several redos can wait on one key; the join emits its rows once.
+                    join.set_straddled_fills(
+                        straddled_fills
+                            .iter()
+                            .map(|r| r.replay_key.clone())
+                            .unique()
+                            .collect(),
+                    );
                 }
 
                 // process the current message in this node
@@ -3599,6 +3807,20 @@ impl Domain {
                         auxiliary_node_states: &mut self.auxiliary_node_states,
                     },
                 )?;
+
+                // A filled key that could not be paired holds no rows, so it becomes a hole again
+                // and its redo, which this replay finishes, misses on it and replays both halves.
+                if let Some(Join(join)) = n.as_mut_internal() {
+                    let unpaired = join.take_straddled_unpaired();
+                    if let Some(state) = self.state.get_mut(segment.node) {
+                        for redo in straddled_fills
+                            .iter()
+                            .filter(|r| unpaired.contains(&r.replay_key))
+                        {
+                            state.mark_hole(&redo.replay_key, redo.tag);
+                        }
+                    }
+                }
 
                 let misses = &process_result.misses;
 
@@ -4287,6 +4509,54 @@ impl Domain {
     ) -> ReadySetResult<usize> {
         let mut bytes_freed = 0;
 
+        let joined =
+            Self::rows_joined_with_evicted_keys(node, index, keys, nodes, state, replay_paths)?;
+        if !joined.is_empty() {
+            assert_reachable!("eviction from a join input evicts the rows the join paired with it");
+        }
+        for (tag, keys) in joined {
+            let path = &replay_paths[tag];
+            let keys = keys.into_iter().collect::<Vec<_>>();
+            bytes_freed += Self::walk_path(
+                &path.path[..],
+                &keys,
+                tag,
+                shard,
+                nodes,
+                reader_write_handles,
+                ex,
+                auxiliary_node_states,
+            )?;
+            // `walk_path` evicted the path's readers and sent the eviction on to later domains. A
+            // partial state that ends the path in this domain is evicted here, then its dependents.
+            let destination = path.last_segment();
+            let Some(result) = state
+                .get_mut(destination.node)
+                .and_then(|s| s.evict_keys(tag, &keys))
+            else {
+                continue;
+            };
+            bytes_freed += result.bytes_freed;
+            if result.bytes_freed > 0
+                && let Some(index) = destination.partial_index.as_ref()
+            {
+                bytes_freed += Self::trigger_downstream_evictions(
+                    index,
+                    &keys,
+                    destination.node,
+                    ex,
+                    not_ready,
+                    replay_paths,
+                    shard,
+                    state,
+                    reader_write_handles,
+                    nodes,
+                    remapped_keys,
+                    auxiliary_node_states,
+                )?;
+            }
+        }
+
         for (tag, path, keys) in
             replay_paths.downstream_dependent_paths(node, index, keys, remapped_keys)
         {
@@ -4371,6 +4641,102 @@ impl Domain {
             }
         }
         Ok(bytes_freed)
+    }
+
+    /// Finds the joins that look up `node` on `index`, directly or through stateless nodes they
+    /// query through, and the rows of each join's other input that match `keys`. Returns those
+    /// rows' keys in each replay path through the join that is keyed on the other input's columns.
+    /// Those paths fill the rows' downstream entries.
+    fn rows_joined_with_evicted_keys(
+        node: LocalNodeIndex,
+        index: &Index,
+        keys: &[KeyComparison],
+        nodes: &DomainNodes,
+        state: &StateMap,
+        replay_paths: &ReplayPaths,
+    ) -> ReadySetResult<BTreeMap<Tag, HashSet<KeyComparison>>> {
+        let mut reads = vec![];
+        let mut inputs = vec![node];
+        while let Some(input) = inputs.pop() {
+            for &child in nodes[input].borrow().children() {
+                if !state.contains_key(child) && nodes[child].borrow().can_query_through() {
+                    inputs.push(child);
+                } else {
+                    reads.push((input, child));
+                }
+            }
+        }
+        let mut joined: BTreeMap<Tag, HashSet<KeyComparison>> = BTreeMap::new();
+        for (input, child) in reads {
+            let candidate = nodes[child].borrow();
+            let Some(Join(join)) = candidate.as_internal() else {
+                continue;
+            };
+            let (other, looked_up, columns) = if join.node_is_lhs(input) {
+                (join.rhs(), join.on_left(), join.on_right())
+            } else {
+                (join.lhs(), join.on_right(), join.on_left())
+            };
+            if Self::columns_queried_through(input, &looked_up, node, nodes).as_ref()
+                != Some(&index.columns)
+            {
+                continue;
+            }
+            let paths = replay_paths.paths_through(&candidate, other.as_global());
+            if paths.is_empty() {
+                continue;
+            }
+            for key in keys {
+                // Skip range evictions, which a BTree reader sends upstream, because the other
+                // input's weak index answers only point lookups.
+                let KeyComparison::Equal(values) = key else {
+                    continue;
+                };
+                let key = PointKey::from(values.iter().cloned());
+                let rows =
+                    match join.lookup(*other, &columns, &key, nodes, state, LookupMode::Weak)? {
+                        IngredientLookupResult::Records(rows) => rows,
+                        IngredientLookupResult::Miss => continue,
+                    };
+                for row in rows {
+                    let row = row?;
+                    for (tag, path_columns) in &paths {
+                        let key = path_columns
+                            .iter()
+                            .map(|&c| row[c].clone())
+                            .collect::<Vec<_>>();
+                        let key = KeyComparison::try_from(key)
+                            .map_err(|_| internal_err!("Replay path {tag:?} has an empty key"))?;
+                        joined.entry(*tag).or_default().insert(key);
+                    }
+                }
+            }
+        }
+        Ok(joined)
+    }
+
+    /// The columns of `ancestor` that a lookup of `columns` in `node` reads, when `node` queries
+    /// through to `ancestor`.
+    fn columns_queried_through(
+        mut node: LocalNodeIndex,
+        columns: &[usize],
+        ancestor: LocalNodeIndex,
+        nodes: &DomainNodes,
+    ) -> Option<Vec<usize>> {
+        let mut columns = columns.to_vec();
+        while node != ancestor {
+            let n = nodes[node].borrow();
+            if !n.can_query_through() {
+                return None;
+            }
+            let (&[parent], ColumnSource::ExactCopy(source)) =
+                (n.parents(), n.column_source(&columns))
+            else {
+                return None;
+            };
+            (node, columns) = (parent, source.columns);
+        }
+        Some(columns)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -4554,7 +4920,6 @@ impl Domain {
             }
 
             debug!(%freed, %node, "evicted from node");
-            self.state_size.fetch_sub(freed, Ordering::AcqRel);
             total_freed += freed;
         }
 
@@ -4580,7 +4945,7 @@ impl Domain {
             .iter()
             .position(|ps| ps.node == dst)
             .ok_or_else(|| ReadySetError::NoSuchNode(dst.id()))?;
-        let aux_freed = Self::walk_path(
+        Self::walk_path(
             &path[i..],
             &keys,
             tag,
@@ -4590,9 +4955,6 @@ impl Domain {
             ex,
             &mut self.auxiliary_node_states,
         )?;
-        if aux_freed > 0 {
-            self.state_size.fetch_sub(aux_freed, Ordering::AcqRel);
-        }
 
         match trigger {
             TriggerEndpoint::End { .. } | TriggerEndpoint::Local(..) => {
@@ -4613,9 +4975,8 @@ impl Domain {
                 })?;
 
                 trace!(local = %destination, ?keys, ?tag, "Evicting keys");
-                if let Some(result) = self.state[destination].evict_keys(tag, &keys) {
-                    let mut freed = result.bytes_freed;
-                    freed += Self::trigger_downstream_evictions(
+                if self.state[destination].evict_keys(tag, &keys).is_some() {
+                    Self::trigger_downstream_evictions(
                         &index,
                         &keys[..],
                         destination,
@@ -4629,7 +4990,6 @@ impl Domain {
                         &mut self.remapped_keys,
                         &mut self.auxiliary_node_states,
                     )?;
-                    self.state_size.fetch_sub(freed, Ordering::AcqRel);
                 }
             }
             TriggerEndpoint::None | TriggerEndpoint::Start(_) => {}
@@ -4675,10 +5035,6 @@ impl Domain {
                                 }
                             };
                             let freed = state.mark_hole(&key_comparison)?;
-                            // TODO(REA-2682): Should reader evictions be accounted for in
-                            // self.state_size anyways? They're not when we evict during
-                            // walk_path().
-                            //
                             // Don't return an evicted key if there was no eviction
                             (freed, if freed > 0 { Some(key) } else { None })
                         }
@@ -4745,7 +5101,6 @@ impl Domain {
                 };
 
                 debug!(%freed, %destination, "evicted from node");
-                self.state_size.fetch_sub(freed, Ordering::AcqRel);
                 Ok(eviction)
             }
             TriggerEndpoint::None | TriggerEndpoint::Start { .. } => {
@@ -4783,48 +5138,63 @@ impl Domain {
         self.index()
     }
 
-    pub fn update_state_sizes(&mut self) {
-        let mut reader_size = 0;
-        let total = self
-            .nodes
-            .values()
-            .map(|nd| {
-                let n = &*nd.borrow();
-                let local_index = n.local_addr();
+    /// Update this domain's [`PublishedState`] and the size metrics of its readers. This runs after
+    /// each event, so it must not iterate over rows.
+    pub fn publish_state(&self) {
+        *self
+            .published
+            .replication_offsets
+            .lock()
+            .expect("poisoned mutex") = self.replication_offsets();
 
-                if n.is_reader() {
-                    // We are a reader, which has its own kind of state
-                    let mut size = 0;
-                    if let Some(wh) = self.reader_write_handles.get(local_index)
-                        && wh.is_partial()
-                    {
-                        size = wh.deep_size_of();
-                        reader_size += size;
-                    }
-
-                    self.metrics.set_reader_state_size(n.name(), size);
-                    size
-                } else {
-                    // Not a reader, state is with domain. Auxiliary operator state is memory the
-                    // materialized state does not cover but the same evictions release, so it
-                    // counts toward the same partial total.
-                    self.state
-                        .get(local_index)
-                        .filter(|state| state.is_partial())
-                        .map(|s| {
-                            s.deep_size_of()
-                                + self
-                                    .auxiliary_node_states
-                                    .get(local_index)
-                                    .map_or(0, SizeOf::deep_size_of)
-                        })
-                        .unwrap_or(0)
-                }
-            })
-            .sum();
-
-        self.state_size.store(total, Ordering::Release);
-        // no response sent, as worker will read the atomic
+        let mut node_sizes = self.published.node_sizes.lock().expect("poisoned mutex");
+        node_sizes.clear();
+        let (mut partial, mut full) = (0, 0);
+        for (node, wh) in self.reader_write_handles.iter() {
+            let size = wh.update_size_metric();
+            if wh.is_partial() {
+                partial += size;
+            } else {
+                full += size;
+            }
+            let node_size = PublishedNodeSize::InMemory(NodeSize {
+                key_count: KeyCount::ExactKeyCount(wh.len()),
+                bytes: NodeMaterializedSize(size),
+            });
+            node_sizes.push((self.nodes[node].borrow().global_addr(), node_size));
+        }
+        for (node, state) in self.state.iter() {
+            // Persistent state lives on disk, so it doesn't count toward memory.
+            let memory = match state {
+                MaterializedNodeState::Memory(ms) => ms.deep_size_of(),
+                _ => 0,
+            };
+            // Auxiliary operator state is memory the materialized state does not cover, so it
+            // counts with its node's state.
+            let auxiliary_bytes = self
+                .auxiliary_node_states
+                .get(node)
+                .map_or(0, SizeOf::deep_size_of);
+            let size = memory + auxiliary_bytes;
+            if state.is_partial() {
+                partial += size;
+            } else {
+                full += size;
+            }
+            let node_size = match state {
+                MaterializedNodeState::Persistent(ps) => PublishedNodeSize::Persistent {
+                    reader: Arc::clone(ps.size_reader()),
+                    auxiliary_bytes,
+                },
+                _ => PublishedNodeSize::InMemory(NodeSize {
+                    key_count: state.key_count(),
+                    bytes: NodeMaterializedSize(size),
+                }),
+            };
+            node_sizes.push((self.nodes[node].borrow().global_addr(), node_size));
+        }
+        self.published.partial.store(partial, Ordering::Release);
+        self.published.full.store(full, Ordering::Release);
     }
 
     pub fn estimated_base_tables_size(&self) -> usize {
@@ -4845,12 +5215,13 @@ impl Domain {
 
     pub fn min_persisted_replication_offset(
         &self,
+        catalog: Option<&SqlIdentifier>,
     ) -> ReadySetResult<BaseTableState<PersistencePoint>> {
         let mut cur_min = PersistencePoint::Persisted;
 
         for (idx, n) in self.nodes.iter() {
             let node = n.borrow();
-            if node.is_base() && !node.is_dropped() {
+            if node.is_base() && !node.is_dropped() && node.name().catalog.as_ref() == catalog {
                 if let Some(state) = self.state.get(idx) {
                     match (&mut cur_min, state.persisted_up_to()?) {
                         (_, PersistencePoint::Persisted) => continue,
@@ -4939,10 +5310,6 @@ impl Domain {
             self.handle(message, executor)?;
         }
 
-        if self.aggressively_update_state_sizes {
-            self.update_state_sizes();
-        }
-
         if !self.wait_time.is_running() {
             self.wait_time.start();
         }
@@ -4974,10 +5341,6 @@ impl Domain {
 
         if !self.timed_purges.is_empty() {
             self.handle_timed_purges()?;
-        }
-
-        if self.aggressively_update_state_sizes {
-            self.update_state_sizes();
         }
 
         if !self.wait_time.is_running() {
@@ -5089,31 +5452,67 @@ impl Barrier {
     }
 
     fn send(&self, ex: &mut dyn Executor, rep: DomainIndex, mut msg: Packet, credits: u128) {
-        let slot = match msg {
-            Packet::Evict(ref mut e) => &mut e.barrier,
-            Packet::RequestEvictionFromReader(ref mut e) => &mut e.barrier,
-            Packet::RequestEviction(ref mut e) => &mut e.barrier,
-            ref pkt => {
-                warn!("unexpected packet type during eviction: {:?}", pkt);
-                ex.barrier_credit(BarrierCredit {
-                    id: self.credit.id,
-                    credits,
-                });
-                ex.send(rep, msg);
-                return;
-            }
-        };
-        *slot = Some(BarrierCredit {
+        let credit = BarrierCredit {
             id: self.credit.id,
             credits,
-        });
+        };
+        if let Some(slot) = msg.barrier_mut() {
+            *slot = Some(credit);
+        } else {
+            warn!(?msg, "Packet without a barrier slot sent under a barrier");
+            ex.barrier_credit(credit);
+        }
         ex.send(rep, msg);
     }
+}
+
+/// Whether the range `key` is filled in the BTree index of `state` that `trigger` starts from.
+fn range_key_filled(
+    state: &MaterializedNodeState,
+    trigger: &TriggerEndpoint,
+    key: &KeyComparison,
+) -> bool {
+    let (
+        KeyComparison::Range(range),
+        TriggerEndpoint::Start(index) | TriggerEndpoint::Local(index),
+    ) = (key, trigger)
+    else {
+        return false;
+    };
+    index.index_type == IndexType::BTreeMap
+        && state
+            .lookup_range(&index.columns, &RangeKey::from(range))
+            .is_some()
 }
 
 #[cfg(test)]
 mod test {
     use super::*;
+    use crate::node::special::Egress;
+
+    /// A domain that exits while its base table's state initializes, as at shutdown, leaves the
+    /// state no reader. That ends the initialization without an error, which would abort the
+    /// process.
+    #[tokio::test]
+    async fn base_table_state_outliving_its_domain_is_no_error() {
+        let (sender, receiver) = tokio::sync::mpsc::channel(1);
+        drop(receiver);
+        let (table_status_tx, _table_status_rx) = tokio::sync::mpsc::unbounded_channel();
+        initialize_state(
+            LocalNodeIndex::make(0),
+            HashSet::new(),
+            "base_table_state_outliving_its_domain_is_no_error".to_owned(),
+            None,
+            Relation::from("t"),
+            vec![],
+            vec![],
+            PersistenceParameters::default(),
+            sender,
+            table_status_tx,
+        )
+        .await
+        .expect("a domain that has exited takes no state");
+    }
 
     const BID: u128 = 666;
     const CREDITS: u128 = 0x40000000000000000000000000000000;
@@ -5194,5 +5593,131 @@ mod test {
             }
             out.send(fake_addr(), Packet::Spin);
         });
+    }
+
+    #[test]
+    fn write_barrier_credit_is_split_among_egress_targets() {
+        let targets = [(1, 3), (2, 4), (2, 5)]
+            .map(|(domain, node)| (DomainIndex::new(domain), LocalNodeIndex::make(node)));
+        let mut egress = Egress::default();
+        for (i, (domain, node)) in targets.into_iter().enumerate() {
+            egress.add_tx(EgressTx::new(NodeIndex::new(i), node, domain, 0));
+        }
+
+        let mut out = Outboxes::new();
+        let b = Barrier::new(&mut out, fake_credit());
+        egress.send_write_barrier(&mut out);
+        b.flush(&mut out).unwrap();
+
+        let mut reached = Vec::new();
+        let mut total = 0;
+        for (domain, pkts) in out.take_messages() {
+            for pkt in pkts {
+                let Packet::WriteBarrier(WriteBarrier { node, barrier }) = pkt else {
+                    panic!("unexpected packet {pkt:?}");
+                };
+                let credit = barrier.expect("downstream packet must carry a credit");
+                assert_eq!(credit.id, BID);
+                total += credit.credits;
+                reached.push((domain, node));
+            }
+        }
+        reached.sort();
+
+        assert_eq!(reached, targets);
+        assert_eq!(total, CREDITS);
+        assert_eq!(out.take_barrier_credits(), vec![]);
+    }
+
+    fn relation(schema: Option<&str>, name: &str) -> Relation {
+        Relation::new(schema.map(Into::into), name.into())
+    }
+
+    fn relation_in(catalog: &str, schema: Option<&str>, name: &str) -> Relation {
+        let mut table = relation(schema, name);
+        table.catalog = Some(catalog.into());
+        table
+    }
+
+    #[test]
+    fn base_table_file_name_keeps_plain_names() {
+        for table in [relation(Some("public"), "t"), relation(None, "t")] {
+            assert_eq!(
+                Some(base_table_file_name("my-prefix", &table, 1)),
+                legacy_base_table_file_name("my-prefix", &table, 1),
+            );
+        }
+        assert_eq!(
+            base_table_file_name("my-prefix", &relation(Some("public"), "t"), 1),
+            "my_prefix-public-t-1"
+        );
+    }
+
+    #[test]
+    fn base_table_file_name_escapes_separators() {
+        assert_eq!(
+            base_table_file_name("readyset", &relation(Some("a-b"), "c=d/e"), 0),
+            "readyset-a=2Db-c=3Dd=2Fe-0"
+        );
+    }
+
+    #[test]
+    fn base_table_file_name_includes_catalog() {
+        assert_eq!(
+            base_table_file_name("readyset", &relation_in("db2", Some("public"), "t"), 0),
+            "readyset-db2-public-t-0"
+        );
+        assert_eq!(
+            base_table_file_name("readyset", &relation_in("my-db", Some("public"), "t"), 0),
+            "readyset-my=2Ddb-public-t-0"
+        );
+        assert_eq!(
+            legacy_base_table_file_name("readyset", &relation_in("db2", Some("public"), "t"), 0),
+            None
+        );
+    }
+
+    #[test]
+    fn base_table_file_names_are_distinct() {
+        let names = [
+            relation(Some("a-b"), "c"),
+            relation(Some("a"), "b-c"),
+            relation(None, "a-b-c"),
+            relation(Some("a"), "b=2Dc"),
+            relation(Some("a-"), "b"),
+            relation(Some("a"), "-b"),
+            relation(Some("a"), "b"),
+            relation_in("a", None, "b"),
+            relation_in("a", Some(""), "b"),
+            relation_in("a", Some("="), "b"),
+            relation_in("a", Some("b"), "c"),
+            relation_in("a-b", Some("c"), "d"),
+        ]
+        .map(|table| base_table_file_name("readyset", &table, 0));
+        assert!(names.iter().all_unique(), "{names:?}");
+    }
+
+    /// A range key that another redo filled keeps its rows when it is filled again, so a
+    /// straddled join emitting them again would double them. Such a key counts as filled; a
+    /// point key, a partly filled range and a hash index do not.
+    #[test]
+    fn filled_range_key_is_filled() {
+        let index = Index::btree_map(vec![0, 1]);
+        let trigger = TriggerEndpoint::Local(index.clone());
+        let mut state = MaterializedNodeState::Memory(MemoryState::default());
+        state.add_index(index, Some(vec![Tag::new(1)]));
+        let range = |lower: i32, upper: i32| {
+            KeyComparison::from_range(
+                &(vec1![1.into(), lower.into()]..=vec1![1.into(), upper.into()]),
+            )
+        };
+        state.mark_filled(range(1, 5), Tag::new(1));
+        assert!(range_key_filled(&state, &trigger, &range(1, 5)));
+        assert!(range_key_filled(&state, &trigger, &range(2, 3)));
+        assert!(!range_key_filled(&state, &trigger, &range(4, 9)));
+        let point = KeyComparison::from(vec1![1.into(), 2.into()]);
+        assert!(!range_key_filled(&state, &trigger, &point));
+        let hash = TriggerEndpoint::Local(Index::hash_map(vec![0, 1]));
+        assert!(!range_key_filled(&state, &hash, &range(1, 5)));
     }
 }

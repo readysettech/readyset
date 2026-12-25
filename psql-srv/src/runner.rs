@@ -3,16 +3,20 @@ use std::time::Duration;
 
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::time::{timeout_at, Instant};
-use tokio_native_tls::TlsAcceptor;
-use tracing::{debug, error, info};
+use tracing::{debug, error, info, warn};
 
 use database_utils::TlsMode;
+use readyset_tls::TlsAcceptor;
 
 use crate::channel::Channel;
 use crate::error::Error;
 use crate::message::FrontendMessage;
 use crate::protocol::Protocol;
-use crate::PsqlBackend;
+use crate::{PsqlBackend, ALPN_PROTOCOL};
+
+/// The first byte of a TLS handshake record. A client using direct TLS negotiation sends one
+/// first, where a startup message or SSLRequest would start with the high byte of its length.
+const TLS_HANDSHAKE_RECORD: u8 = 0x16;
 
 /// A helper struct that can be used to run a `Protocol` on a `Backend` and `Channel`.
 pub struct Runner<B: PsqlBackend, C> {
@@ -26,11 +30,10 @@ pub struct Runner<B: PsqlBackend, C> {
     enable_statement_logging: bool,
 }
 
-/// Indicates whether the client is initiating a TLS connection, or the client has closed the
-/// stream.
+/// Indicates whether the client is initiating a TLS connection, or the session has ended.
 #[derive(Clone, Copy)]
 enum MainLoopStatus {
-    // The stream has closed
+    // The session has ended
     Terminate,
     // Restart the main loop after intiating a TLS connection
     RestartWithTls,
@@ -49,12 +52,25 @@ impl<B: PsqlBackend> Runner<B, tokio::net::TcpStream> {
         connect_timeout: Duration,
     ) {
         let deadline = Instant::now() + connect_timeout;
+        let peer = byte_channel.peer_addr().ok();
         // If the tls_acceptor is not set, force TlsMode to Disabled
-        let protocol = Protocol::new(if tls_acceptor.is_some() {
+        let tls_mode = if tls_acceptor.is_some() {
             tls_mode
         } else {
             TlsMode::Disabled
-        });
+        };
+        let protocol = Protocol::new(tls_mode);
+
+        // A timeout or a closed socket here is handled by the main loop.
+        let mut first_byte = [0; 1];
+        let direct_tls = matches!(
+            timeout_at(deadline, byte_channel.peek(&mut first_byte)).await,
+            Ok(Ok(1..))
+        ) && first_byte[0] == TLS_HANDSHAKE_RECORD;
+        if direct_tls && tls_mode == TlsMode::Disabled {
+            warn!(?peer, ?tls_mode, "Rejecting direct TLS connection");
+            return;
+        }
 
         let mut runner = Runner {
             backend,
@@ -64,7 +80,11 @@ impl<B: PsqlBackend> Runner<B, tokio::net::TcpStream> {
         };
 
         // Connection has closed or is waiting for tls handshake
-        let loop_status = runner.main_loop(deadline).await;
+        let loop_status = if direct_tls {
+            MainLoopStatus::RestartWithTls
+        } else {
+            runner.main_loop(deadline).await
+        };
 
         if let (MainLoopStatus::RestartWithTls, Some(acceptor)) = (loop_status, &tls_acceptor) {
             let backend = runner.backend;
@@ -79,11 +99,18 @@ impl<B: PsqlBackend> Runner<B, tokio::net::TcpStream> {
             match stream {
                 Ok(stream) => {
                     debug!("Established TLS connection");
+                    if direct_tls {
+                        // As in PostgreSQL, a direct TLS client must negotiate our ALPN protocol.
+                        match stream.get_ref().1.alpn_protocol() {
+                            Some(alpn) if alpn == ALPN_PROTOCOL.as_bytes() => {}
+                            alpn => {
+                                warn!(?peer, ?alpn, "Rejecting direct TLS connection without ALPN");
+                                return;
+                            }
+                        }
+                    }
                     protocol.completed_ssl_handshake(
-                        stream
-                            .get_ref()
-                            .tls_server_end_point()
-                            .expect("Nothing we can do if getting the TLS server endpoint fails"),
+                        acceptor.tls_server_end_point().map(<[u8]>::to_vec),
                     );
                     let mut runner = Runner {
                         backend,
@@ -122,7 +149,20 @@ impl<B: PsqlBackend> Runner<B, tokio::net::TcpStream> {
 impl<B: PsqlBackend, C: AsyncRead + AsyncWrite + Unpin> Runner<B, C> {
     async fn handle_request(&mut self, request: FrontendMessage) -> Result<(), Error> {
         if self.enable_statement_logging {
-            info!(target: "client_statement", "{:?}", request);
+            match request {
+                // The backend logs statements itself.
+                FrontendMessage::Query { .. }
+                | FrontendMessage::Parse { .. }
+                | FrontendMessage::Bind { .. }
+                | FrontendMessage::Execute { .. } => {}
+                // Credentials: log only the message name.
+                FrontendMessage::Authenticate { .. } | FrontendMessage::SaslResponse { .. } => {
+                    info!(target: "client_statement", "conn={} {request}", self.backend.connection_id())
+                }
+                _ => {
+                    info!(target: "client_statement", "conn={} {request:?}", self.backend.connection_id())
+                }
+            }
         }
 
         let requires_flush = request.requires_flush();
@@ -163,6 +203,8 @@ impl<B: PsqlBackend, C: AsyncRead + AsyncWrite + Unpin> Runner<B, C> {
             };
             let Some(message) = next else { break };
             let result = match message {
+                // Terminate ends the session in every protocol state.
+                Ok(FrontendMessage::Terminate) => break,
                 Ok(msg) => self.handle_request(msg).await,
                 Err(e) => Err(Error::from(e)),
             };

@@ -1,19 +1,19 @@
 use core::str;
 use std::collections::HashMap;
 use std::convert::{TryFrom, TryInto};
+use std::fmt::Write as _;
 use std::str::FromStr as _;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
-use atoi::atoi;
 use binlog::consts::{BinlogChecksumAlg, EventType};
 use failpoint_macros::set_failpoint;
 use metrics::{counter, histogram};
 use mysql::prelude::Queryable;
 use mysql_async as mysql;
 use mysql_common::binlog::events::{OptionalMetaExtractor, StatusVarVal, TableMapEvent};
-use mysql_common::binlog::jsonb::{self, JsonbToJsonError};
+use mysql_common::binlog::jsonb;
 use mysql_common::binlog::jsonb::{
     Array, ComplexValue, Large, Object, OpaqueValue, Small, StorageFormat,
 };
@@ -31,7 +31,6 @@ use readyset_decimal::Decimal;
 use readyset_sql_parsing::{parse_query_with_config, ParsingConfig, ParsingPreset};
 #[cfg(feature = "failure_injection")]
 use readyset_util::failpoints;
-use serde_json::Map;
 use tokio::time::timeout;
 use tracing::{debug, error, info, trace, warn};
 
@@ -45,14 +44,18 @@ use readyset_errors::{
     ReadySetError, ReadySetResult,
 };
 use readyset_sql::ast::{
-    AlterTableStatement, CollationName, CreateTableBody, CreateTableOption, CreateTableStatement,
-    NonReplicatedRelation, NotReplicatedReason, Relation, SqlIdentifier, SqlQuery,
+    AlterTableStatement, CollationName, ColumnSpecification, CreateTableBody, CreateTableOption,
+    CreateTableStatement, NonReplicatedRelation, NotReplicatedReason, Relation, SqlIdentifier,
+    SqlQuery, SqlType,
 };
 use replication_offset::mysql::MySqlPosition;
 use replication_offset::{GtidEvent, GtidSet, GtidSource, ReplicationOffset};
 use uuid::Uuid;
 
-use crate::mysql_connector::utils::{mysql_pad_binary_column, mysql_pad_char_column};
+use crate::mysql_connector::utils::{
+    mysql_pad_binary_column, mysql_pad_char_column, write_mysql_json_double,
+    write_mysql_json_string,
+};
 use crate::noria_adapter::{Connector, ReplicationAction};
 use crate::table_filter::TableFilter;
 
@@ -133,10 +136,7 @@ macro_rules! handle_table_err {
                 let source = Box::new(binlog_err!($connector, Some(tme), e));
                 note_table_error_scoped(tme, &source);
                 return Err(ReadySetError::TableError {
-                    table: Relation {
-                        schema: Some(tme.database_name().into()),
-                        name: tme.table_name().into(),
-                    },
+                    table: Relation::new(Some(tme.database_name().into()), tme.table_name().into()),
                     source,
                 });
             }
@@ -235,6 +235,11 @@ pub(crate) struct MySqlBinlogConnector {
     /// pending rows. The pending rows are flushed first and this action is
     /// returned on the next call to `next_action_inner`.
     deferred_action: Option<ReplicationAction>,
+    /// Whether the stream is inside a transaction that a BEGIN opened. A statement outside one
+    /// is a transaction of its own.
+    in_trx: bool,
+    /// Whether the upstream appends `.0` to JSON doubles that print as integers (MySQL 8.0+).
+    json_double_dot_zero: bool,
 }
 
 impl MySqlBinlogConnector {
@@ -371,6 +376,7 @@ impl MySqlBinlogConnector {
         if let Some(set) = self.replication_offset.gtid_set_mut() {
             set.finalize_pending();
         }
+        self.in_trx = false;
     }
 
     /// Clear the pending GTID without finalizing (e.g., on ROLLBACK).
@@ -378,6 +384,7 @@ impl MySqlBinlogConnector {
         if let Some(set) = self.replication_offset.gtid_set_mut() {
             set.clear_pending();
         }
+        self.in_trx = false;
     }
 
     /// Advance the event index of the current GTID (called after each row event).
@@ -480,9 +487,11 @@ impl MySqlBinlogConnector {
             replication_failed!("Unsupported replication offset for MySQL: {start_offset:?}");
         }
 
+        let mut connection = mysql::Conn::new(mysql_opts).await?;
+        let json_double_dot_zero = get_mysql_version(&mut connection).await? >= 80000;
         let mut connector = MySqlBinlogConnector {
             noria,
-            connection: mysql::Conn::new(mysql_opts).await?,
+            connection,
             reader: binlog::EventStreamReader::new(binlog::consts::BinlogVersion::Version4),
             server_id,
             server_uuid: config.replication_server_uuid,
@@ -502,6 +511,8 @@ impl MySqlBinlogConnector {
             group_commit_deadline: None,
             group_commit_trx_count: 0,
             deferred_action: None,
+            in_trx: false,
+            json_double_dot_zero,
         };
 
         // Crash recovery: if we have a pending GTID, skip the events that were
@@ -607,12 +618,13 @@ impl MySqlBinlogConnector {
     ///
     /// When binlog row is partial (minimal row), we receive a binlog row with only
     /// the columns that have been set, like `(col1, col2, col3, col4)`, might come as
-    /// `col[@2,@4] / val [x, y]`. This function maps the values to their correct positions
+    /// `col[2,4] / val [x, y]`. This function maps the values to their correct positions
     /// in the row and leave a [`DfValue::Default`] for the rest. The replacement of the
     /// default values is done at [`DfValue::maybe_apply_default`].
     ///
     /// # Arguments
     /// * `row_data` - The binlog row data containing partial column information
+    /// * `columns` - Table map column index of each value in `row_data`, in image order
     /// * `tme` - Table map event containing table metadata
     ///
     /// # Returns
@@ -620,35 +632,27 @@ impl MySqlBinlogConnector {
     fn map_partial_binlog_row_insert(
         &self,
         row_data: &BinlogRow,
+        columns: &[usize],
         tme: &binlog::events::TableMapEvent<'static>,
         collation_vec: &[Option<u16>],
         signedness_vec: &[Option<bool>],
     ) -> ReadySetResult<Vec<DfValue>> {
-        let mut row = vec![DfValue::Default; tme.columns_count() as usize];
-        let mut binlog_iter = handle_table_err!(
+        let values = handle_table_err!(
             self,
             tme,
-            binlog_row_to_noria_row(row_data, tme, collation_vec, signedness_vec)
-        )
-        .into_iter();
-
-        for col in row_data.columns_ref() {
-            if let Some(idx) = parse_column_index(&col.name_str()) {
-                if let Some(value) = binlog_iter.next() {
-                    row[idx] = value;
-                }
-            } else {
-                warn!(
-                    "Unable to parse column index from column {}",
-                    col.name_str()
-                );
-            }
-        }
-
-        assert!(
-            binlog_iter.next().is_none(),
-            "binlog row has more columns than the table"
+            binlog_row_to_noria_row(
+                row_data,
+                columns,
+                tme,
+                collation_vec,
+                signedness_vec,
+                self.json_double_dot_zero,
+            )
         );
+        let mut row = vec![DfValue::Default; tme.columns_count() as usize];
+        for (&idx, value) in columns.iter().zip(values) {
+            row[idx] = value;
+        }
         Ok(row)
     }
 
@@ -728,6 +732,7 @@ impl MySqlBinlogConnector {
             Self::get_table_metadata(&mut self.noria, &mut self.table_schemas, tme).await
         );
 
+        let columns: Vec<usize> = wr_event.columns_after_image().iter_ones().collect();
         let mut inserted_rows = Vec::new();
         for row in wr_event.rows(tme) {
             let row = handle_err!(self, tme, &row);
@@ -738,6 +743,7 @@ impl MySqlBinlogConnector {
             );
             inserted_rows.push(TableOperation::Insert(self.map_partial_binlog_row_insert(
                 row_data,
+                &columns,
                 tme,
                 &collation_vec,
                 &signedness_vec,
@@ -751,10 +757,7 @@ impl MySqlBinlogConnector {
             ]));
         }
 
-        let table = Relation {
-            schema: Some(tme.database_name().into()),
-            name: tme.table_name().into(),
-        };
+        let table = Relation::new(Some(tme.database_name().into()), tme.table_name().into());
 
         // All rows in a single WRITE_ROWS_EVENT share the outer binlog
         // event's position. We tag with the *post-event* offset so the
@@ -775,6 +778,7 @@ impl MySqlBinlogConnector {
     /// # Arguments
     /// * `tme` - Table map event containing table metadata and column information
     /// * `row` - A tuple containing optional before and after row images
+    /// * `columns` - Table map column indices of the before and after images' values
     ///
     /// # Returns
     /// * `mysql::Result<Vec<TableOperation>>` - A vector of table operations (Delete+Insert for full updates, Update for partial)
@@ -782,17 +786,19 @@ impl MySqlBinlogConnector {
         &self,
         tme: &binlog::events::TableMapEvent<'static>,
         row: &(Option<BinlogRow>, Option<BinlogRow>),
+        columns: (&[usize], &[usize]),
         collation_vec: &[Option<u16>],
         signedness_vec: &[Option<bool>],
     ) -> ReadySetResult<Vec<TableOperation>> {
         let (before_image, after_image) =
-            self.get_before_after_images(tme, row, collation_vec, signedness_vec)?;
+            self.get_before_after_images(tme, row, columns, collation_vec, signedness_vec)?;
+        let (_, after_columns) = columns;
 
         if before_image.len() == tme.columns_count() as usize {
             let after_image = if after_image.len() == tme.columns_count() as usize {
                 after_image
             } else {
-                let update = self.create_partial_update(tme, row, after_image)?;
+                let update = self.create_partial_update(tme, after_columns, after_image);
                 // iterate over update, each row that has a modification::set, replace the value in the before_image with the new value
                 before_image
                     .iter()
@@ -814,7 +820,7 @@ impl MySqlBinlogConnector {
             ])
         } else {
             // Partial row update
-            let update = self.create_partial_update(tme, row, after_image)?;
+            let update = self.create_partial_update(tme, after_columns, after_image);
             Ok(vec![TableOperation::Update {
                 key: before_image,
                 update,
@@ -827,6 +833,7 @@ impl MySqlBinlogConnector {
     /// # Arguments
     /// * `tme` - Table map event containing table metadata
     /// * `row` - A tuple containing optional before and after row images
+    /// * `columns` - Table map column indices of the before and after images' values
     ///
     /// # Returns
     /// * `mysql::Result<(Vec<DfValue>, Vec<DfValue>)>` - A tuple of (before_image, after_image) as DfValue vectors
@@ -837,6 +844,7 @@ impl MySqlBinlogConnector {
         &self,
         tme: &binlog::events::TableMapEvent<'static>,
         row: &(Option<BinlogRow>, Option<BinlogRow>),
+        (before_columns, after_columns): (&[usize], &[usize]),
         collation_vec: &[Option<u16>],
         signedness_vec: &[Option<bool>],
     ) -> ReadySetResult<(Vec<DfValue>, Vec<DfValue>)> {
@@ -850,7 +858,14 @@ impl MySqlBinlogConnector {
         let before_image = handle_table_err!(
             self,
             tme,
-            binlog_row_to_noria_row(before_row, tme, collation_vec, signedness_vec)
+            binlog_row_to_noria_row(
+                before_row,
+                before_columns,
+                tme,
+                collation_vec,
+                signedness_vec,
+                self.json_double_dot_zero,
+            )
         );
 
         let after_row = handle_err!(
@@ -863,7 +878,14 @@ impl MySqlBinlogConnector {
         let after_image = handle_table_err!(
             self,
             tme,
-            binlog_row_to_noria_row(after_row, tme, collation_vec, signedness_vec)
+            binlog_row_to_noria_row(
+                after_row,
+                after_columns,
+                tme,
+                collation_vec,
+                signedness_vec,
+                self.json_double_dot_zero,
+            )
         );
 
         Ok((before_image, after_image))
@@ -873,42 +895,22 @@ impl MySqlBinlogConnector {
     ///
     /// # Arguments
     /// * `tme` - Table map event containing table metadata
-    /// * `row` - A tuple containing optional before and after row images
+    /// * `after_columns` - Table map column index of each value in `after_image`
     /// * `after_image` - Vector of DfValues representing the new values
     ///
     /// # Returns
-    /// * `mysql::Result<Vec<Modification>>` - A vector of modifications to be applied
-    ///
-    /// # Errors
-    /// Returns an error if the after image is missing from the row
+    /// * `Vec<Modification>` - A vector of modifications to be applied
     fn create_partial_update(
         &self,
         tme: &binlog::events::TableMapEvent<'static>,
-        row: &(Option<BinlogRow>, Option<BinlogRow>),
+        after_columns: &[usize],
         after_image: Vec<DfValue>,
-    ) -> ReadySetResult<Vec<Modification>> {
-        let row_after = handle_err!(
-            self,
-            tme,
-            row.1
-                .as_ref()
-                .ok_or("Missing data in UPDATE_ROWS_EVENT after image in partial update")
-        );
-
+    ) -> Vec<Modification> {
         let mut update = vec![Modification::None; tme.columns_count() as usize];
-        let mut taken = 0;
-
-        // Process each column in the row
-        for col in row_after.columns_ref() {
-            if let Some(idx) = parse_column_index(&col.name_str()) {
-                if taken < after_image.len() {
-                    update[idx] = Modification::Set(after_image[taken].clone());
-                    taken += 1;
-                }
-            }
+        for (&idx, value) in after_columns.iter().zip(after_image) {
+            update[idx] = Modification::Set(value);
         }
-
-        Ok(update)
+        update
     }
 
     /// Process a single binlog UPDATE_ROWS_EVENT
@@ -955,18 +957,23 @@ impl MySqlBinlogConnector {
             Self::get_table_metadata(&mut self.noria, &mut self.table_schemas, tme).await
         );
 
+        let before_columns: Vec<usize> = ur_event.columns_before_image().iter_ones().collect();
+        let after_columns: Vec<usize> = ur_event.columns_after_image().iter_ones().collect();
         let mut updated_rows = Vec::with_capacity(ur_event.rows(tme).count());
         // Process each row update
         for row in ur_event.rows(tme) {
             let row = handle_err!(self, tme, &row);
-            let row_ops = self.process_update_row(tme, row, &collation_vec, &signedness_vec)?;
+            let row_ops = self.process_update_row(
+                tme,
+                row,
+                (&before_columns, &after_columns),
+                &collation_vec,
+                &signedness_vec,
+            )?;
             updated_rows.extend(row_ops);
         }
 
-        let table = Relation {
-            schema: Some(tme.database_name().into()),
-            name: tme.table_name().into(),
-        };
+        let table = Relation::new(Some(tme.database_name().into()), tme.table_name().into());
 
         // All rows in a single UPDATE_ROWS_EVENT share the outer binlog
         // event's position. See `post_event_offset` for why we use the
@@ -1015,6 +1022,7 @@ impl MySqlBinlogConnector {
             Self::get_table_metadata(&mut self.noria, &mut self.table_schemas, tme).await
         );
 
+        let columns: Vec<usize> = dr_event.columns_before_image().iter_ones().collect();
         let mut deleted_rows = Vec::new();
         for row in dr_event.rows(tme) {
             // For each row in the event we produce a vector of ReadySet types that
@@ -1025,7 +1033,14 @@ impl MySqlBinlogConnector {
             let before_row_image = handle_table_err!(
                 self,
                 tme,
-                binlog_row_to_noria_row(&before_row, tme, &collation_vec, &signedness_vec)
+                binlog_row_to_noria_row(
+                    &before_row,
+                    &columns,
+                    tme,
+                    &collation_vec,
+                    &signedness_vec,
+                    self.json_double_dot_zero,
+                )
             );
 
             // Partial Row, Before row image is the PKE
@@ -1040,10 +1055,7 @@ impl MySqlBinlogConnector {
             }
         }
 
-        let table = Relation {
-            schema: Some(tme.database_name().into()),
-            name: tme.table_name().into(),
-        };
+        let table = Relation::new(Some(tme.database_name().into()), tme.table_name().into());
 
         // All rows in a single DELETE_ROWS_EVENT share the outer binlog
         // event's position. See `post_event_offset` for why we use the
@@ -1141,7 +1153,10 @@ impl MySqlBinlogConnector {
             Dialect::DEFAULT_MYSQL.into(),
             q_event.query(),
         ) {
-            Ok(SqlQuery::StartTransaction(_)) => Err(ReadySetError::SkipEvent),
+            Ok(SqlQuery::StartTransaction(_)) => {
+                self.in_trx = true;
+                Err(ReadySetError::SkipEvent)
+            }
             Ok(SqlQuery::Commit(_)) if self.report_position_elapsed() || is_last => {
                 self.finalize_current_gtid();
                 Ok(ReplicationAction::LogPosition)
@@ -1155,7 +1170,7 @@ impl MySqlBinlogConnector {
             }
             Ok(SqlQuery::Commit(_)) => {
                 self.finalize_current_gtid();
-                Err(ReadySetError::SkipEvent)
+                Ok(ReplicationAction::Empty)
             }
             Ok(SqlQuery::Rollback(stmt)) if stmt.ends_transaction() => {
                 self.clear_current_gtid();
@@ -1353,7 +1368,9 @@ impl MySqlBinlogConnector {
                 }
             },
             ReplicationAction::Empty => {}
-            ReplicationAction::DdlChange { .. } | ReplicationAction::LogPosition => {
+            ReplicationAction::DdlChange { .. }
+            | ReplicationAction::LogPosition
+            | ReplicationAction::WriteMarker { .. } => {
                 warn!("Unexpected action in merge_table_actions: {:?}", action);
             }
         }
@@ -1540,6 +1557,13 @@ impl MySqlBinlogConnector {
             || self.pending_row_count >= self.replication_batch_size
     }
 
+    /// Whether a transaction just committed in GTID mode with no row actions left to apply,
+    /// as when it wrote only tables Readyset does not replicate. Returning its offset at once
+    /// lets the adapter publish the transaction as applied.
+    fn committed_with_nothing_pending(&self) -> bool {
+        self.replication_offset.is_gtid() && self.pending_row_count == 0
+    }
+
     /// Reset group commit state after a flush.
     fn reset_group_commit(&mut self) {
         self.group_commit_deadline = None;
@@ -1708,10 +1732,19 @@ impl MySqlBinlogConnector {
                     let action = match self.process_event_query(event, is_last).await {
                         Ok(action) => action,
                         Err(ReadySetError::SkipEvent) => {
-                            // SkipEvent is returned for BEGIN (no-op) and
-                            // COMMIT without pending actions. ROLLBACK discards
-                            // pending actions inside process_event_query.
-                            // COMMIT with pending actions returns LogPosition.
+                            // SkipEvent is returned for BEGIN (no-op). ROLLBACK
+                            // discards pending actions inside process_event_query.
+                            // COMMIT returns LogPosition or Empty.
+                            //
+                            // A skipped statement outside BEGIN .. COMMIT, such as a
+                            // DDL Readyset has no use for, is a transaction of its
+                            // own, which ends here.
+                            if !self.in_trx {
+                                self.finalize_current_gtid();
+                                if self.committed_with_nothing_pending() {
+                                    return Ok((Vec::new(), self.current_offset()));
+                                }
+                            }
                             continue;
                         }
                         Err(err) => return Err(binlog_err!(self, None, err)),
@@ -1741,6 +1774,9 @@ impl MySqlBinlogConnector {
                                 actions.push(action);
                                 return Ok((actions, self.current_offset()));
                             }
+                            if self.committed_with_nothing_pending() {
+                                return Ok((vec![action], self.current_offset()));
+                            }
                             // Continue — coalesce with next transaction
                             debug!(
                                 group_commit_trx_count = self.group_commit_trx_count,
@@ -1750,9 +1786,9 @@ impl MySqlBinlogConnector {
                             continue;
                         }
                         ReplicationAction::Empty => {
-                            // COMMIT with pending actions but no position report
-                            // due — apply group commit logic (same as LogPosition
-                            // path above, but without appending LogPosition).
+                            // COMMIT with no position report due — apply group
+                            // commit logic (same as LogPosition path above, but
+                            // without appending LogPosition).
                             self.advance_group_commit();
 
                             if is_last || self.should_flush_group() {
@@ -1760,6 +1796,9 @@ impl MySqlBinlogConnector {
                                 if !actions.is_empty() {
                                     return Ok((actions, self.current_offset()));
                                 }
+                            }
+                            if self.committed_with_nothing_pending() {
+                                return Ok((Vec::new(), self.current_offset()));
                             }
                             continue;
                         }
@@ -1852,6 +1891,9 @@ impl MySqlBinlogConnector {
                         }
                         return Ok((actions, self.current_offset()));
                     }
+                    if self.committed_with_nothing_pending() {
+                        return Ok((Vec::new(), self.current_offset()));
+                    }
                     continue;
                 }
 
@@ -1873,6 +1915,9 @@ impl MySqlBinlogConnector {
                             actions.push(ReplicationAction::LogPosition);
                         }
                         return Ok((actions, self.current_offset()));
+                    }
+                    if self.committed_with_nothing_pending() {
+                        return Ok((Vec::new(), self.current_offset()));
                     }
                     // Otherwise continue — coalesce with next transaction
                     continue;
@@ -2080,6 +2125,7 @@ impl MySqlBinlogConnector {
         let opt_meta_extractor = OptionalMetaExtractor::new(tme.iter_optional_meta()).unwrap();
 
         let mut missing_col_charsets = vec![];
+        let mut missing_col_signedness = vec![];
         let mut collation_vec = vec![None; tme.columns_count() as usize];
         let mut signedness_vec = vec![None; tme.columns_count() as usize];
         {
@@ -2114,7 +2160,10 @@ impl MySqlBinlogConnector {
                             .unwrap_or_default(),
                     );
                 } else if kind.is_numeric_type() {
-                    signedness_vec[id] = Some(signedness_iter.next().unwrap_or(false));
+                    signedness_vec[id] = signedness_iter.next();
+                    if signedness_vec[id].is_none() {
+                        missing_col_signedness.push(id);
+                    }
                 }
             }
         }
@@ -2126,8 +2175,41 @@ impl MySqlBinlogConnector {
             collation_vec[col_id] =
                 Self::get_charset_for_column(noria, table_schemas, tme, col_id).await?;
         }
+        // MySQL 5.7 doesn't send signedness either, so an unsigned column would read as signed.
+        for col_id in missing_col_signedness {
+            let column = Self::schema_column(noria, table_schemas, tme, col_id).await?;
+            signedness_vec[col_id] = Some(column.is_some_and(|column| {
+                matches!(
+                    column.sql_type,
+                    SqlType::TinyIntUnsigned(_)
+                        | SqlType::SmallIntUnsigned(_)
+                        | SqlType::MediumIntUnsigned(_)
+                        | SqlType::IntUnsigned(_)
+                        | SqlType::BigIntUnsigned(_)
+                )
+            }));
+        }
 
         Ok((collation_vec, signedness_vec))
+    }
+
+    /// Returns the column `column_id` of the table `tme` names, from the DDL we've seen, or else
+    /// from the controller.
+    async fn schema_column<'a>(
+        noria: &mut ReadySetHandle,
+        table_schemas: &'a mut HashMap<Relation, CreateTableBody>,
+        tme: &TableMapEvent<'static>,
+        column_id: usize,
+    ) -> ReadySetResult<Option<&'a ColumnSpecification>> {
+        let table = Relation::new(Some(tme.database_name().into()), tme.table_name().into());
+        if !table_schemas.contains_key(&table) {
+            if let Some(schema) = noria.table(table.clone()).await?.schema().cloned() {
+                table_schemas.insert(table.clone(), schema);
+            }
+        }
+        Ok(table_schemas
+            .get(&table)
+            .and_then(|schema| schema.fields.get(column_id)))
     }
 
     /// Retrieves the charset for the given column based on the DDL schema of the table.
@@ -2145,21 +2227,7 @@ impl MySqlBinlogConnector {
         tme: &TableMapEvent<'static>,
         column_id: usize,
     ) -> ReadySetResult<Option<u16>> {
-        let table = Relation {
-            schema: Some(tme.database_name().into()),
-            name: tme.table_name().into(),
-        };
-        let exists = table_schemas.contains_key(&table);
-        if !exists {
-            if let Some(schema) = noria.table(table.clone()).await?.schema().cloned() {
-                table_schemas.insert(table.clone(), schema);
-            }
-        }
-
-        if let Some(column) = table_schemas
-            .get(&table)
-            .and_then(|schema| schema.fields.get(column_id))
-        {
+        if let Some(column) = Self::schema_column(noria, table_schemas, tme, column_id).await? {
             if let Some(charset) = column.get_charset() {
                 Ok(Some(mysql_character_set_name_to_collation_id(charset)))
             } else if let Some(collation) = column.get_collation() {
@@ -2314,6 +2382,23 @@ fn binlog_val_to_noria_val(
                 internal!("Expected a bytes value for decimal column")
             }
         }
+        // A binlog without signedness, as MySQL 5.7 writes, gives an unsigned column's value as a
+        // signed number of the column's width.
+        (
+            ColumnType::MYSQL_TYPE_TINY
+            | ColumnType::MYSQL_TYPE_SHORT
+            | ColumnType::MYSQL_TYPE_LONG
+            | ColumnType::MYSQL_TYPE_LONGLONG,
+            _,
+        ) if unsigned => match val {
+            Value::Int(x) => Ok(DfValue::UnsignedInt(match col_kind {
+                ColumnType::MYSQL_TYPE_TINY => u64::from(*x as u8),
+                ColumnType::MYSQL_TYPE_SHORT => u64::from(*x as u16),
+                ColumnType::MYSQL_TYPE_LONG => u64::from(*x as u32),
+                _ => *x as u64,
+            })),
+            _ => Ok(val.try_into()?),
+        },
         (ColumnType::MYSQL_TYPE_INT24, _) => {
             match val {
                 Value::Int(x) => {
@@ -2321,11 +2406,7 @@ fn binlog_val_to_noria_val(
                     // check whether it's actually signed; if so, we need to sign-extend from 24
                     // bits to 64 bits.
                     if unsigned {
-                        Ok(DfValue::UnsignedInt((*x).try_into().map_err(|e| {
-                            internal_err!(
-                                "Could not convert signed to unsigned mediumint column: {e}"
-                            )
-                        })?))
+                        Ok(DfValue::UnsignedInt(*x as u64 & 0xFF_FFFF))
                     } else {
                         let missing = size_of::<i64>() as u32 * 8 - 24;
                         Ok(DfValue::Int(x.wrapping_shl(missing).wrapping_shr(missing)))
@@ -2343,33 +2424,49 @@ fn binlog_val_to_noria_val(
     }
 }
 
-fn binlog_to_serde_object<T>(v: &ComplexValue<T, Object>) -> ReadySetResult<serde_json::Value>
+fn write_binlog_json_object<T>(
+    out: &mut String,
+    v: &ComplexValue<T, Object>,
+    dot_zero: bool,
+) -> ReadySetResult<()>
 where
     T: StorageFormat,
 {
-    let mut serde_map: Map<String, serde_json::value::Value> =
-        Map::with_capacity(v.element_count() as usize);
-    for e in v.iter() {
+    // Binary JSON keeps keys sorted the way MySQL prints them (by length, then bytewise), since
+    // MySQL binary-searches them, so iteration order is already the output order.
+    out.push('{');
+    for (i, e) in v.iter().enumerate() {
         let (key, val) = e?;
-        serde_map.insert(key.value().into(), binlog_to_serde_jsonb_value(&val)?);
+        let key = str::from_utf8(key.value_raw())
+            .map_err(|e| internal_err!("Invalid UTF-8 in JSON key: {e}"))?;
+        if i != 0 {
+            out.push_str(", ");
+        }
+        write_mysql_json_string(out, key);
+        out.push_str(": ");
+        write_binlog_json(out, &val, dot_zero)?;
     }
-    Ok(serde_json::Value::Object(serde_map))
+    out.push('}');
+    Ok(())
 }
 
-fn binlog_to_serde_array<T>(v: &ComplexValue<T, Array>) -> ReadySetResult<serde_json::Value>
+fn write_binlog_json_array<T>(
+    out: &mut String,
+    v: &ComplexValue<T, Array>,
+    dot_zero: bool,
+) -> ReadySetResult<()>
 where
     T: StorageFormat,
 {
-    let mut serde_array: Vec<serde_json::value::Value> =
-        Vec::with_capacity(v.element_count() as usize);
-    for e in v.iter() {
-        serde_array.push(binlog_to_serde_jsonb_value(&e?)?);
+    out.push('[');
+    for (i, e) in v.iter().enumerate() {
+        if i != 0 {
+            out.push_str(", ");
+        }
+        write_binlog_json(out, &e?, dot_zero)?;
     }
-    Ok(serde_json::Value::Array(serde_array))
-}
-
-fn string_to_serde_value(s: &str) -> ReadySetResult<serde_json::Value> {
-    serde_json::from_str::<serde_json::Value>(s).map_err(|e| internal_err!("{e}"))
+    out.push(']');
+    Ok(())
 }
 
 fn slice_to_8bytes_array(data: &[u8]) -> [u8; 8] {
@@ -2434,9 +2531,11 @@ fn temporal_packed_from_binary(data: &[u8]) -> i64 {
     }
 }
 
-fn mysql_common_value_to_json_string(val: &Value) -> String {
+fn mysql_common_value_to_json_string(val: &Value, kind: ColumnType) -> String {
     match *val {
-        Value::Date(y, m, d, 0, 0, 0, 0) => format!("\"{y:04}-{m:02}-{d:02}\""),
+        Value::Date(y, m, d, ..) if kind == ColumnType::MYSQL_TYPE_DATE => {
+            format!("\"{y:04}-{m:02}-{d:02}\"")
+        }
         Value::Date(year, month, day, hour, minute, second, micros) => format!(
             "\"{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}:{second:02}.{micros:06}\""
         ),
@@ -2452,16 +2551,17 @@ fn mysql_common_value_to_json_string(val: &Value) -> String {
     }
 }
 
-fn binary_temporal_to_serde_value(
+fn binary_temporal_to_json_string(
     data: &[u8],
+    kind: ColumnType,
     temporal_from_packed_func: fn(i64) -> Value,
-) -> ReadySetResult<serde_json::Value> {
+) -> String {
     let packed = temporal_packed_from_binary(data);
     let val = temporal_from_packed_func(packed);
-    string_to_serde_value(&mysql_common_value_to_json_string(&val)[..])
+    mysql_common_value_to_json_string(&val, kind)
 }
 
-fn binlog_opaque_to_serde_value(v: &OpaqueValue) -> ReadySetResult<serde_json::Value> {
+fn write_binlog_json_opaque(out: &mut String, v: &OpaqueValue) -> ReadySetResult<()> {
     match v.value_type() {
         ColumnType::MYSQL_TYPE_NEWDECIMAL => {
             let data = v.data_raw();
@@ -2471,75 +2571,97 @@ fn binlog_opaque_to_serde_value(v: &OpaqueValue) -> ReadySetResult<serde_json::V
                 data[1] as usize,
                 false,
             )?;
-            string_to_serde_value(&decimal.to_string())
+            write!(out, "{decimal}").map_err(|e| internal_err!("{e}"))?;
         }
 
-        ColumnType::MYSQL_TYPE_TIME => {
-            binary_temporal_to_serde_value(v.data_raw(), binlog::misc::time_from_packed)
-        }
+        ColumnType::MYSQL_TYPE_TIME => out.push_str(&binary_temporal_to_json_string(
+            v.data_raw(),
+            v.value_type(),
+            binlog::misc::time_from_packed,
+        )),
 
         ColumnType::MYSQL_TYPE_DATETIME
         | ColumnType::MYSQL_TYPE_TIMESTAMP
-        | ColumnType::MYSQL_TYPE_DATE => {
-            binary_temporal_to_serde_value(v.data_raw(), binlog::misc::datetime_from_packed)
-        }
-
-        _ => Err(unsupported_err!(
-            "Can not handle opaque value for column type {:?}",
-            v.value_type()
+        | ColumnType::MYSQL_TYPE_DATE => out.push_str(&binary_temporal_to_json_string(
+            v.data_raw(),
+            v.value_type(),
+            binlog::misc::datetime_from_packed,
         )),
+
+        _ => {
+            return Err(unsupported_err!(
+                "Can not handle opaque value for column type {:?}",
+                v.value_type()
+            ));
+        }
     }
+    Ok(())
 }
 
-fn binlog_to_serde_jsonb_value(binlog_val: &jsonb::Value) -> ReadySetResult<serde_json::Value> {
-    match binlog_val {
-        jsonb::Value::Null => Ok(serde_json::Value::Null),
-        jsonb::Value::Bool(x) => Ok(serde_json::Value::Bool(*x)),
-        jsonb::Value::I16(x) => Ok((*x).into()),
-        jsonb::Value::U16(x) => Ok((*x).into()),
-        jsonb::Value::I32(x) => Ok((*x).into()),
-        jsonb::Value::U32(x) => Ok((*x).into()),
-        jsonb::Value::I64(x) => Ok((*x).into()),
-        jsonb::Value::U64(x) => Ok((*x).into()),
-        jsonb::Value::F64(x) => Ok((*x).into()),
-        jsonb::Value::String(x) => Ok(serde_json::Value::String(x.str().into())),
-        jsonb::Value::SmallArray(x) => binlog_to_serde_array::<Small>(x),
-        jsonb::Value::LargeArray(x) => binlog_to_serde_array::<Large>(x),
-        jsonb::Value::SmallObject(x) => binlog_to_serde_object::<Small>(x),
-        jsonb::Value::LargeObject(x) => binlog_to_serde_object::<Large>(x),
-        jsonb::Value::Opaque(x) => binlog_opaque_to_serde_value(x),
-    }
+/// Convert a binlog JSON value into the text MySQL returns for it. `dot_zero` is passed to
+/// [`write_mysql_json_double`].
+pub(crate) fn binlog_json_to_df_value(
+    val: &jsonb::Value,
+    dot_zero: bool,
+) -> ReadySetResult<DfValue> {
+    let mut out = String::with_capacity(64);
+    write_binlog_json(&mut out, val, dot_zero)?;
+    Ok(DfValue::from(out))
 }
 
-/// Parse column index from column name by skipping the first character
-///
-/// # Arguments
-/// * `col_name` - Column name string, expected to be in format "@{index}"
-///
-/// # Returns
-/// * `Option<usize>` - The parsed index if valid, None otherwise
-#[inline]
-fn parse_column_index(col_name: &str) -> Option<usize> {
-    let bytes = col_name.as_bytes();
-    if bytes.first() == Some(&b'@') {
-        atoi::<usize>(&bytes[1..])
-    } else {
-        None
-    }
+fn push_int(out: &mut String, x: impl itoa::Integer) {
+    out.push_str(itoa::Buffer::new().format(x));
 }
 
+fn write_binlog_json(out: &mut String, val: &jsonb::Value, dot_zero: bool) -> ReadySetResult<()> {
+    match val {
+        jsonb::Value::Null => out.push_str("null"),
+        jsonb::Value::Bool(x) => out.push_str(if *x { "true" } else { "false" }),
+        jsonb::Value::I16(x) => push_int(out, *x),
+        jsonb::Value::U16(x) => push_int(out, *x),
+        jsonb::Value::I32(x) => push_int(out, *x),
+        jsonb::Value::U32(x) => push_int(out, *x),
+        jsonb::Value::I64(x) => push_int(out, *x),
+        jsonb::Value::U64(x) => push_int(out, *x),
+        jsonb::Value::F64(x) => write_mysql_json_double(out, *x, dot_zero),
+        jsonb::Value::String(x) => write_mysql_json_string(
+            out,
+            str::from_utf8(x.str_raw())
+                .map_err(|e| internal_err!("Invalid UTF-8 in JSON value: {e}"))?,
+        ),
+        jsonb::Value::SmallArray(x) => write_binlog_json_array::<Small>(out, x, dot_zero)?,
+        jsonb::Value::LargeArray(x) => write_binlog_json_array::<Large>(out, x, dot_zero)?,
+        jsonb::Value::SmallObject(x) => write_binlog_json_object::<Small>(out, x, dot_zero)?,
+        jsonb::Value::LargeObject(x) => write_binlog_json_object::<Large>(out, x, dot_zero)?,
+        jsonb::Value::Opaque(x) => write_binlog_json_opaque(out, x)?,
+    }
+    Ok(())
+}
+
+/// Converts the values of a row image. `columns` holds the table map column index of each value,
+/// in image order: the set bits of the rows event's column bitmap for that image. Column names
+/// depend on `binlog_row_metadata`, so they do not identify columns.
 fn binlog_row_to_noria_row(
     binlog_row: &BinlogRow,
+    columns: &[usize],
     tme: &binlog::events::TableMapEvent<'static>,
     collation_vec: &[Option<u16>],
     signedness_vec: &[Option<bool>],
+    json_double_dot_zero: bool,
 ) -> ReadySetResult<Vec<DfValue>> {
+    if binlog_row.len() != columns.len() {
+        return Err(internal_err!(
+            "Row image has {} values but its column bitmap has {} columns",
+            binlog_row.len(),
+            columns.len()
+        ));
+    }
     binlog_row
         .columns()
         .iter()
+        .zip(columns)
         .enumerate()
-        .map(|(idx, col)| {
-            let tme_idx = parse_column_index(&col.name_str()).unwrap();
+        .map(|(idx, (col, &tme_idx))| {
             match binlog_row.as_ref(idx).unwrap() {
                 BinlogValue::Value(val) => {
                     let (kind, meta) = (
@@ -2561,17 +2683,7 @@ fn binlog_row_to_noria_row(
                         || col.character_set() == CollationId::BINARY as u16;
                     binlog_val_to_noria_val(val, kind, meta, collation, unsigned, binary)
                 }
-                BinlogValue::Jsonb(val) => {
-                    let json: Result<serde_json::Value, _> = val.clone().try_into(); // urgh no TryFrom impl
-                    match json {
-                        Ok(val) => Ok(DfValue::from(&val)),
-                        Err(JsonbToJsonError::Opaque) => {
-                            Ok(DfValue::from(&binlog_to_serde_jsonb_value(val)?))
-                        }
-                        Err(JsonbToJsonError::InvalidUtf8(e)) => Err(e.into()),
-                        Err(JsonbToJsonError::InvalidJsonb(e)) => Err(e.into()),
-                    }
-                }
+                BinlogValue::Jsonb(val) => binlog_json_to_df_value(val, json_double_dot_zero),
                 _ => Err(internal_err!("Expected a value in WRITE_ROWS_EVENT")),
             }
         })
@@ -2597,13 +2709,27 @@ impl Connector for MySqlBinlogConnector {
 mod tests {
     use super::*;
     use readyset_client::TableOperation;
-    use readyset_sql::ast::SqlType;
+
+    #[test]
+    fn unsigned_columns_read_from_a_binlog_without_signedness() {
+        // MySQL 5.7 writes no signedness, so the largest value of each unsigned type comes as -1.
+        let read = |kind, unsigned| {
+            binlog_val_to_noria_val(&Value::Int(-1), kind, &[], 0, unsigned, false).unwrap()
+        };
+        for (kind, max) in [
+            (ColumnType::MYSQL_TYPE_TINY, u64::from(u8::MAX)),
+            (ColumnType::MYSQL_TYPE_SHORT, u64::from(u16::MAX)),
+            (ColumnType::MYSQL_TYPE_INT24, 0xFF_FFFF),
+            (ColumnType::MYSQL_TYPE_LONG, u64::from(u32::MAX)),
+            (ColumnType::MYSQL_TYPE_LONGLONG, u64::MAX),
+        ] {
+            assert_eq!(read(kind, true), DfValue::UnsignedInt(max), "{kind:?}");
+            assert_eq!(read(kind, false), DfValue::Int(-1), "{kind:?}");
+        }
+    }
 
     fn make_relation(name: &str) -> Relation {
-        Relation {
-            schema: Some("test_db".into()),
-            name: SqlIdentifier::from(name),
-        }
+        Relation::new(Some("test_db".into()), SqlIdentifier::from(name))
     }
 
     fn make_position(pos: u64) -> ReplicationOffset {
@@ -2660,10 +2786,7 @@ mod tests {
         let body = parse_create_table("CREATE TABLE t (id INT)")
             .body
             .expect("parses");
-        let kept = Relation {
-            schema: Some("other_db".into()),
-            name: SqlIdentifier::from("t"),
-        };
+        let kept = Relation::new(Some("other_db".into()), SqlIdentifier::from("t"));
         let mut cache = HashMap::from([
             (make_relation("users"), body.clone()),
             (make_relation("orders"), body.clone()),

@@ -584,11 +584,7 @@ impl KeyedState {
             KeyedState::QuadBTree(ref mut m) => m.remove(&MakeKey::from_key(key)),
             KeyedState::QuinBTree(ref mut m) => m.remove(&MakeKey::from_key(key)),
             KeyedState::SexBTree(ref mut m) => m.remove(&MakeKey::from_key(key)),
-            // FIXME(eta): this clones unnecessarily, given we could make PartialMap do the Borrow
-            // thing. That requires making the unbounded-interval-tree crate do that as
-            // well, though, and that's painful. (also everything else in here clones --
-            // I do wonder what the perf impacts of that are)
-            KeyedState::MultiBTree(ref mut m, _) => m.remove(&key.to_owned()),
+            KeyedState::MultiBTree(ref mut m, _) => m.remove(key),
 
             KeyedState::SingleHash(ref mut m) => {
                 let rows = m.swap_remove(&(key[0]));
@@ -601,7 +597,7 @@ impl KeyedState {
             KeyedState::QuinHash(ref mut m) => evict_hash!(m, (DfValue, _, _, _, _), key),
             KeyedState::SexHash(ref mut m) => evict_hash!(m, (DfValue, _, _, _, _, _), key),
             KeyedState::MultiHash(ref mut m, _) => {
-                let rows = m.swap_remove(&key.to_owned());
+                let rows = m.swap_remove(key);
                 maybe_shrink!(m);
                 rows
             }
@@ -633,7 +629,7 @@ impl KeyedState {
         macro_rules! do_evict_range {
             ($m: expr, $range: expr, $hint: ty) => {
                 $m.remove_range(<$hint as MakeKey<DfValue>>::from_range($range))
-                    .flat_map(|(_, rows)| rows.into_iter().map(|(r, _)| r))
+                    .flat_map(|(_, rows)| rows)
                     .collect()
             };
         }
@@ -650,7 +646,7 @@ impl KeyedState {
                     range.start_bound().map(Vec1::as_slice),
                     range.end_bound().map(Vec1::as_slice),
                 ))
-                .flat_map(|(_, rows)| rows.into_iter().map(|(r, _)| r))
+                .flat_map(|(_, rows)| rows)
                 .collect(),
             _ => {
                 #[allow(clippy::panic)] // documented invariant

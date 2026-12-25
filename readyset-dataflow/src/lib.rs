@@ -41,7 +41,9 @@ pub use crate::backlog::{LookupError, ReaderUpdatedNotifier, SingleReadHandle};
 pub use crate::domain::channel::{
     BaseWriteStream, ChannelCoordinator, DomainReceiver, DomainSender, ReplayReceiver, ReplaySender,
 };
-pub use crate::domain::{Domain, DomainBuilder, DomainIndex, ReplayPath, ReplayPathWithContext};
+pub use crate::domain::{
+    Domain, DomainBuilder, DomainIndex, PublishedState, ReplayPath, ReplayPathWithContext,
+};
 pub use crate::node_map::NodeMap;
 pub use crate::payload::{
     DomainRequest, Packet, PacketDiscriminants, ReplayPathSegment, TriggerEndpoint,
@@ -186,10 +188,6 @@ impl Outboxes {
 
     pub fn have_messages(&self) -> bool {
         !self.domains.is_empty()
-    }
-
-    pub fn have_barrier_credits(&self) -> bool {
-        !self.barrier_credits.is_empty()
     }
 
     pub fn take_messages(&mut self) -> Vec<(DomainIndex, VecDeque<Packet>)> {

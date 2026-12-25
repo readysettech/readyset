@@ -236,10 +236,16 @@ fn pick_join_chains(
         .position(|chain| chain.has_table(&src.clone()))
     {
         Some(idx) => join_chains.swap_remove(idx),
-        None => JoinChain {
+        None if node_for_rel.contains_key(src) => JoinChain {
             tables: std::iter::once(src.clone()).collect(),
             last_node: node_for_rel[src],
         },
+        _ => {
+            return Err(internal_err!(
+                "Join references table {}, which is not in the query",
+                src.display_unquoted()
+            ));
+        }
     };
 
     let right_chain = match join_chains
@@ -247,10 +253,16 @@ fn pick_join_chains(
         .position(|chain| chain.has_table(&dst.clone()))
     {
         Some(idx) => join_chains.swap_remove(idx),
-        None => JoinChain {
+        None if node_for_rel.contains_key(dst) => JoinChain {
             tables: std::iter::once(dst.clone()).collect(),
             last_node: node_for_rel[dst],
         },
+        _ => {
+            return Err(internal_err!(
+                "Join references table {}, which is not in the query",
+                dst.display_unquoted()
+            ));
+        }
     };
 
     Ok((left_chain, right_chain))

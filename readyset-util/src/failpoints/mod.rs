@@ -45,6 +45,8 @@ pub const HANDLE_PACKET: &str = "handle-packet";
 pub const READER_HANDLE_PACKET: &str = "reader-handle-packet";
 /// A failpoint at the beginning of manual compaction for persistent state
 pub const PERSISTENT_STATE_COMPACTION: &str = "persistent-state-compaction";
+/// A failpoint that opens base tables as if JSON storage had changed since their data was stored
+pub const PERSISTENT_STATE_JSON_CHANGE: &str = "persistent-state-json-change";
 /// A failpoint at the beginning of starting the controller
 pub const START_CONTROLLER: &str = "start-controller";
 /// A failpoint at the beginning of starting the worker
@@ -123,3 +125,10 @@ pub const POSTGRES_MIN_PERSISTED_RPC: &str = "postgres-min-persisted-rpc";
 /// sent. Tests hold a reader-migration replay open here so a racing write lands mid-window
 /// (REA-6688).
 pub const FULL_REPLAY_POST_SNAPSHOT: &str = "full-replay-post-snapshot";
+
+/// Controller domain recovery, before it plans an attempt, while it holds the dataflow state
+/// lock. Tests hold recovery here so that a migration waits for it.
+pub const DOMAIN_RECOVERY_PLAN: &str = "domain-recovery-plan";
+
+/// Recovery plan application, after placing its domains and before sending their requests.
+pub const RECOVERY_PLAN_APPLY: &str = "recovery-plan-apply";

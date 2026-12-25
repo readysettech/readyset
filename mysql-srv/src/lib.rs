@@ -226,10 +226,10 @@ use mysql_common::constants::CapabilityFlags;
 use readyset_adapter_types::{DeallocateId, ParsedCommand};
 use readyset_data::DfType;
 use readyset_data::encoding::Encoding;
+use readyset_tls::TlsAcceptor;
 use readyset_util::redacted::RedactedString;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net;
-use tokio_native_tls::TlsAcceptor;
 use tracing::{debug, info};
 use writers::write_err;
 
@@ -312,25 +312,6 @@ impl Column {
     }
 }
 
-#[cfg(test)]
-mod column_tests {
-    use super::*;
-
-    #[test]
-    fn from_mysql_decodes_text_fields_per_results_encoding() {
-        let upstream = mysql_async::Column::new(ColumnType::MYSQL_TYPE_VAR_STRING)
-            .with_name(b"situa\xE7\xE3o");
-
-        let column = Column::from_mysql(&upstream, Encoding::LATIN1);
-        assert_eq!(column.column, "situação");
-
-        let upstream = mysql_async::Column::new(ColumnType::MYSQL_TYPE_VAR_STRING)
-            .with_name("situação".as_bytes());
-        let column = Column::from_mysql(&upstream, Encoding::Utf8);
-        assert_eq!(column.column, "situação");
-    }
-}
-
 pub use crate::error::MsqlSrvError;
 pub use crate::errorcodes::ErrorKind;
 pub use crate::params::{ParamParser, ParamValue, Params};
@@ -375,6 +356,11 @@ impl InitResult {
 // Only used internally
 #[allow(async_fn_in_trait)]
 pub trait MySqlShim<S: AsyncRead + AsyncWrite + Unpin + Send> {
+    /// Id that tags this connection's lines in the statement log; 0 when the shim has none.
+    fn connection_id(&self) -> u64 {
+        0
+    }
+
     /// Called when the client issues a request to prepare `query` for later execution.
     ///
     /// The provided [`StatementMetaWriter`] should be used to notify the client of the statement id
@@ -729,7 +715,9 @@ impl<B: MySqlShim<S> + Send, S: AsyncWrite + AsyncRead + Unpin + Send> MySqlInte
         if !version.ends_with('\0') {
             init_packet.push(0); // ensure null-terminated version string
         }
-        init_packet.extend_from_slice(&[0x08, 0x00, 0x00, 0x00]); // TODO: connection ID
+        // The handshake field is 32 bits, so ids past u32::MAX reach the client truncated and stop
+        // matching SHOW CONNECTIONS and the statement log.
+        init_packet.extend_from_slice(&(self.shim.connection_id() as u32).to_le_bytes());
         init_packet.extend_from_slice(&auth_data[..8]);
         init_packet.push(0);
 
@@ -965,7 +953,8 @@ impl<B: MySqlShim<S> + Send, S: AsyncWrite + AsyncRead + Unpin + Send> MySqlInte
                     error: format!("{e:?}"),
                 })
             })?;
-            // These other variants are logged by the readyset-mysql `Backend`.
+            // These other variants are logged by the readyset-mysql `Backend`, which keeps the
+            // credentials in `ChangeUser` out of the log.
             if self.enable_statement_logging
                 && !matches!(
                     cmd,
@@ -973,9 +962,10 @@ impl<B: MySqlShim<S> + Send, S: AsyncWrite + AsyncRead + Unpin + Send> MySqlInte
                         | Command::Prepare(_)
                         | Command::Execute { .. }
                         | Command::Init(_)
+                        | Command::ChangeUser(_)
                 )
             {
-                info!(target: "client_statement", "{:?}", cmd);
+                info!(target: "client_statement", "conn={} {cmd:?}", self.shim.connection_id());
             }
             self.conn.results_encoding = self.shim.results_encoding();
             match cmd {
@@ -1308,5 +1298,24 @@ impl<B: MySqlShim<S> + Send, S: AsyncWrite + AsyncRead + Unpin + Send> MySqlInte
         }
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod column_tests {
+    use super::*;
+
+    #[test]
+    fn from_mysql_decodes_text_fields_per_results_encoding() {
+        let upstream = mysql_async::Column::new(ColumnType::MYSQL_TYPE_VAR_STRING)
+            .with_name(b"situa\xE7\xE3o");
+
+        let column = Column::from_mysql(&upstream, Encoding::LATIN1);
+        assert_eq!(column.column, "situação");
+
+        let upstream = mysql_async::Column::new(ColumnType::MYSQL_TYPE_VAR_STRING)
+            .with_name("situação".as_bytes());
+        let column = Column::from_mysql(&upstream, Encoding::Utf8);
+        assert_eq!(column.column, "situação");
     }
 }

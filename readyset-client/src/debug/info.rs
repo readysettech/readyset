@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt::{self, Display};
-use std::ops::{AddAssign, Deref};
+use std::ops::Deref;
 
 use petgraph::graph::NodeIndex;
 use readyset_sql::ast::Relation;
@@ -103,42 +103,6 @@ impl Display for NodeMaterializedSize {
     }
 }
 
-impl AddAssign for NodeSize {
-    /// Adds the node size for the rhs node size to ourselves.
-    fn add_assign(&mut self, rhs: Self) {
-        self.key_count += rhs.key_count;
-        self.bytes += rhs.bytes;
-    }
-}
-
-impl AddAssign for KeyCount {
-    /// Adds the key count for the rhs KeyCount to ourselves.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the caller attempts to add an `ExactKeyCount` to an `EstimatedRowCount` or vice
-    /// versa.
-    #[track_caller]
-    fn add_assign(&mut self, rhs: Self) {
-        match (&self, rhs) {
-            (KeyCount::ExactKeyCount(self_count), KeyCount::ExactKeyCount(rhs_count)) => {
-                *self = KeyCount::ExactKeyCount(*self_count + rhs_count)
-            }
-            (KeyCount::EstimatedRowCount(self_count), KeyCount::EstimatedRowCount(rhs_count)) => {
-                *self = KeyCount::EstimatedRowCount(*self_count + rhs_count)
-            }
-            _ => panic!("Cannot add mismatched KeyCount types for values {self}/{rhs}"),
-        };
-    }
-}
-
-impl AddAssign for NodeMaterializedSize {
-    /// Adds the node size for the rhs node size to ourselves.
-    fn add_assign(&mut self, rhs: Self) {
-        self.0 += rhs.0;
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -147,19 +111,5 @@ mod tests {
     fn key_count_formatting() {
         assert_eq!("42", KeyCount::ExactKeyCount(42).to_string());
         assert_eq!("~42", KeyCount::EstimatedRowCount(42).to_string());
-    }
-
-    #[test]
-    fn key_count_add_assign() {
-        let mut kc = KeyCount::ExactKeyCount(1);
-        kc += KeyCount::ExactKeyCount(99);
-        assert_eq!(KeyCount::ExactKeyCount(100), kc);
-    }
-
-    #[test]
-    #[should_panic]
-    fn key_count_add_assign_panic() {
-        let mut kc = KeyCount::ExactKeyCount(1);
-        kc += KeyCount::EstimatedRowCount(1);
     }
 }

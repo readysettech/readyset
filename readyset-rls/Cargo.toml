@@ -18,6 +18,7 @@ tokio-postgres = { workspace = true }
 tracing = { workspace = true }
 
 database-utils = { path = "../database-utils" }
+readyset-tls = { path = "../readyset-tls" }
 metric = { path = "../metric" }
 readyset-sql = { path = "../readyset-sql" }
 readyset-sql-parsing = { path = "../readyset-sql-parsing" }

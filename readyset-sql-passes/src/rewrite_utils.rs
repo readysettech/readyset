@@ -25,6 +25,106 @@ use std::collections::{HashMap, HashSet};
 use std::iter;
 use std::mem;
 
+/// Runs a rewrite pass on a query and traces the query it leaves under the pass's name, as in
+/// `trace_pass!(dialect, query.expand_stars(&context)?)`. The pass is a method on the query or a
+/// function that takes the query first, like `inline_ctes(query, dialect)?`. A trailing `?`
+/// returns the pass's error before the trace.
+///
+/// The pass's result is dropped, unless the pass starts with `let name =`: then `name` holds the
+/// result and the trace logs it too. With `if cond,` first, the pass only runs, and is traced, when
+/// `cond` holds, and otherwise `name` gets its type's default.
+///
+/// `cond` must be false only when the pass has nothing to do for the query. Debug builds check
+/// that: they still run a skipped pass on a copy of the query, and panic if the pass would have
+/// changed or refused it.
+///
+/// The pass's end is also marked for benchmarking via [`crate::pass_timing`].
+macro_rules! trace_pass {
+    // Runs and traces a pass, and evaluates to its result, which then names the logged field.
+    (@run $dialect:expr, $name:ident, $query:ident . $pass:ident $args:tt $($try:tt)?) => {{
+        let $name = $query.$pass $args $($try)?;
+        trace_pass!(@trace $dialect, $query, $pass, $name = ?$name);
+        $name
+    }};
+    (@run $dialect:expr, $name:ident, $pass:ident ($query:ident $($args:tt)*) $($try:tt)?) => {{
+        let $name = $pass($query $($args)*) $($try)?;
+        trace_pass!(@trace $dialect, $query, $pass, $name = ?$name);
+        $name
+    }};
+    // Runs and traces a pass, and drops its result, which may still borrow the query.
+    (@run $dialect:expr, $query:ident . $pass:ident $args:tt $($try:tt)?) => {{
+        $query.$pass $args $($try)?;
+        trace_pass!(@trace $dialect, $query, $pass);
+    }};
+    (@run $dialect:expr, $pass:ident ($query:ident $($args:tt)*) $($try:tt)?) => {{
+        $pass($query $($args)*) $($try)?;
+        trace_pass!(@trace $dialect, $query, $pass);
+    }};
+    // Runs a pass its gate skipped on a copy of the query, in debug builds only.
+    (@skipped $query:ident . $pass:ident $args:tt $($try:tt)?) => {
+        #[cfg(debug_assertions)]
+        {
+            let mut copy = (*$query).clone();
+            {
+                let $query = &mut copy;
+                let _result = $query.$pass $args;
+                $(
+                    let _ = stringify!($try);
+                    let pass = stringify!($pass);
+                    assert!(_result.is_ok(), "{pass} was skipped but refuses the query");
+                )?
+            }
+            assert!(copy == *$query, "{} was skipped but changes the query", stringify!($pass));
+        }
+    };
+    (@skipped $pass:ident ($query:ident $($args:tt)*) $($try:tt)?) => {
+        #[cfg(debug_assertions)]
+        {
+            let mut copy = (*$query).clone();
+            {
+                let $query = &mut copy;
+                let _result = $pass($query $($args)*);
+                $(
+                    let _ = stringify!($try);
+                    let pass = stringify!($pass);
+                    assert!(_result.is_ok(), "{pass} was skipped but refuses the query");
+                )?
+            }
+            assert!(copy == *$query, "{} was skipped but changes the query", stringify!($pass));
+        }
+    };
+    (@trace $dialect:expr, $query:ident, $pass:ident $(, $($field:tt)*)?) => {{
+        $crate::pass_timing::mark(stringify!($pass));
+        tracing::trace!(
+            pass = stringify!($pass),
+            query = %$query.display($dialect)
+            $(, $($field)*)?
+        )
+    }};
+    ($dialect:expr, if $cond:expr, let $name:ident = $($pass:tt)*) => {
+        let $name = if $cond {
+            trace_pass!(@run $dialect, $name, $($pass)*)
+        } else {
+            trace_pass!(@skipped $($pass)*);
+            Default::default()
+        };
+    };
+    ($dialect:expr, if $cond:expr, $($pass:tt)*) => {
+        if $cond {
+            trace_pass!(@run $dialect, $($pass)*)
+        } else {
+            trace_pass!(@skipped $($pass)*)
+        }
+    };
+    ($dialect:expr, let $name:ident = $($pass:tt)*) => {
+        let $name = trace_pass!(@run $dialect, $name, $($pass)*);
+    };
+    ($dialect:expr, $($pass:tt)*) => {
+        trace_pass!(@run $dialect, $($pass)*)
+    };
+}
+pub(crate) use trace_pass;
+
 /// Gate for LIMIT-preservation in uncorrelated FROM-subqueries and
 /// uncorrelated LATERAL bodies.  When `true` (the default), the TOP-K
 /// rewrite is skipped for those positions: LIMIT/ORDER stay on the
@@ -154,7 +254,7 @@ macro_rules! as_column {
 macro_rules! is_window_function_expr {
     ($expr:expr) => {{
         let mut contains_window_functions = false;
-        let _ = for_each_window_function($expr, &mut |_| contains_window_functions = true);
+        for_each_window_function($expr, &mut |_| contains_window_functions = true);
         contains_window_functions
     }};
 }
@@ -687,14 +787,14 @@ pub(crate) fn contains_select(expr: &Expr) -> bool {
         yes: bool,
     }
     impl<'a> Visitor<'a> for Vis {
-        type Error = ReadySetError;
+        type Error = !;
         fn visit_select_statement(&mut self, _: &'a SelectStatement) -> Result<(), Self::Error> {
             self.yes = true;
             Ok(())
         }
     }
     let mut vis = Vis { yes: false };
-    let _ = vis.visit_expr(expr);
+    vis.visit_expr(expr);
     vis.yes
 }
 
@@ -721,7 +821,7 @@ pub(crate) fn contain_subqueries_with_limit_clause(stmt: &SelectStatement) -> Re
     }
 
     impl<'ast> Visitor<'ast> for LookupVisitor {
-        type Error = ReadySetError;
+        type Error = !;
 
         fn visit_select_statement(
             &mut self,
@@ -1361,7 +1461,8 @@ pub(crate) fn collect_columns_in_expr_mut(expr: &mut Expr) -> Vec<&mut Expr> {
         columns: Vec<&'a mut Expr>,
     }
     impl<'a> VisitorMut<'a> for ColVisitor<'a> {
-        type Error = ReadySetError;
+        type Error = !;
+
         fn visit_expr(&mut self, expr: &'a mut Expr) -> Result<(), Self::Error> {
             if matches!(expr, Expr::Column(_)) {
                 self.columns.push(expr);
@@ -1380,8 +1481,7 @@ pub(crate) fn collect_columns_in_expr_mut(expr: &mut Expr) -> Vec<&mut Expr> {
     let mut v = ColVisitor {
         columns: Vec::new(),
     };
-    // SAFETY: the visitor only collects Column nodes and skips subqueries; it cannot fail.
-    v.visit_expr(expr).expect("column collection is infallible");
+    v.visit_expr(expr);
     v.columns
 }
 
@@ -1413,7 +1513,8 @@ pub(crate) fn collect_columns_in_expr(expr: &Expr) -> Vec<&Expr> {
         columns: Vec<&'a Expr>,
     }
     impl<'ast> Visitor<'ast> for ColVisitor<'ast> {
-        type Error = ReadySetError;
+        type Error = !;
+
         fn visit_expr(&mut self, expr: &'ast Expr) -> Result<(), Self::Error> {
             if matches!(expr, Expr::Column(_)) {
                 self.columns.push(expr);
@@ -1429,8 +1530,7 @@ pub(crate) fn collect_columns_in_expr(expr: &Expr) -> Vec<&Expr> {
     let mut v = ColVisitor {
         columns: Vec::new(),
     };
-    // SAFETY: the visitor only collects Column nodes and skips subqueries; it cannot fail.
-    v.visit_expr(expr).expect("column collection is infallible");
+    v.visit_expr(expr);
     v.columns
 }
 
@@ -1460,13 +1560,13 @@ pub(crate) fn collect_outermost_columns_mut(stmt: &mut SelectStatement) -> Vec<&
 pub(crate) fn for_each_aggregate<'a>(
     expr: &'a Expr,
     func_visitor: &'a mut impl FnMut(&FunctionExpr),
-) -> ReadySetResult<()> {
+) {
     struct ForEachVisitor<'a> {
         func_visitor: &'a mut dyn FnMut(&FunctionExpr),
     }
 
     impl<'ast> Visitor<'ast> for ForEachVisitor<'ast> {
-        type Error = ReadySetError;
+        type Error = !;
 
         fn visit_function_expr(
             &mut self,
@@ -1508,19 +1608,19 @@ pub(crate) fn for_each_aggregate<'a>(
         }
     }
 
-    ForEachVisitor { func_visitor }.visit_expr(expr)
+    ForEachVisitor { func_visitor }.visit_expr(expr);
 }
 
 pub(crate) fn for_each_window_function<'a>(
     expr: &'a Expr,
     window_func_visitor: &'a mut impl FnMut(&'a Expr),
-) -> ReadySetResult<()> {
+) {
     struct ForEachVisitor<'a> {
         window_func_visitor: &'a mut dyn FnMut(&'a Expr),
     }
 
     impl<'ast> Visitor<'ast> for ForEachVisitor<'ast> {
-        type Error = ReadySetError;
+        type Error = !;
 
         fn visit_expr(&mut self, expr: &'ast Expr) -> Result<(), Self::Error> {
             if matches!(expr, Expr::WindowFunction { .. }) {
@@ -1539,19 +1639,19 @@ pub(crate) fn for_each_window_function<'a>(
     ForEachVisitor {
         window_func_visitor,
     }
-    .visit_expr(expr)
+    .visit_expr(expr);
 }
 
 pub(crate) fn for_each_window_function_mut<'a>(
     expr: &'a mut Expr,
     window_func_visitor: &'a mut impl FnMut(&'a mut Expr),
-) -> ReadySetResult<()> {
+) {
     struct ForEachVisitor<'a> {
         window_func_visitor: &'a mut dyn FnMut(&'a mut Expr),
     }
 
     impl<'ast> VisitorMut<'ast> for ForEachVisitor<'ast> {
-        type Error = ReadySetError;
+        type Error = !;
 
         fn visit_expr(&mut self, expr: &'ast mut Expr) -> Result<(), Self::Error> {
             if matches!(expr, Expr::WindowFunction { .. }) {
@@ -1573,12 +1673,12 @@ pub(crate) fn for_each_window_function_mut<'a>(
     ForEachVisitor {
         window_func_visitor,
     }
-    .visit_expr(expr)
+    .visit_expr(expr);
 }
 
 pub fn is_aggregated_expr(expr: &Expr) -> ReadySetResult<bool> {
     let mut has_aggregates = false;
-    for_each_aggregate(expr, &mut |_| has_aggregates = true)?;
+    for_each_aggregate(expr, &mut |_| has_aggregates = true);
     Ok(has_aggregates)
 }
 
@@ -1614,7 +1714,7 @@ fn calculate_aggregate_only_expression_for_empty_data_set(mut expr: Expr) -> Rea
     struct ForEachVisitor {}
 
     impl<'ast> VisitorMut<'ast> for ForEachVisitor {
-        type Error = ReadySetError;
+        type Error = !;
 
         fn visit_expr(&mut self, expr: &'ast mut Expr) -> Result<(), Self::Error> {
             match expr {
@@ -1871,9 +1971,9 @@ pub(crate) fn extract_aggregate_fallback_for_expr(
     }
 
     impl<'ast> VisitorMut<'ast> for ForEachVisitor<'ast> {
-        type Error = ReadySetError;
+        type Error = !;
 
-        fn visit_expr(&mut self, expr: &'ast mut Expr) -> ReadySetResult<()> {
+        fn visit_expr(&mut self, expr: &'ast mut Expr) -> Result<(), Self::Error> {
             if let Expr::Column(column) = expr
                 && let Some(rel) = self.stmt_rel.as_ref()
                 && column.table.as_ref() == Some(rel)
@@ -1898,7 +1998,10 @@ pub(crate) fn extract_aggregate_fallback_for_expr(
             }
         }
 
-        fn visit_select_statement(&mut self, _: &'ast mut SelectStatement) -> ReadySetResult<()> {
+        fn visit_select_statement(
+            &mut self,
+            _: &'ast mut SelectStatement,
+        ) -> Result<(), Self::Error> {
             Ok(())
         }
     }
@@ -2365,10 +2468,7 @@ fn wrap_table_expr_with_projections(
     // clone) via `mem::replace` with a throwaway placeholder that is
     // overwritten by the enclosing `*te = ...` in the very next statement.
     let placeholder = TableExpr {
-        inner: TableExprInner::Table(Relation {
-            schema: None,
-            name: SqlIdentifier::from(""),
-        }),
+        inner: TableExprInner::Table(Relation::new(None, SqlIdentifier::from(""))),
         alias: None,
         column_aliases: vec![],
     };
@@ -2625,10 +2725,7 @@ fn wrap_one_loj_target(
     wrapped_rel: Relation,
     projections: Vec<(SqlIdentifier, Expr)>,
 ) -> ReadySetResult<()> {
-    let wrap_alias_rel = Relation {
-        schema: None,
-        name: wrapped_rel.name.clone(),
-    };
+    let wrap_alias_rel = Relation::new(None, wrapped_rel.name.clone());
     let projected_aliases: HashSet<SqlIdentifier> =
         projections.iter().map(|(alias, _)| alias.clone()).collect();
     let mut passthrough_set: HashSet<SqlIdentifier> = HashSet::new();
@@ -2853,10 +2950,7 @@ fn loj_rhs_relation(stmt: &SelectStatement, join_idx: usize) -> Option<Relation>
 /// subquery).
 fn table_expr_identity(te: &TableExpr) -> Option<Relation> {
     match (&te.inner, &te.alias) {
-        (_, Some(a)) => Some(Relation {
-            schema: None,
-            name: a.clone(),
-        }),
+        (_, Some(a)) => Some(Relation::new(None, a.clone())),
         (TableExprInner::Table(rel), None) => Some(rel.clone()),
         _ => None,
     }
@@ -2880,7 +2974,7 @@ pub(crate) fn extract_correlation_keys(
     }
 
     impl<'a> Visitor<'a> for EqConstraintsVisitor<'a> {
-        type Error = ReadySetError;
+        type Error = !;
 
         fn visit_expr(&mut self, expr: &'a Expr) -> Result<(), Self::Error> {
             if is_column_eq_column(expr, |lhs_col, rhs_col| {
@@ -3413,7 +3507,7 @@ pub(crate) fn rewrite_top_k_in_place_with_partition(
                 *partition_by = partition_by_columns.clone();
                 patched = true;
             }
-        })?;
+        });
         Ok(patched)
     }
 
@@ -3649,7 +3743,7 @@ fn fix_correlated_subquery_with_window_functions(
                     partition_by.push(Expr::Column(local_col.clone()));
                 }
             }
-        })?
+        })
     }
     Ok(())
 }
@@ -3883,7 +3977,7 @@ pub(crate) fn deep_columns_visitor(
     stmt: &SelectStatement,
     shadow_rel: &Relation,
     visitor: &mut impl FnMut(&Expr),
-) -> ReadySetResult<()> {
+) {
     struct ExprVisitor<'a> {
         shadow_rel: &'a Relation,
         visitor: &'a mut dyn FnMut(&Expr),
@@ -3891,7 +3985,7 @@ pub(crate) fn deep_columns_visitor(
     }
 
     impl<'a> Visitor<'a> for ExprVisitor<'a> {
-        type Error = ReadySetError;
+        type Error = !;
 
         fn visit_expr(&mut self, expr: &'a Expr) -> Result<(), Self::Error> {
             if matches!(expr, Expr::Column(_)) {
@@ -3917,7 +4011,7 @@ pub(crate) fn deep_columns_visitor(
         visitor,
         depth: 0,
     }
-    .visit_select_statement(stmt)
+    .visit_select_statement(stmt);
 }
 
 /// Visit all `Expr::Column` nodes in `expr`, descending into nested subqueries but
@@ -3932,14 +4026,14 @@ pub(crate) fn deep_columns_expr_visitor(
     expr: &Expr,
     shadow_rel: &Relation,
     visitor: &mut impl FnMut(&Expr),
-) -> ReadySetResult<()> {
+) {
     struct ExprVisitor<'a> {
         shadow_rel: &'a Relation,
         visitor: &'a mut dyn FnMut(&Expr),
     }
 
     impl<'a> Visitor<'a> for ExprVisitor<'a> {
-        type Error = ReadySetError;
+        type Error = !;
 
         fn visit_expr(&mut self, expr: &'a Expr) -> Result<(), Self::Error> {
             if matches!(expr, Expr::Column(_)) {
@@ -3962,7 +4056,7 @@ pub(crate) fn deep_columns_expr_visitor(
         shadow_rel,
         visitor,
     }
-    .visit_expr(expr)
+    .visit_expr(expr);
 }
 
 /// The set of relations `stmt` correlates to, relative to itself: every
@@ -4025,7 +4119,8 @@ struct StandardizePlaceholdersVisitor {
 }
 
 impl<'ast> VisitorMut<'ast> for StandardizePlaceholdersVisitor {
-    type Error = ReadySetError;
+    type Error = !;
+
     fn visit_literal(&mut self, literal: &'ast mut Literal) -> Result<(), Self::Error> {
         match literal {
             Literal::Placeholder(item @ ItemPlaceholder::QuestionMark) => {
@@ -4128,7 +4223,8 @@ pub(crate) fn normalize_having_and_group_by_for_statement(
         }
 
         impl<'ast> VisitorMut<'ast> for HavingVisitor<'ast> {
-            type Error = ReadySetError;
+            type Error = !;
+
             fn visit_expr(&mut self, expr: &'ast mut Expr) -> Result<(), Self::Error> {
                 // Expression alias: replace expression with alias ref
                 if let Some(alias) = self.expr_aliases.get(expr) {
@@ -5337,7 +5433,7 @@ mod for_each_aggregate_tests {
 
     fn count_aggregates(expr: &Expr) -> usize {
         let mut n = 0;
-        for_each_aggregate(expr, &mut |_| n += 1).expect("walk succeeds");
+        for_each_aggregate(expr, &mut |_| n += 1);
         n
     }
 
@@ -5452,10 +5548,7 @@ mod correlated_relations_tests {
             .expect("parses")
     }
     fn rel(name: &str) -> Relation {
-        Relation {
-            schema: None,
-            name: name.into(),
-        }
+        Relation::new(None, name.into())
     }
 
     #[test]

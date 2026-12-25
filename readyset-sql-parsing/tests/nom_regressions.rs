@@ -1,4 +1,7 @@
+use std::assert_matches;
+
 use readyset_sql::Dialect;
+use readyset_sql::ast::{AlterTableDefinition, SqlQuery, TableKey};
 use readyset_sql_parsing::{ParsingPreset, parse_expr, parse_query_with_config};
 
 #[test]
@@ -9,6 +12,60 @@ fn alter_both() {
     check_parse_both!("ALTER TABLE t REPLICA IDENTITY FULL");
     check_parse_both!("ALTER TABLE t REPLICA IDENTITY USING INDEX asdf");
     check_parse_both!("ALTER TABLE t RENAME COLUMN x TO y");
+}
+
+#[test]
+fn mysql_modify_column() {
+    let SqlQuery::AlterTable(stmt) = check_parse_mysql!("ALTER TABLE t MODIFY COLUMN c BIGINT")
+    else {
+        panic!("expected ALTER TABLE");
+    };
+    assert_matches!(
+        stmt.definitions.as_deref(),
+        Ok([AlterTableDefinition::ChangeColumn { .. }]),
+        "MODIFY COLUMN should convert to ChangeColumn, got {:?}",
+        stmt.definitions
+    );
+    check_parse_mysql!("ALTER TABLE t MODIFY f VARCHAR(255) NOT NULL");
+}
+
+#[test]
+fn alter_add_constraint_converts_to_add_key() {
+    fn add_key(q: SqlQuery) -> TableKey {
+        let SqlQuery::AlterTable(stmt) = q else {
+            panic!("expected ALTER TABLE");
+        };
+        match stmt
+            .definitions
+            .expect("definitions should parse")
+            .into_iter()
+            .next()
+            .expect("one definition")
+        {
+            AlterTableDefinition::AddKey(key) => key,
+            other => panic!("expected AddKey, got {other:?}"),
+        }
+    }
+    assert_matches!(
+        add_key(check_parse_mysql!("ALTER TABLE t ADD PRIMARY KEY (id)")),
+        TableKey::PrimaryKey { .. }
+    );
+    assert_matches!(
+        add_key(check_parse_mysql!("ALTER TABLE t ADD UNIQUE (email)")),
+        TableKey::UniqueKey { .. }
+    );
+    assert_matches!(
+        add_key(check_parse_mysql!(
+            "ALTER TABLE t ADD FOREIGN KEY (a) REFERENCES o (id)"
+        )),
+        TableKey::ForeignKey { .. }
+    );
+    assert_matches!(
+        add_key(check_parse_postgres!(
+            "ALTER TABLE t ADD CONSTRAINT c CHECK (a > 0)"
+        )),
+        TableKey::CheckConstraint { .. }
+    );
 }
 
 #[test]
@@ -1120,11 +1177,7 @@ fn string_literals_mysql() {
         check_parse_mysql!(format!("SELECT {literal}"));
     }
 
-    check_parse_fails!(
-        Dialect::MySQL,
-        "SELECT 0x123",
-        "Odd number of digits"
-    );
+    check_parse_fails!(Dialect::MySQL, "SELECT 0x123", "Odd number of digits");
 }
 
 #[test]
@@ -1277,8 +1330,9 @@ fn having_subquery() {
                     AND n_name = 'Germany') \
                ORDER BY ordercount DESC";
     for dialect in [Dialect::MySQL, Dialect::PostgreSQL] {
-        parse_query_with_config(ParsingPreset::OnlySqlparser, dialect, sql)
-            .unwrap_or_else(|e| panic!("sqlparser should parse chbenchmark Q11 in {dialect:?}: {e}"));
+        parse_query_with_config(ParsingPreset::OnlySqlparser, dialect, sql).unwrap_or_else(|e| {
+            panic!("sqlparser should parse chbenchmark Q11 in {dialect:?}: {e}")
+        });
     }
 }
 
@@ -1762,6 +1816,7 @@ fn types() {
     check_parse_type_both!("character varying(20)");
     check_parse_type_both!("character(16)");
     check_parse_type_both!("time without time zone");
+    check_parse_type_postgres!("regclass");
     check_parse_type_postgres!("unsupportedtype");
     check_parse_type_postgres!("foo.custom");
     check_parse_type_postgres!("int[]");

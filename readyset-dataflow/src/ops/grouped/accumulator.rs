@@ -21,6 +21,39 @@ struct LastState {
     last_output: Option<DfValue>,
     /// The actual data
     data: AccumulatorData,
+    /// `data.deep_size_of()`, kept current by `add` and `remove`.
+    data_size: usize,
+}
+
+impl LastState {
+    fn new(op: &AccumulationOp) -> Self {
+        let data = AccumulatorData::from(op);
+        Self {
+            last_output: None,
+            data_size: data.deep_size_of(),
+            data,
+        }
+    }
+
+    fn add(&mut self, op: &AccumulationOp, value: DfValue) -> ReadySetResult<()> {
+        self.data_size += self.data.add(op, value)?;
+        Ok(())
+    }
+
+    fn remove(&mut self, op: &AccumulationOp, value: DfValue) -> ReadySetResult<()> {
+        let freed = self.data.remove(op, value)?;
+        antithesis_sdk::assert_always!(
+            self.data_size >= freed,
+            "accumulator group size does not underflow when a value is removed"
+        );
+        self.data_size = self.data_size.saturating_sub(freed);
+        Ok(())
+    }
+
+    /// `deep_size_of` without walking `data`.
+    fn cached_size(&self) -> usize {
+        self.last_output.deep_size_of() + self.data_size
+    }
 }
 
 impl SizeOf for LastState {
@@ -43,6 +76,10 @@ pub struct Accumulator {
     out_ty: DfType,
     #[serde(default)]
     skip_finalization: bool,
+    /// The char type of the input of a string aggregate. The aggregate converts each value to
+    /// its text output type, which drops the char's padding.
+    #[serde(default)]
+    char_input: Option<DfType>,
 }
 
 impl Accumulator {
@@ -87,6 +124,18 @@ impl Accumulator {
             AccumulationOp::StringAgg { .. } => DfType::Text(collation),
         };
 
+        // MySQL reads a CHAR value without its trailing blanks, and Postgres's string_agg takes
+        // text, so both join a char's values unpadded.
+        let char_input = (over_col_ty.is_char()
+            && matches!(
+                op,
+                AccumulationOp::GroupConcat { .. } | AccumulationOp::StringAgg { .. }
+            ))
+        .then(|| {
+            antithesis_sdk::assert_reachable!("a string aggregate read a char without its padding");
+            over_col_ty.clone()
+        });
+
         Ok(GroupedOperator::new(
             src,
             Accumulator {
@@ -95,6 +144,7 @@ impl Accumulator {
                 group: group_by.into(),
                 out_ty,
                 skip_finalization,
+                char_input,
             },
         ))
     }
@@ -122,8 +172,11 @@ impl GroupedOperation for Accumulator {
         let group_hash = hash_grouped_records(record, self.group_by());
         let value = record
             .get(self.over)
-            .ok_or(ReadySetError::InvalidRecordLength)?
-            .clone();
+            .ok_or(ReadySetError::InvalidRecordLength)?;
+        let value = match &self.char_input {
+            Some(char_ty) => value.coerce_to(&self.out_ty, char_ty)?,
+            None => value.clone(),
+        };
         Ok(AccumulationDiff {
             value,
             is_positive,
@@ -144,13 +197,13 @@ impl GroupedOperation for Accumulator {
             .ok_or_else(|| internal_err!("accumulator received no diffs"))?;
         let group = first_diff.group_hash;
 
-        let last_state = match auxiliary_node_state {
-            Some(AuxiliaryNodeState::Accumulator(acc_state)) => &mut acc_state.last_state,
+        let acc_state = match auxiliary_node_state {
+            Some(AuxiliaryNodeState::Accumulator(acc_state)) => acc_state,
             Some(_) => internal!("Incorrect auxiliary state for Accumulator node"),
             None => internal!("Missing auxiliary state for Accumulator node"),
         };
 
-        let mut ls = last_state.remove(&group);
+        let mut ls = acc_state.take(group);
         // check that the `current` value, as known by node owning operator,
         // is the same value that was last emitted from this function.
         // if they don't match, something's gone wrong and we need to rebuild.
@@ -167,10 +220,7 @@ impl GroupedOperation for Accumulator {
                 return Ok(None);
             }
             // if we're recreating or this is the first record for the group, make a new state
-            None => LastState {
-                last_output: None,
-                data: (&self.op).into(),
-            },
+            None => LastState::new(&self.op),
         };
 
         for AccumulationDiff {
@@ -185,9 +235,9 @@ impl GroupedOperation for Accumulator {
 
             invariant_eq!(group_hash, group);
             if is_positive {
-                prev_state.data.add(&self.op, value)?;
+                prev_state.add(&self.op, value)?;
             } else {
-                prev_state.data.remove(&self.op, value)?;
+                prev_state.remove(&self.op, value)?;
             }
         }
         let output_value = if self.skip_finalization {
@@ -196,7 +246,7 @@ impl GroupedOperation for Accumulator {
             self.op.apply(&mut prev_state.data)?
         };
         prev_state.last_output = Some(output_value.clone());
-        last_state.insert(group, prev_state);
+        acc_state.put(group, prev_state);
         Ok(Some(output_value))
     }
 
@@ -303,11 +353,40 @@ impl GroupedOperation for Accumulator {
 /// Auxiliary State for accumulation operations, which is owned by a Domain.
 pub struct AccumulatorState {
     last_state: HashMap<GroupHash, LastState>,
+    /// The bytes of all groups and their states.
+    size: usize,
+}
+
+impl AccumulatorState {
+    fn take(&mut self, group: GroupHash) -> Option<LastState> {
+        let state = self.last_state.remove(&group)?;
+        let freed = group.deep_size_of() + state.cached_size();
+        antithesis_sdk::assert_always!(
+            self.size >= freed,
+            "accumulator state size does not underflow when a group is taken"
+        );
+        self.size = self.size.saturating_sub(freed);
+        Some(state)
+    }
+
+    fn put(&mut self, group: GroupHash, state: LastState) {
+        // Only failure-injection builds run this check, because it measures the whole group.
+        if cfg!(feature = "failure_injection") {
+            let (cached, measured) = (state.cached_size(), state.deep_size_of());
+            antithesis_sdk::assert_always!(
+                cached == measured,
+                "an accumulator group's cached size matches its measured size",
+                &serde_json::json!({ "group": group, "cached": cached, "measured": measured })
+            );
+        }
+        self.size += group.deep_size_of() + state.cached_size();
+        self.last_state.insert(group, state);
+    }
 }
 
 impl SizeOf for AccumulatorState {
     fn deep_size_of(&self) -> usize {
-        self.last_state.deep_size_of()
+        size_of_val(&self.last_state) + self.size
     }
 
     fn size_is_empty(&self) -> bool {
@@ -321,6 +400,30 @@ mod tests {
 
     use super::*;
     use crate::{LookupIndex, ops};
+
+    #[test]
+    fn state_size_follows_groups() {
+        let op = AccumulationOp::ArrayAgg {
+            distinct: false.into(),
+            order_by: None,
+        };
+        let mut state = AccumulatorState::default();
+        let measured = |state: &AccumulatorState| state.last_state.deep_size_of();
+        for (group, value) in [
+            (1, "a"),
+            (2, "a value stored on the heap"),
+            (1, "a longer value stored on the heap"),
+        ] {
+            let mut last = state.take(group).unwrap_or_else(|| LastState::new(&op));
+            last.add(&op, value.into()).unwrap();
+            last.last_output = Some(value.into());
+            state.put(group, last);
+            assert_eq!(state.deep_size_of(), measured(&state));
+        }
+
+        state.take(2);
+        assert_eq!(state.deep_size_of(), measured(&state));
+    }
 
     fn setup(mat: bool, op: Option<AccumulationOp>) -> ops::test::MockGraph {
         let mut g = ops::test::MockGraph::new();
@@ -445,6 +548,42 @@ mod tests {
             }),
         );
         assert_eq!(c.node().description(), "StringAgg(1, NULL) γ[0]",);
+    }
+
+    #[test]
+    fn string_aggregates_read_a_char_without_its_padding() {
+        let char5 = DfType::Char(5, Collation::Utf8);
+        for (op, dialect) in [
+            (
+                AccumulationOp::GroupConcat {
+                    separator: ",".to_string(),
+                    distinct: false.into(),
+                    order_by: None,
+                },
+                Dialect::DEFAULT_MYSQL,
+            ),
+            (
+                AccumulationOp::StringAgg {
+                    separator: Some(",".to_string()),
+                    distinct: false.into(),
+                    order_by: None,
+                },
+                Dialect::DEFAULT_POSTGRESQL,
+            ),
+        ] {
+            let mut g = ops::test::MockGraph::new();
+            let s = g.add_base("source", &["x", "y"]);
+            let c = Accumulator::over(op, s.as_global(), 1, &[0], &char5, &dialect, false).unwrap();
+            g.set_op("concat", &["x", "ys"], c, true);
+            g.narrow_one_row(vec![1.into(), "a    ".into()], true);
+            let rs = g.narrow_one_row(vec![1.into(), "     ".into()], true);
+            let concatenated = DfValue::from("a,");
+            assert!(
+                rs.iter()
+                    .any(|r| matches!(r, Record::Positive(r) if r[1] == concatenated)),
+                "{rs:?}"
+            );
+        }
     }
 
     #[test]

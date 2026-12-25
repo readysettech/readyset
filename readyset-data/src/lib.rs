@@ -2,7 +2,7 @@ use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::convert::{TryFrom, TryInto};
 use std::error::Error;
-use std::hash::{Hash, Hasher};
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::mem::{size_of, size_of_val};
 use std::ops::{Add, Div, Mul, Rem, Sub};
 use std::str::FromStr;
@@ -19,7 +19,8 @@ use eui48::{MacAddress, MacAddressFormat};
 use geo_types::{Point, Rect};
 use itertools::Itertools;
 use mysql_time::MySqlTime;
-use postgres_types::Format;
+use pg_interval::Interval;
+use postgres_types::{Date, Format, Timestamp};
 use readyset_decimal::Decimal;
 use readyset_errors::{internal, invalid_query_err, unsupported, ReadySetError, ReadySetResult};
 use readyset_sql::ast::{Literal, SqlType};
@@ -31,7 +32,6 @@ use readyset_util::{
 };
 use serde_json::Value as JsonValue;
 use test_strategy::Arbitrary;
-use text::TextCoerce;
 use tokio_postgres::types::{to_sql_checked, FromSql, IsNull, Kind, ToSql, Type};
 use uuid::Uuid;
 
@@ -44,12 +44,14 @@ pub mod encoding;
 mod r#enum;
 mod float;
 mod integer;
+mod interval;
 mod path;
 mod point;
 mod ranges;
 mod serde;
 mod text;
 mod timestamp;
+mod tsvector;
 mod r#type;
 pub mod upstream_system_props;
 
@@ -60,15 +62,18 @@ pub use crate::array::Array;
 pub use crate::average::{AverageAccumulator, AvgScaleMode};
 pub use crate::collation::{CharsetFamily, Collation};
 pub use crate::dialect::{Dialect, SqlEngine};
+pub use crate::interval::{format_interval, parse_interval};
 pub use crate::path::{format_path, parse_path, PostgresPath};
 pub use crate::point::{format_point, parse_point};
 pub use crate::r#box::{format_box, parse_box};
 pub use crate::r#type::{DfType, PgEnumMetadata, PgTypeCategory};
 pub use crate::ranges::{Bound, BoundedRange, IntoBoundedRange, RangeBounds};
-pub use crate::text::{Text, TinyText};
+pub use crate::text::{parse_uuid, Text, TinyText};
 pub use crate::timestamp::{
-    TimestampTz, DATE_FORMAT, ISO_TIMESTAMP_PARSE_FORMAT, TIMESTAMP_FORMAT, TIMESTAMP_PARSE_FORMAT,
+    map_timestamp, map_timestamp_to_date, parse_infinity, TimestampTz, TimestampTzInner,
+    DATE_FORMAT, ISO_TIMESTAMP_PARSE_FORMAT, TIMESTAMP_FORMAT, TIMESTAMP_PARSE_FORMAT,
 };
+pub use crate::tsvector::{tsvector_from_wire_bytes, tsvector_to_wire_bytes};
 
 type JsonObject = serde_json::Map<String, JsonValue>;
 
@@ -118,6 +123,15 @@ impl Ord for PassThrough {
 pub enum PassThroughFormat {
     Binary,
     Text,
+}
+
+/// Returns a 64-bit hash of a row. Rows that compare equal have the same hash.
+pub fn hash_row(row: &[DfValue]) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    for value in row {
+        value.hash_exact(&mut hasher);
+    }
+    hasher.finish()
 }
 
 /// The main type used for user data throughout the codebase.
@@ -187,6 +201,11 @@ pub enum DfValue {
     //   - Bump `PERSISTENT_STATE_VERSION` in `dataflow-state/src/persistent_state/format_version.rs`
 }
 
+/// Returns true if two rows hold identical values ([`DfValue::is_identical`]) in every column.
+pub fn rows_identical(a: &[DfValue], b: &[DfValue]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.is_identical(y))
+}
+
 impl SizeOf for DfValue {
     fn deep_size_of(&self) -> usize {
         let inner = match self {
@@ -226,7 +245,14 @@ impl TryFrom<DfValue> for JsonValue {
             DfValue::TinyText(tiny_text) => JsonValue::String(tiny_text.as_str().to_string()),
             DfValue::TimestampTz(timestamp_tz) => JsonValue::String(timestamp_tz.to_string()),
             DfValue::Time(my_sql_time) => JsonValue::String(my_sql_time.to_string()),
-            DfValue::Numeric(decimal) => JsonValue::String(decimal.to_string()),
+            // MySQL and Postgres write a decimal as a JSON number, with the digits it has.
+            DfValue::Numeric(decimal) => {
+                let digits = decimal.to_string();
+                match digits.parse() {
+                    Ok(number) => JsonValue::Number(number),
+                    Err(_) => JsonValue::String(digits),
+                }
+            }
             DfValue::BitVector(_) | DfValue::Array(_) | DfValue::ByteArray(_) => {
                 unsupported!("Arrays can't be used as json values yet")
             }
@@ -337,6 +363,81 @@ impl DfValue {
             DfValue::Text(t) => Some(t.collation_key()),
             DfValue::TinyText(t) => Some(t.collation_key()),
             _ => None,
+        }
+    }
+
+    /// Returns true if `self` and `other` are the same value in the same representation.
+    ///
+    /// Unlike `==`, values of different kinds ([`DfValue::identity_kind`]) are never identical, so
+    /// the integer `1` and the numeric `1` are not; text compares by bytes and collation rather
+    /// than by collation order, so `'abc'` and `'ABC'` under a case-insensitive collation are not
+    /// identical; and numerics compare with their scale, so `1.0` and `1.00` are not identical.
+    /// Arrays compare elementwise the same way.
+    pub fn is_identical(&self, other: &DfValue) -> bool {
+        if self.identity_kind() != other.identity_kind() {
+            return false;
+        }
+        match (self, other) {
+            (Self::Array(a), Self::Array(b)) => {
+                a == b && a.values().zip(b.values()).all(|(x, y)| x.is_identical(y))
+            }
+            (Self::Numeric(a), Self::Numeric(b)) => match (a.as_ref(), b.as_ref()) {
+                (Decimal::Number(x), Decimal::Number(y)) => {
+                    x == y && x.fractional_digit_count() == y.fractional_digit_count()
+                }
+                (x, y) => x == y,
+            },
+            _ => match (self.collation(), other.collation()) {
+                (Some(ca), Some(cb)) => {
+                    ca == cb && <&str>::try_from(self).ok() == <&str>::try_from(other).ok()
+                }
+                _ => self == other,
+            },
+        }
+    }
+
+    /// The kind of value that identity tells apart: values of two kinds are never identical. The
+    /// variants of one kind (text inline or on the heap, a float of either width, a signed or an
+    /// unsigned integer) can hold one value.
+    fn identity_kind(&self) -> u8 {
+        match self {
+            Self::Float(_) | Self::Double(_) => 1,
+            Self::Numeric(_) => 2,
+            Self::Text(_) | Self::TinyText(_) => 3,
+            Self::Array(_) => 4,
+            Self::None => 5,
+            Self::Default => 6,
+            Self::Max => 7,
+            Self::TimestampTz(_) => 8,
+            Self::Time(_) => 9,
+            Self::ByteArray(_) => 10,
+            Self::BitVector(_) => 11,
+            Self::PassThrough(_) => 12,
+            Self::Int(_) | Self::UnsignedInt(_) => 0,
+        }
+    }
+
+    /// Hashes a value so that equal values of the same kind have the same hash. For example, 'abc'
+    /// and 'ABC' hash alike under a case-insensitive collation, and so do 1.0 and 1.00.
+    ///
+    /// Unlike [`Hash`], this hashes the kind of the value first, so the rows (1, NULL) and
+    /// (NULL, 1) hash differently. It also hashes integers and numerics exactly, so -1 and
+    /// `u64::MAX` hash differently, and so do two numerics that round to the same float.
+    pub fn hash_exact<H: Hasher>(&self, state: &mut H) {
+        self.identity_kind().hash(state);
+        match self {
+            Self::Int(n) => i128::from(*n).hash(state),
+            Self::UnsignedInt(n) => i128::from(*n).hash(state),
+            Self::Array(a) => a.hash_exact(state),
+            Self::Numeric(d) => {
+                std::mem::discriminant(d.as_ref()).hash(state);
+                if let Decimal::Number(x) = d.as_ref() {
+                    let (digits, scale) = x.normalized().into_bigint_and_scale();
+                    digits.hash(state);
+                    scale.hash(state);
+                }
+            }
+            _ => self.hash(state),
         }
     }
 
@@ -608,8 +709,10 @@ impl DfValue {
             // never coerced with `Clone`.
             debug_assert!(self.is_homogeneous());
 
+            // A char's padding is dropped on the way to a variable-length string.
             to_ty.is_unknown()
-                || self.infer_dataflow_type().try_into_known().as_ref() == Some(to_ty)
+                || (self.infer_dataflow_type().try_into_known().as_ref() == Some(to_ty)
+                    && !from_ty.is_char())
         };
 
         // This lets us avoid repeating this logic in multiple match arms for different int types.
@@ -674,6 +777,16 @@ impl DfValue {
             DfValue::Text(t) => t.coerce_to(to_ty, from_ty, dialect),
             DfValue::TinyText(tt) => tt.coerce_to(to_ty, from_ty, dialect),
             DfValue::TimestampTz(tz) => tz.coerce_to(to_ty),
+            // Postgres casts a boolean to the text 'true' or 'false'. MySQL booleans are plain
+            // integers, so on MySQL this falls through to the integer arm and gives '1' or '0'.
+            DfValue::Int(_) | DfValue::UnsignedInt(_)
+                if from_ty.is_bool()
+                    && to_ty.is_any_text()
+                    && dialect.map(|d| d.engine()) == Some(SqlEngine::PostgreSQL) =>
+            {
+                let text = if self.is_truthy() { "true" } else { "false" };
+                DfValue::from(text).coerce_to_inner(to_ty, &DfType::DEFAULT_TEXT, dialect)
+            }
             DfValue::Int(v) => handle_enum_or_coerce_int!(v, to_ty, from_ty),
             DfValue::UnsignedInt(v) => handle_enum_or_coerce_int!(v, to_ty, from_ty),
             DfValue::Float(f) => float::coerce_f64(f64::from(*f), to_ty, from_ty),
@@ -780,10 +893,12 @@ impl DfValue {
         macro_rules! int_types {
             () => {
                 DfType::TinyInt
+                    | DfType::SmallInt
                     | DfType::MediumInt
                     | DfType::Int
                     | DfType::BigInt
                     | DfType::UnsignedTinyInt
+                    | DfType::UnsignedSmallInt
                     | DfType::UnsignedMediumInt
                     | DfType::UnsignedInt
                     | DfType::UnsignedBigInt
@@ -801,15 +916,22 @@ impl DfValue {
                     return_error_if_disallowed_float!(v);
                 }
             }
-            (DfValue::TinyText(v), int_types!()) => {
-                if let DfValue::Double(v) = v.coerce_to(&DfType::Double, &DfType::Unknown, None)? {
-                    return_error_if_disallowed_float!(v);
+            // An integer string converts exactly, and any other number by its value, so `3e1` is 30
+            // and `3.5` matches nothing. A string that isn't a number is refused.
+            (DfValue::Text(_) | DfValue::TinyText(_) | DfValue::ByteArray(_), int_types!()) => {
+                let s = match self {
+                    DfValue::ByteArray(b) => str::from_utf8(b)?,
+                    _ => <&str>::try_from(self)?,
                 }
-            }
-            (DfValue::Text(v), int_types!()) => {
-                if let DfValue::Double(v) = v.coerce_to(&DfType::Double, &DfType::Unknown, None)? {
-                    return_error_if_disallowed_float!(v);
+                .trim();
+                if s.parse::<i128>().is_ok() {
+                    return self.coerce_to(to_ty, &DfType::Unknown);
                 }
+                let Ok(v) = s.parse::<f64>() else {
+                    return err();
+                };
+                return_error_if_disallowed_float!(v);
+                return DfValue::Double(v).coerce_to(to_ty, &DfType::Unknown);
             }
             // All bytes are significant for MySQL binary columns, and they should not be padded to
             // the column's length for comparisons; we pad them in `coerce_to` for use in e.g.
@@ -822,6 +944,35 @@ impl DfValue {
             }
             (DfValue::TinyText(t), DfType::Binary(_) | DfType::VarBinary(_)) => {
                 return Ok(DfValue::ByteArray(t.as_bytes().to_vec().into()))
+            }
+            // Keep an integer that doesn't fit the column's type as it is. It can't equal any value
+            // of that type, and it sorts past all of them.
+            (DfValue::Int(_) | DfValue::UnsignedInt(_), int_types!()) => {
+                return Ok(self
+                    .coerce_to(to_ty, &DfType::Unknown)
+                    .unwrap_or_else(|_| self.clone()));
+            }
+            // MySQL and Postgres compare a string that's longer than the column's type without
+            // truncating it, so 'abcd' doesn't match the varchar(3) value 'abc'. Do the same here.
+            // Trailing spaces don't count toward a CHAR's length. A MySQL client binds a string
+            // parameter as bytes, which are handled the same way.
+            (
+                DfValue::Text(_) | DfValue::TinyText(_) | DfValue::ByteArray(_),
+                DfType::VarChar(len, collation) | DfType::Char(len, collation),
+            ) => {
+                let s = match self {
+                    DfValue::ByteArray(bytes) => std::str::from_utf8(bytes).ok(),
+                    _ => self.as_str(),
+                };
+                if let Some(s) = s {
+                    let counted = match to_ty {
+                        DfType::Char(..) => s.trim_end_matches(' '),
+                        _ => s,
+                    };
+                    if counted.chars().count() > *len as usize {
+                        return Ok(DfValue::from_str_and_collation(s, *collation));
+                    }
+                }
             }
             _ => {}
         }
@@ -1031,8 +1182,8 @@ impl DfValue {
     ///
     /// The implicit default value for the column.
     pub fn implicit_default(collation: Collation, dftype: DfType, dialect: Dialect) -> Self {
-        match dialect {
-            Dialect::DEFAULT_MYSQL => {
+        match dialect.engine() {
+            SqlEngine::MySQL => {
                 // Yay, MySQL has implicit defaults if you omit a column that is not null and has no default
                 if matches!(dftype, DfType::Blob) {
                     return DfValue::ByteArray(vec![].into());
@@ -1095,7 +1246,7 @@ impl DfValue {
                 }
                 DfValue::None
             }
-            Dialect::DEFAULT_POSTGRESQL => DfValue::None,
+            SqlEngine::PostgreSQL => DfValue::None,
         }
     }
 }
@@ -1540,9 +1691,18 @@ impl TryFromDialect<&Literal> for DfValue {
                         readyset_sql::failed_err!("Could not parse number literal as decimal: {e}")
                     })?,
                 ))),
-                readyset_sql::Dialect::MySQL => Ok(DfValue::Double(s.parse().map_err(|e| {
-                    readyset_sql::failed_err!("Could not parse number literal as double: {e}")
-                })?)),
+                // MySQL reads a number written with an exponent, like 2.5e0, as a DOUBLE, and any
+                // other, like 2.5 or an integer too big for 64 bits, as an exact DECIMAL.
+                readyset_sql::Dialect::MySQL if s.contains(['e', 'E']) => {
+                    Ok(DfValue::Double(s.parse().map_err(|e| {
+                        readyset_sql::failed_err!("Could not parse number literal as double: {e}")
+                    })?))
+                }
+                readyset_sql::Dialect::MySQL => Ok(DfValue::Numeric(Arc::new(
+                    Decimal::from_str(s).map_err(|e| {
+                        readyset_sql::failed_err!("Could not parse number literal as decimal: {e}")
+                    })?,
+                ))),
             },
             Literal::Blob(b) => Ok(DfValue::from(b.to_vec())),
             Literal::ByteArray(b) => Ok(DfValue::ByteArray(Arc::new(b.clone()))),
@@ -1578,7 +1738,7 @@ impl TryFrom<DfValue> for Literal {
             DfValue::UnsignedInt(i) => Ok(Literal::Integer(i as _)),
             DfValue::Float(value) => Ok(Literal::Number(value.to_string())),
             DfValue::Double(value) => Ok(Literal::Number(value.to_string())),
-            DfValue::Numeric(ref d) => Ok(Literal::Number(d.to_string())),
+            DfValue::Numeric(ref d) => Ok(Literal::Number(d.to_plain_string())),
             DfValue::Text(_) => Ok(Literal::String(String::try_from(value)?)),
             DfValue::TinyText(_) => Ok(Literal::String(String::try_from(value)?)),
             DfValue::TimestampTz(_) => Ok(Literal::String(String::try_from(
@@ -1615,9 +1775,41 @@ impl From<Vec<u8>> for DfValue {
     }
 }
 
+impl From<Date<NaiveDate>> for DfValue {
+    fn from(dt: Date<NaiveDate>) -> Self {
+        let mut ts = match dt {
+            Date::Value(v) => return DfValue::TimestampTz(v.into()),
+            Date::PosInfinity => TimestampTz::pos_infinity(),
+            Date::NegInfinity => TimestampTz::neg_infinity(),
+        };
+        ts.set_date_only();
+        DfValue::TimestampTz(ts)
+    }
+}
+
 impl From<NaiveDate> for DfValue {
     fn from(dt: NaiveDate) -> Self {
         DfValue::TimestampTz(dt.into())
+    }
+}
+
+impl From<Timestamp<NaiveDateTime>> for DfValue {
+    fn from(dt: Timestamp<NaiveDateTime>) -> Self {
+        match dt {
+            Timestamp::Value(v) => DfValue::TimestampTz(v.into()),
+            Timestamp::PosInfinity => DfValue::TimestampTz(TimestampTz::pos_infinity()),
+            Timestamp::NegInfinity => DfValue::TimestampTz(TimestampTz::neg_infinity()),
+        }
+    }
+}
+
+impl From<Timestamp<DateTime<FixedOffset>>> for DfValue {
+    fn from(dt: Timestamp<DateTime<FixedOffset>>) -> Self {
+        match dt {
+            Timestamp::Value(v) => DfValue::TimestampTz(v.into()),
+            Timestamp::PosInfinity => DfValue::TimestampTz(TimestampTz::pos_infinity()),
+            Timestamp::NegInfinity => DfValue::TimestampTz(TimestampTz::neg_infinity()),
+        }
     }
 }
 
@@ -1644,7 +1836,7 @@ impl<'a> TryFrom<&'a DfValue> for NaiveDateTime {
 
     fn try_from(data: &'a DfValue) -> Result<Self, Self::Error> {
         match *data {
-            DfValue::TimestampTz(ref dt) => Ok(dt.to_chrono().naive_utc()),
+            DfValue::TimestampTz(ref dt) => Ok(dt.to_chrono()?.naive_utc()),
             _ => Err(Self::Error::DfValueConversionError {
                 src_type: "DfValue".to_string(),
                 target_type: "NaiveDateTime".to_string(),
@@ -1658,7 +1850,7 @@ impl<'a> TryFrom<&'a DfValue> for DateTime<FixedOffset> {
 
     fn try_from(data: &'a DfValue) -> Result<Self, Self::Error> {
         match *data {
-            DfValue::TimestampTz(dt) => Ok(dt.to_chrono()),
+            DfValue::TimestampTz(dt) => dt.to_chrono(),
             _ => Err(Self::Error::DfValueConversionError {
                 src_type: "DfValue".to_string(),
                 target_type: "DateTime<FixedOffset>".to_string(),
@@ -1673,7 +1865,7 @@ impl<'a> TryFrom<&'a DfValue> for NaiveDate {
 
     fn try_from(data: &'a DfValue) -> Result<Self, Self::Error> {
         match *data {
-            DfValue::TimestampTz(ref dt) => Ok(dt.to_chrono().naive_local().date()),
+            DfValue::TimestampTz(ref dt) => Ok(dt.to_chrono()?.naive_local().date()),
             _ => Err(Self::Error::DfValueConversionError {
                 src_type: "DfValue".to_string(),
                 target_type: "NaiveDate".to_string(),
@@ -2106,14 +2298,25 @@ impl ToSql for DfValue {
             (Self::Text(_) | Self::TinyText(_), &Type::PATH) => {
                 parse_path(<&str>::try_from(self)?)?.to_sql(ty, out)
             }
+            (Self::Text(_) | Self::TinyText(_), &Type::INTERVAL) => {
+                ToSql::to_sql(&parse_interval(<&str>::try_from(self)?)?, ty, out)
+            }
+            (Self::Text(_) | Self::TinyText(_), &Type::TS_VECTOR) => {
+                tsvector_to_wire_bytes(<&str>::try_from(self)?, out)?;
+                Ok(IsNull::No)
+            }
             (Self::Text(_) | Self::TinyText(_), _) => {
                 <&str>::try_from(self).unwrap().to_sql(ty, out)
             }
+            (Self::TimestampTz(x), _) if x.is_zero() => Err(TimestampTz::zero_date_error().into()),
             (Self::TimestampTz(x), &Type::DATE) => {
-                x.to_chrono().naive_local().date().to_sql(ty, out)
+                map_timestamp_to_date(x.to_chrono_or_infinity(), |dt| dt.naive_local().date())
+                    .to_sql(ty, out)
             }
-            (Self::TimestampTz(x), &Type::TIMESTAMP) => x.to_chrono().naive_local().to_sql(ty, out),
-            (Self::TimestampTz(ref ts), _) => ts.to_chrono().to_sql(ty, out),
+            (Self::TimestampTz(x), &Type::TIMESTAMP) => {
+                map_timestamp(x.to_chrono_or_infinity(), |dt| dt.naive_local()).to_sql(ty, out)
+            }
+            (Self::TimestampTz(ref ts), _) => ts.to_chrono_or_infinity().to_sql(ty, out),
             (Self::Time(x), _) => NaiveTime::from(*x).to_sql(ty, out),
             (Self::ByteArray(ref array), _) => array.as_ref().to_sql(ty, out),
             (Self::BitVector(ref bits), _) => bits.as_ref().to_sql(ty, out),
@@ -2173,12 +2376,12 @@ impl<'a> FromSql<'a> for DfValue {
                 Type::BPCHAR | Type::TEXT | Type::VARCHAR | Type::NAME => mk_from_sql!(&str),
                 Type::FLOAT4 => mk_from_sql!(f32),
                 Type::FLOAT8 => mk_from_sql!(f64),
-                Type::DATE => mk_from_sql!(NaiveDate),
+                Type::DATE => mk_from_sql!(Date<NaiveDate>),
                 Type::TIME => mk_from_sql!(NaiveTime),
                 Type::BYTEA => mk_from_sql!(Vec<u8>),
                 Type::NUMERIC => mk_from_sql!(Decimal),
-                Type::TIMESTAMP => mk_from_sql!(NaiveDateTime),
-                Type::TIMESTAMPTZ => mk_from_sql!(chrono::DateTime<chrono::FixedOffset>),
+                Type::TIMESTAMP => mk_from_sql!(Timestamp<NaiveDateTime>),
+                Type::TIMESTAMPTZ => mk_from_sql!(Timestamp<DateTime<FixedOffset>>),
                 Type::MACADDR => Ok(DfValue::from(
                     MacAddress::from_sql(ty, raw)?.to_string(MacAddressFormat::HexString),
                 )),
@@ -2242,8 +2445,13 @@ impl<'a> FromSql<'a> for DfValue {
                 Type::PATH => Ok(DfValue::from(format_path(&PostgresPath::from_sql(
                     ty, raw,
                 )?))),
-                // we intentionally throw away the tsvector data.
-                Type::TS_VECTOR => Ok(DfValue::None),
+                Type::INTERVAL => Ok(DfValue::from(format_interval(
+                    &<Interval as FromSql>::from_sql(ty, raw)?,
+                ))),
+                Type::TS_VECTOR => Ok(DfValue::from_str_and_collation(
+                    &tsvector_from_wire_bytes(raw)?,
+                    Collation::Binary,
+                )),
                 ref ty if ty.name() == "citext" => Ok(DfValue::from_str_and_collation(
                     <&str>::from_sql(ty, raw)?,
                     Collation::Utf8Ci,
@@ -2290,7 +2498,7 @@ impl TryFrom<&DfValue> for mysql_common::value::Value {
             DfValue::Numeric(d) => Ok(Value::from(d.as_ref())),
             DfValue::Text(_) | DfValue::TinyText(_) => Ok(Value::Bytes(Vec::<u8>::try_from(dt)?)),
             DfValue::TimestampTz(val) if val.is_zero() => Ok(Value::Date(0, 0, 0, 0, 0, 0, 0)),
-            DfValue::TimestampTz(val) => Ok(val.to_chrono().naive_utc().into()),
+            DfValue::TimestampTz(val) => Ok(val.to_chrono()?.naive_utc().into()),
             DfValue::Time(val) => Ok(Value::Time(
                 !val.is_positive(),
                 (val.hour() / 24).into(),
@@ -2541,8 +2749,6 @@ impl Arbitrary for DfValue {
 
 #[cfg(test)]
 mod tests {
-    use std::hash::DefaultHasher;
-
     use chrono::TimeZone;
     use proptest::prelude::*;
     use readyset_util::{eq_laws, hash_laws, ord_laws};
@@ -2550,6 +2756,124 @@ mod tests {
     use test_utils::tags;
 
     use super::*;
+
+    #[test]
+    fn is_identical_distinguishes_collation_equal_text() {
+        let ci = |s| DfValue::from_str_and_collation(s, Collation::Utf8Ci);
+        assert_eq!(ci("abc"), ci("ABC"));
+        assert!(!ci("abc").is_identical(&ci("ABC")));
+        assert!(ci("abc").is_identical(&ci("abc")));
+        let long = "x".repeat(64);
+        assert!(!DfValue::from_str_and_collation(&long, Collation::Utf8Ci)
+            .is_identical(&DfValue::from_str_and_collation(&long, Collation::Utf8)));
+        let arr = |s| DfValue::from(vec![ci(s)]);
+        assert!(!arr("abc").is_identical(&arr("ABC")));
+        assert!(arr("abc").is_identical(&arr("abc")));
+        assert!(DfValue::Int(1).is_identical(&DfValue::Int(1)));
+        assert!(!DfValue::Int(1).is_identical(&DfValue::Int(2)));
+    }
+
+    /// Values of different kinds are never identical, even where SQL compares them equal, while
+    /// one kind's variants can hold the same value.
+    #[test]
+    fn is_identical_requires_the_same_kind() {
+        let one = DfValue::from(Decimal::new(1, 0));
+        for (a, b) in [(DfValue::Int(1), one.clone()), (DfValue::Double(1.0), one)] {
+            assert_eq!(a, b);
+            assert!(!a.is_identical(&b), "{a:?} {b:?}");
+            assert!(!b.is_identical(&a), "{b:?} {a:?}");
+        }
+        assert!(!DfValue::None.is_identical(&DfValue::Default));
+        for (a, b) in [
+            (DfValue::Int(1), DfValue::UnsignedInt(1)),
+            (DfValue::Float(1.5), DfValue::Double(1.5)),
+            (DfValue::None, DfValue::None),
+        ] {
+            assert!(a.is_identical(&b), "{a:?} {b:?}");
+        }
+    }
+
+    #[test]
+    fn hash_row_tells_null_positions_apart() {
+        let one = || DfValue::Int(1);
+        for (a, b) in [
+            (vec![one(), DfValue::None], vec![DfValue::None, one()]),
+            (vec![DfValue::None], vec![DfValue::Default]),
+            (vec![DfValue::None, one()], vec![one()]),
+        ] {
+            assert_ne!(a, b);
+            assert_ne!(hash_row(&a), hash_row(&b), "{a:?} {b:?}");
+        }
+    }
+
+    #[test]
+    fn hash_exact_follows_eq() {
+        let h = |v: &DfValue| {
+            let mut hasher = DefaultHasher::new();
+            v.hash_exact(&mut hasher);
+            hasher.finish()
+        };
+        let ci = |s| DfValue::from_str_and_collation(s, Collation::Utf8AiCi);
+        let cs = |s| DfValue::from_str_and_collation(s, Collation::Utf8);
+        let dec = |mantissa, scale| DfValue::from(Decimal::new(mantissa, scale));
+        let arr = |s| DfValue::from(vec![ci(s)]);
+        for (a, b) in [
+            (ci("abc"), ci("ABC")),
+            (dec(10, 1), dec(100, 2)),
+            (dec(0, 0), dec(0, 3)),
+            (dec(10, -1), dec(1, -2)),
+            (arr("abc"), arr("ABC")),
+        ] {
+            assert_eq!(a, b);
+            assert_eq!(h(&a), h(&b), "{a:?} {b:?}");
+        }
+        for (a, b) in [(cs("abc"), cs("ABC")), (dec(10, 1), dec(11, 1))] {
+            assert_ne!(a, b);
+            assert_ne!(h(&a), h(&b), "{a:?} {b:?}");
+        }
+    }
+
+    #[test]
+    fn hash_exact_distinguishes_integer_sign_and_max() {
+        let h = |v: DfValue| {
+            let mut hasher = DefaultHasher::new();
+            v.hash_exact(&mut hasher);
+            hasher.finish()
+        };
+        assert_ne!(h(DfValue::Int(-1)), h(DfValue::UnsignedInt(u64::MAX)));
+        assert_ne!(h(DfValue::Int(1)), h(DfValue::Max));
+        assert_eq!(h(DfValue::Int(1)), h(DfValue::UnsignedInt(1)));
+    }
+
+    #[test]
+    fn hash_exact_distinguishes_numeric_arrays_beyond_float_range() {
+        let h = |v: &DfValue| {
+            let mut hasher = DefaultHasher::new();
+            v.hash_exact(&mut hasher);
+            hasher.finish()
+        };
+        let array = |mantissa| DfValue::from(vec![DfValue::from(Decimal::new(mantissa, -400))]);
+        let (a, b) = (array(1), array(2));
+        assert_ne!(a, b);
+        assert_ne!(h(&a), h(&b));
+    }
+
+    #[test]
+    fn hash_row_distinguishes_large_decimals() {
+        let [a, b] = [9_007_199_254_740_992, 9_007_199_254_740_993]
+            .map(|value| [DfValue::from(Decimal::new(value, 0))]);
+        assert_ne!(a, b);
+        assert_ne!(hash_row(&a), hash_row(&b));
+    }
+
+    #[test]
+    fn is_identical_distinguishes_numeric_scale() {
+        let dec = |mantissa, scale| DfValue::from(Decimal::new(mantissa, scale));
+        assert_eq!(dec(10, 1), dec(100, 2));
+        assert!(!dec(10, 1).is_identical(&dec(100, 2)));
+        assert!(dec(10, 1).is_identical(&dec(10, 1)));
+        assert!(!dec(10, 1).is_identical(&dec(20, 1)));
+    }
 
     #[test]
     fn test_size_and_alignment() {
@@ -2565,7 +2889,7 @@ mod tests {
             DfValue::TimestampTz(ts) => {
                 // Make sure datetime is properly aligned to 4 bytes within embedded timestamptz
                 assert!(std::mem::align_of::<chrono::NaiveDateTime>() <= 4);
-                let ts_ptr = std::ptr::addr_of!(ts.datetime) as usize;
+                let ts_ptr = std::ptr::addr_of!(ts.inner) as usize;
                 assert_eq!(ts_ptr & 0x3, 0);
             }
             _ => panic!(),
@@ -2935,8 +3259,10 @@ mod tests {
 
         prop_assume!(match dt {
             DfValue::TimestampTz(t)
-                if t.to_chrono().naive_local().date().year() < 1000
-                    || t.to_chrono().naive_local().date().year() > 9999 =>
+                if t.is_zero()
+                    || t.is_infinite()
+                    || t.to_chrono().unwrap().naive_local().date().year() < 1000
+                    || t.to_chrono().unwrap().naive_local().date().year() > 9999 =>
                 false,
             DfValue::ByteArray(_)
             | DfValue::BitVector(_)
@@ -3736,6 +4062,38 @@ mod tests {
         Ok(())
     }
 
+    /// Postgres encodes `infinity` and `-infinity` as the extreme values of the wire integer.
+    #[test]
+    fn infinite_date_and_timestamp_wire_round_trip() -> Result<(), Box<dyn Error + Sync + Send>> {
+        for ty in [Type::DATE, Type::TIMESTAMP, Type::TIMESTAMPTZ] {
+            let (pos, neg) = if ty == Type::DATE {
+                (
+                    i32::MAX.to_be_bytes().to_vec(),
+                    i32::MIN.to_be_bytes().to_vec(),
+                )
+            } else {
+                (
+                    i64::MAX.to_be_bytes().to_vec(),
+                    i64::MIN.to_be_bytes().to_vec(),
+                )
+            };
+            for (raw, expected) in [(pos, "infinity"), (neg, "-infinity")] {
+                let value = DfValue::from_sql(&ty, &raw)?;
+                let DfValue::TimestampTz(ts) = value else {
+                    panic!("{ty}: unexpected {value:?}");
+                };
+                assert!(ts.is_infinite(), "{ty}");
+                assert_eq!(ts.has_date_only(), ty == Type::DATE, "{ty}");
+                assert_eq!(value.to_string(), expected, "{ty}");
+
+                let mut encoded = BytesMut::new();
+                value.to_sql(&ty, &mut encoded)?;
+                assert_eq!(encoded.as_ref(), raw.as_slice(), "{ty}");
+            }
+        }
+        Ok(())
+    }
+
     /// Postgres sorts NaN above every number, including Infinity.
     #[test]
     fn non_finite_float_ordering_matches_postgres() {
@@ -3870,6 +4228,18 @@ mod tests {
             JsonValue::try_from(DfValue::Double(1.5)).unwrap(),
             JsonValue::Number(serde_json::Number::from_f64(1.5).unwrap()),
         );
+    }
+
+    #[test]
+    fn a_decimal_is_a_json_number_with_its_digits() {
+        for digits in ["1.50", "-0.001", "12345678901234567890.5"] {
+            let value = DfValue::from(Decimal::from_str(digits).unwrap());
+            assert_eq!(
+                JsonValue::try_from(value).unwrap().to_string(),
+                digits,
+                "{digits}"
+            );
+        }
     }
 
     #[test]
@@ -4175,6 +4545,33 @@ mod tests {
         );
     }
 
+    #[test]
+    fn mysql_number_literals() {
+        let value = |s: &str| {
+            DfValue::try_from_dialect(&Literal::Number(s.into()), readyset_sql::Dialect::MySQL)
+                .unwrap()
+        };
+        for s in [
+            "2.5",
+            "2.50",
+            "02.5",
+            ".5",
+            "5.",
+            "18446744073709551616",
+            "1234567890123456789012345678901234567890123456789012345678901234567890.5",
+            "0.1234567890123456789012345678901234567890",
+        ] {
+            assert_eq!(
+                value(s),
+                DfValue::from(Decimal::from_str(s).unwrap()),
+                "{s}"
+            );
+        }
+        for s in ["2.5e0", "2.5E0", "25e-1", ".25e1", "1.e5", "2.5e+0", "1e3"] {
+            assert_eq!(value(s), DfValue::Double(s.parse().unwrap()), "{s}");
+        }
+    }
+
     mod coerce_to {
         use readyset_util::arbitrary::{
             arbitrary_naive_date, arbitrary_naive_date_time, arbitrary_naive_time,
@@ -4422,6 +4819,29 @@ mod tests {
                     .unwrap(),
                 DfValue::from("20070523  "),
             );
+        }
+
+        #[test]
+        fn bool_to_text() {
+            let cast = |b: bool, to_ty: &DfType, dialect: Dialect| {
+                DfValue::from(b)
+                    .coerce_to_with_dialect(to_ty, &DfType::Bool, dialect)
+                    .unwrap()
+            };
+            let postgres = Dialect::DEFAULT_POSTGRESQL;
+            assert_eq!(
+                cast(true, &DfType::DEFAULT_TEXT, postgres),
+                DfValue::from("true")
+            );
+            assert_eq!(
+                cast(false, &DfType::DEFAULT_TEXT, postgres),
+                DfValue::from("false")
+            );
+            let varchar = DfType::VarChar(2, Collation::Utf8);
+            assert_eq!(cast(false, &varchar, postgres), DfValue::from("fa"));
+            let mysql = Dialect::DEFAULT_MYSQL;
+            assert_eq!(cast(true, &DfType::DEFAULT_TEXT, mysql), DfValue::from("1"));
+            assert_eq!(cast(false, &varchar, mysql), DfValue::from("0"));
         }
 
         #[test]
@@ -4952,6 +5372,34 @@ mod tests {
         }
 
         #[test]
+        fn string_coerce_for_comparison_uses_its_numeric_value() {
+            for (s, ty, number) in [
+                ("3e1", DfType::Int, Some(30)),
+                ("3.0", DfType::Int, Some(3)),
+                ("3.1", DfType::Int, None),
+                ("3.5", DfType::Int, None),
+                ("3.5", DfType::SmallInt, None),
+                ("300e-2", DfType::TinyInt, Some(3)),
+                ("abc", DfType::Int, None),
+                ("9007199254740993", DfType::BigInt, Some(9007199254740993)),
+            ] {
+                for value in [
+                    DfValue::from(s),
+                    DfValue::ByteArray(Arc::new(s.as_bytes().to_vec())),
+                ] {
+                    match number {
+                        Some(number) => {
+                            check_comparison!(value, ty, DfValue::Int(number));
+                        }
+                        None => {
+                            check_comparison!(value, ty, invalid);
+                        }
+                    }
+                }
+            }
+        }
+
+        #[test]
         fn byte_array_coerce_for_comparison_binary() {
             // ByteArray → Binary should return as-is without padding
             let bytes = DfValue::ByteArray(Arc::new(vec![1, 2, 3]));
@@ -4971,6 +5419,53 @@ mod tests {
                 DfValue::TinyText(TinyText::from_arr(b"abc")),
                 DfType::VarBinary(10),
                 DfValue::ByteArray(Arc::new(b"abc".to_vec())),
+            );
+        }
+
+        #[test]
+        fn integer_out_of_range_for_its_type_is_compared_as_is() {
+            check_comparison!(
+                DfValue::Int(5_000_000_000),
+                DfType::Int,
+                DfValue::Int(5_000_000_000)
+            );
+            check_comparison!(DfValue::Int(40_000), DfType::SmallInt, DfValue::Int(40_000));
+            check_comparison!(DfValue::Int(-1), DfType::UnsignedInt, DfValue::Int(-1));
+            check_comparison!(DfValue::Int(3), DfType::SmallInt, DfValue::Int(3));
+        }
+
+        #[test]
+        fn text_longer_than_its_type_is_compared_without_truncating() {
+            let utf8 = Collation::Utf8;
+            check_comparison!(
+                DfValue::from("abcd"),
+                DfType::VarChar(3, utf8),
+                DfValue::from("abcd")
+            );
+            check_comparison!(
+                DfValue::from(b"abcd".to_vec()),
+                DfType::VarChar(3, utf8),
+                DfValue::from("abcd")
+            );
+            check_comparison!(
+                DfValue::from("abc"),
+                DfType::VarChar(3, utf8),
+                DfValue::from("abc")
+            );
+            check_comparison!(
+                DfValue::from("abcd"),
+                DfType::Char(3, utf8),
+                DfValue::from("abcd")
+            );
+            check_comparison!(
+                DfValue::from("abc  "),
+                DfType::Char(3, utf8),
+                DfValue::from("abc")
+            );
+            check_comparison!(
+                DfValue::from("ab"),
+                DfType::Char(3, utf8),
+                DfValue::from("ab ")
             );
         }
 

@@ -9,12 +9,12 @@ use readyset_adapter::BackendBuilder;
 use readyset_client::query::QueryId;
 use readyset_client_metrics::QueryDestination;
 use readyset_client_test_helpers::mysql_helpers::{last_query_info, MySQLAdapter};
+use readyset_client_test_helpers::TestShutdownSender;
 use readyset_client_test_helpers::{self, sleep, wait_for_schema_generation_change, TestBuilder};
 use readyset_server::Handle;
 use readyset_server::NodeIndex;
 use readyset_sql::ast::Relation;
 use readyset_util::eventually;
-use readyset_client_test_helpers::TestShutdownSender;
 use regex::Regex;
 use test_utils::skip_flaky_finder;
 use test_utils::{tags, upstream};
@@ -756,7 +756,7 @@ async fn show_caches_index_hints() {
     let mut attempts = 0;
     loop {
         let cached = conn
-            .query::<(String, String, String, String, String), _>("SHOW CACHES;")
+            .query::<(String, String, String, String, String, String), _>("SHOW CACHES;")
             .await
             .unwrap();
         if cached.len() == 1 {
@@ -797,7 +797,7 @@ async fn show_caches_index_hints() {
     let mut attempts = 0;
     loop {
         let cached = conn
-            .query::<(String, String, String, String, String), _>("SHOW CACHES;")
+            .query::<(String, String, String, String, String, String), _>("SHOW CACHES;")
             .await
             .unwrap();
         if cached.len() == 1 {
@@ -971,10 +971,7 @@ async fn replication_failure_ignores_table() {
     assert_eq!(result, 1);
 
     let err_to_inject = ReadySetError::TableError {
-        table: Relation {
-            schema: Some("noria".into()),
-            name: "cats".into(),
-        },
+        table: Relation::new(Some("noria".into()), "cats".into()),
         source: Box::new(ReadySetError::Internal("failpoint injected".to_string())),
     };
 
@@ -1056,9 +1053,9 @@ async fn show_proxied_queries_show_caches_query_text_matches() {
     conn.query_drop("SELECT id FROM t").await.unwrap();
     sleep().await;
 
-    let cached_queries: Vec<(String, String, String, String, String)> =
+    let cached_queries: Vec<(String, String, String, String, String, String)> =
         conn.query("SHOW CACHES").await.unwrap();
-    let (_, cache_name, cached_query_text, _, _) = cached_queries.first().unwrap();
+    let (_, cache_name, cached_query_text, ..) = cached_queries.first().unwrap();
 
     conn.query_drop(format!("DROP CACHE {cache_name}"))
         .await
@@ -1186,10 +1183,10 @@ async fn resnapshot_table_command() {
     ) -> Option<NodeIndex> {
         let tables = handle.tables().await.unwrap();
         tables
-            .get(&Relation {
-                schema: Some(schema.as_ref().into()),
-                name: name.as_ref().into(),
-            })
+            .get(&Relation::new(
+                Some(schema.as_ref().into()),
+                name.as_ref().into(),
+            ))
             .cloned()
     }
 
@@ -1262,6 +1259,104 @@ async fn rollback_to_savepoint_preserves_transaction() {
         last_query_info(&mut conn).await.destination,
         QueryDestination::Readyset(_)
     );
+
+    shutdown_tx.shutdown().await;
+}
+
+/// MySQL 5.7 reads a UTC offset only from -12:59 to +13:00, and 8.0.19 and later from -13:59 to
+/// +14:00. A literal offset is read as the upstream's version reads it, so it is cached and follows
+/// later writes. A zone from a column or a parameter can't be checked, so no cache can be created
+/// for it, and an ad hoc or prepared read returns the upstream's answer.
+#[tokio::test(flavor = "multi_thread")]
+#[tags(serial, slow)]
+#[upstream(mysql)]
+async fn convert_tz_caches_offsets_and_runs_other_zones_upstream() {
+    let (opts, _handle, shutdown_tx) = setup().await;
+    let mut conn = Conn::new(opts.clone()).await.unwrap();
+    let mut upstream = Conn::new(
+        readyset_client_test_helpers::mysql_helpers::upstream_config()
+            .db_name(opts.db_name().map(str::to_owned)),
+    )
+    .await
+    .unwrap();
+    conn.query_drop("CREATE TABLE ctz (id INT PRIMARY KEY, dt DATETIME, zone VARCHAR(10))")
+        .await
+        .unwrap();
+    conn.query_drop("INSERT INTO ctz VALUES (1, '2004-01-01 12:00:00', '-13:59')")
+        .await
+        .unwrap();
+    sleep().await;
+
+    type Converted = Option<(Option<String>,)>;
+    let query = "SELECT CAST(CONVERT_TZ(dt, '+00:00', zone) AS CHAR) FROM ctz WHERE id = ?";
+    let create = format!("CREATE CACHE FROM {query}");
+    assert!(conn.query_drop(&create).await.is_err(), "{create}");
+    let expected: Converted = upstream.exec_first(query, (1,)).await.unwrap();
+    let prepared: Converted = conn.exec_first(query, (1,)).await.unwrap();
+    assert_eq!(prepared, expected, "{query}");
+    assert_eq!(
+        last_query_info(&mut conn).await.destination,
+        QueryDestination::Upstream,
+        "{query}"
+    );
+    let ad_hoc = query.replace('?', "1");
+    let read: Converted = conn.query_first(&ad_hoc).await.unwrap();
+    assert_eq!(read, expected, "{ad_hoc}");
+    assert_eq!(
+        last_query_info(&mut conn).await.destination,
+        QueryDestination::Upstream,
+        "{ad_hoc}"
+    );
+
+    // A zone bound as a parameter is not a literal, so the read runs upstream whatever its value.
+    let query = "SELECT CAST(CONVERT_TZ(dt, '+00:00', ?) AS CHAR) FROM ctz WHERE id = 1";
+    let create = format!("CREATE CACHE FROM {query}");
+    assert!(conn.query_drop(&create).await.is_err(), "{create}");
+    for zone in ["-13:59", "+05:30", "+14:18446744073709551616"] {
+        let expected: Converted = upstream.exec_first(query, (zone,)).await.unwrap();
+        let read: Converted = conn.exec_first(query, (zone,)).await.unwrap();
+        assert_eq!(read, expected, "{zone}");
+        assert_eq!(
+            last_query_info(&mut conn).await.destination,
+            QueryDestination::Upstream,
+            "{zone}"
+        );
+    }
+
+    // The binary protocol returns a DATETIME as a date value, so the read checks its type as well.
+    // MySQL 5.7 returns NULL for an offset past -12:59 or +13:00.
+    let queries = ["+13:00", "-13:59", "+14:00"]
+        .map(|zone| format!("SELECT CONVERT_TZ(dt, '+00:00', '{zone}') FROM ctz WHERE id = ?"));
+    for query in &queries {
+        conn.query_drop(format!("CREATE CACHE FROM {query}"))
+            .await
+            .unwrap();
+    }
+    for id in [1, 2] {
+        if id == 2 {
+            conn.query_drop("INSERT INTO ctz VALUES (2, '2010-06-30 23:30:00', NULL)")
+                .await
+                .unwrap();
+        }
+        for query in &queries {
+            let expected: Option<(mysql_async::Value,)> =
+                upstream.exec_first(query, (id,)).await.unwrap();
+            assert_matches!(
+                expected,
+                Some((mysql_async::Value::Date(..) | mysql_async::Value::NULL,)),
+                "{query}"
+            );
+            eventually! {
+                let read: Option<(mysql_async::Value,)> =
+                    conn.exec_first(query, (id,)).await.unwrap();
+                read == expected
+                    && matches!(
+                        last_query_info(&mut conn).await.destination,
+                        QueryDestination::Readyset(_)
+                    )
+            }
+        }
+    }
 
     shutdown_tx.shutdown().await;
 }

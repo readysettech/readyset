@@ -4,22 +4,26 @@ use chrono::{NaiveDate, NaiveDateTime};
 use test_utils::{tags, upstream};
 use tokio_postgres::{CommandCompleteContents, SimpleQueryMessage};
 
-use database_utils::tls::ServerCertVerification;
 use database_utils::{DatabaseURL, QueryableConnection};
 use readyset_adapter::backend::QueryDestination;
 use readyset_client::consensus::{AuthorityControl, CacheDDLRequest};
+use readyset_client_test_helpers::TestShutdownSender;
 use readyset_client_test_helpers::psql_helpers::{PostgreSQLAdapter, connect};
 use readyset_client_test_helpers::{
     TestBuilder, explain_create_cache, explain_last_statement, sleep,
 };
 use readyset_data::Dialect;
 use readyset_server::Handle;
+use readyset_tls::ServerCertVerification;
 use readyset_util::eventually;
-use readyset_client_test_helpers::TestShutdownSender;
 
 use crate::common::setup_standalone_with_authority;
 
-async fn setup() -> (tokio_postgres::Config, Handle, TestShutdownSender<PostgreSQLAdapter>) {
+async fn setup() -> (
+    tokio_postgres::Config,
+    Handle,
+    TestShutdownSender<PostgreSQLAdapter>,
+) {
     readyset_tracing::init_test_logging();
     TestBuilder::default()
         .replicate(false)
@@ -1261,6 +1265,47 @@ async fn explain_graphviz() {
     shutdown_tx.shutdown().await;
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn explain_graphviz_for_cache_draws_only_its_nodes() {
+    let (opts, _handle, shutdown_tx) = setup().await;
+    let conn = connect(opts).await;
+    for statement in [
+        "CREATE TABLE users (id int PRIMARY KEY, country text)",
+        "CREATE TABLE orders (id int PRIMARY KEY, user_id int)",
+        "CREATE CACHE c1 FROM SELECT id FROM users WHERE country = 'EG'",
+        "CREATE CACHE c2 FROM SELECT count(*) FROM users \
+         JOIN orders ON orders.user_id = users.id WHERE users.country = 'EG'",
+    ] {
+        conn.simple_query(statement).await.unwrap();
+    }
+    for cache in ["c1", "c2"] {
+        let res = conn
+            .simple_query(&format!("EXPLAIN GRAPHVIZ FOR CACHE {cache}"))
+            .await
+            .unwrap();
+        let Some(SimpleQueryMessage::Row(row)) = res.first() else {
+            panic!("Expected row");
+        };
+        let dot = row.get(0).unwrap();
+        let declared: Vec<&str> = dot
+            .lines()
+            .filter_map(|line| Some(line.trim().split_once(" [label=")?.0))
+            .collect();
+        for (from, rest) in dot
+            .lines()
+            .filter_map(|line| line.trim().split_once(" -> "))
+        {
+            let to = rest.split(' ').next().unwrap_or_default();
+            assert!(
+                declared.contains(&from) && declared.contains(&to),
+                "{cache}: {from} -> {to}"
+            );
+        }
+    }
+
+    shutdown_tx.shutdown().await;
+}
+
 #[ignore]
 #[tokio::test(flavor = "multi_thread")]
 async fn unordered_params_are_unsupported() {
@@ -1598,6 +1643,7 @@ async fn caches_go_in_authority_list() {
         schema_search_path,
         dialect,
         cache_name,
+        ..
     } = res.first().unwrap();
     assert_eq!(unparsed_stmt, "CREATE CACHE q FROM SELECT x FROM t");
     assert_eq!(*dialect, Dialect::DEFAULT_POSTGRESQL);
@@ -1626,7 +1672,10 @@ async fn dropping_cache_removes_authority_entry() {
     }
 
     let reqs = authority.cache_ddl_requests().await.unwrap();
-    assert!(reqs.is_empty(), "drop should leave no stored entry: {reqs:?}");
+    assert!(
+        reqs.is_empty(),
+        "drop should leave no stored entry: {reqs:?}"
+    );
 
     shutdown_tx.shutdown().await;
 }
@@ -1693,7 +1742,9 @@ async fn dropping_shallow_cache_removes_entry() {
         "creating a shallow cache must not write to the deep list",
     );
 
-    conn.simple_query("DROP CACHE q").await.expect("drop failed");
+    conn.simple_query("DROP CACHE q")
+        .await
+        .expect("drop failed");
     sleep().await;
 
     assert!(
@@ -1745,13 +1796,17 @@ async fn dropped_shallow_cache_does_not_resurrect_after_restart() {
         let info = explain_last_statement(&mut conn).await;
         assert_matches!(info.destination, QueryDestination::ReadysetShallow(_));
 
-        conn.simple_query("DROP CACHE q").await.expect("drop failed");
-        sleep().await;
-        assert!(authority
-            .shallow_cache_ddl_requests()
+        conn.simple_query("DROP CACHE q")
             .await
-            .unwrap()
-            .is_empty());
+            .expect("drop failed");
+        sleep().await;
+        assert!(
+            authority
+                .shallow_cache_ddl_requests()
+                .await
+                .unwrap()
+                .is_empty()
+        );
 
         drop(conn);
         shutdown_tx.shutdown().await;
@@ -2220,7 +2275,7 @@ WHERE
         _ => panic!(),
     };
 
-    let dest: QueryDestination = destination.as_str().try_into().unwrap();
+    let dest: QueryDestination = destination.parse().unwrap();
 
     assert_matches!(dest, QueryDestination::Readyset(_));
     assert_eq!(status, "ok");

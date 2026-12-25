@@ -41,8 +41,8 @@ pub use crate::persistent_state::{
     block_cache_bytes_for_memory, clean_working_dir, example_serialized_keys,
     example_serialized_metas, example_serialized_row, DurabilityMode, IndexBuildContext,
     IndexBuildStatus, PersistenceParameters, PersistenceType, PersistentState,
-    PersistentStateHandle, SnapshotMode, BLOCK_CACHE_CAP_BYTES, BLOCK_CACHE_DEFAULT_PERCENT,
-    BLOCK_CACHE_FLOOR_BYTES,
+    PersistentStateHandle, SizeReader, SnapshotMode, BLOCK_CACHE_CAP_BYTES,
+    BLOCK_CACHE_DEFAULT_PERCENT, BLOCK_CACHE_FLOOR_BYTES,
 };
 
 pub fn init_parallel_row_pool() {
@@ -52,6 +52,14 @@ pub fn init_parallel_row_pool() {
             tracing::debug!(%err, "Rayon global thread pool already initialized");
         }
     });
+}
+
+pub(crate) fn panic_missing_index(columns: &[usize]) -> ! {
+    antithesis_sdk::assert_unreachable!(
+        "a state lookup found no index on its columns",
+        &serde_json::json!({ "columns": columns })
+    );
+    panic!("lookup on non-indexed column set {columns:?}")
 }
 
 /// Information about state evicted via a call to [`State::evict_bytes`]
@@ -97,7 +105,7 @@ pub enum MaterializedNodeState {
 /// Enum representing whether a base table node was already initialized (and has a replication
 /// offset assigned), or if it is still pending initialization. This type is used as a container
 /// for responses from base tables that will only return data if the base table is initialized.
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum BaseTableState<T> {
     Initialized(T),
     Pending,
@@ -312,6 +320,16 @@ impl MaterializedNodeState {
             MaterializedNodeState::Memory(ms) => ms.replay_done = replay_done,
             MaterializedNodeState::Persistent(ps) => ps.set_replay_done(replay_done),
             MaterializedNodeState::PersistentReadHandle(_rh) => (),
+        }
+    }
+
+    /// Like [`State::lookup`], but a hole in the index on `columns` is a miss even where an index
+    /// on a subset of `columns` holds the key's rows.
+    pub fn lookup_in_index<'a>(&'a self, columns: &[usize], key: &PointKey) -> LookupResult<'a> {
+        match self {
+            MaterializedNodeState::Memory(ms) => ms.lookup_in_index(columns, key),
+            MaterializedNodeState::Persistent(ps) => ps.lookup(columns, key),
+            MaterializedNodeState::PersistentReadHandle(rh) => rh.lookup(columns, key),
         }
     }
 }

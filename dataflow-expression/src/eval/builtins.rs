@@ -5,13 +5,14 @@ use std::ops::{Add, Sub};
 use std::str::FromStr;
 
 use chrono::{
-    Datelike, Duration, LocalResult, Month, NaiveDate, NaiveDateTime, NaiveTime, Offset, TimeZone,
+    Datelike, Duration, FixedOffset, Month, NaiveDate, NaiveDateTime, NaiveTime, Offset, TimeZone,
     Timelike, Weekday,
 };
 use chrono_tz::Tz;
 use itertools::Either;
 use mysql_time::MySqlTime;
 use num_traits::cast::FromPrimitive;
+use postgres_types::Timestamp;
 use readyset_data::dialect::SqlEngine;
 use readyset_data::{Array, Collation, DfType, DfValue, TimestampTz};
 use readyset_decimal::{Decimal, RoundingMode};
@@ -81,6 +82,23 @@ fn get_json_value_type(json: &serde_json::Value) -> &'static str {
     }
 }
 
+/// True if `v` is the invalid MySQL zero date/datetime (`0000-00-00`[` 00:00:00`]).
+fn is_zero_date(v: &DfValue) -> bool {
+    matches!(v, DfValue::TimestampTz(ts) if ts.is_zero())
+}
+
+/// The instant `v` holds, for arithmetic that computes through the zero date rather than
+/// rejecting it (TIMEDIFF: MySQL subtracts through it and lets the result saturate to the TIME
+/// type's bound, the same as for any other out-of-range difference). Returns
+/// `NaiveDateTime::MIN` for the zero date instead of erroring. Verified against MySQL:
+/// `TIMEDIFF('0000-00-00 00:00:00', '2020-01-01 00:00:00')` -> -838:59:59.
+fn naive_datetime_for_arithmetic(v: &DfValue) -> ReadySetResult<NaiveDateTime> {
+    if is_zero_date(v) {
+        return Ok(NaiveDateTime::MIN);
+    }
+    NaiveDateTime::try_from(v)
+}
+
 /// Attempts to coerce the value to `Timestamp` or `Time`, otherwise defaults to null on failure.
 fn get_time_or_default(value: &DfValue, from_ty: &DfType) -> DfValue {
     // Default to 0 for consistency rather than rely on type dialect.
@@ -93,37 +111,140 @@ fn get_time_or_default(value: &DfValue, from_ty: &DfType) -> DfValue {
         .unwrap_or(DfValue::None)
 }
 
+/// A time zone named in a `CONVERT_TZ` call: an IANA name or a UTC offset such as `+05:30`.
+enum ConvertTzZone {
+    Named(Tz),
+    Offset(FixedOffset),
+}
+
+/// The UTC offsets MySQL 8.0.19 and later accept, in seconds: -13:59 to +14:00.
+const CONVERT_TZ_OFFSETS: std::ops::RangeInclusive<i32> = -(13 * 3600 + 59 * 60)..=14 * 3600;
+
+/// The UTC offsets MySQL 5.7 accepts, in seconds: -12:59 to +13:00.
+const CONVERT_TZ_OFFSETS_5_7: std::ops::RangeInclusive<i32> = -(12 * 3600 + 59 * 60)..=13 * 3600;
+
+/// The hour and minute digits of a zone in MySQL's offset syntax: at least four characters of
+/// `[+-]<hours>:<minutes>`, where the hours may be empty and the minutes may not. `None` for any
+/// other string.
+fn offset_digits(s: &str) -> Option<(&str, &str)> {
+    let (hours, minutes) = s.strip_prefix(['+', '-'])?.split_once(':')?;
+    let digits = |d: &str| d.bytes().all(|b| b.is_ascii_digit());
+    (s.len() >= 4 && !minutes.is_empty() && digits(hours) && digits(minutes))
+        .then_some((hours, minutes))
+}
+
+/// The offset in seconds of a zone in MySQL's offset syntax whose minutes are at most 59, whatever
+/// its range. `None` for any other string.
+fn utc_offset_seconds(s: &str) -> Option<i32> {
+    let (hours, minutes) = offset_digits(s)?;
+    let number = |digits: &str| {
+        digits.bytes().fold(0i32, |n, b| {
+            n.saturating_mul(10).saturating_add(i32::from(b - b'0'))
+        })
+    };
+    let (hours, minutes) = (number(hours), number(minutes));
+    if minutes > 59 {
+        return None;
+    }
+    let seconds = hours
+        .saturating_mul(60)
+        .saturating_add(minutes)
+        .saturating_mul(60);
+    Some(if s.starts_with('-') {
+        -seconds
+    } else {
+        seconds
+    })
+}
+
+/// Returns true if `zone` is an offset with more than two significant digits in its hours or
+/// minutes. MySQL reads those digits into a counter that wraps around, but this parser saturates.
+pub(crate) fn convert_tz_zone_wraps(zone: &str) -> bool {
+    offset_digits(zone).is_some_and(|(hours, minutes)| {
+        [hours, minutes]
+            .iter()
+            .any(|digits| digits.trim_start_matches('0').len() > 2)
+    })
+}
+
+impl ConvertTzZone {
+    /// Parses `zone` the way MySQL does, with offsets up to +14:00 if `utc_offsets_reach_14_hours`
+    /// or up to +13:00 otherwise, or returns `None` if MySQL rejects it.
+    fn parse(zone: &str, utc_offsets_reach_14_hours: bool) -> Option<Self> {
+        if !zone.starts_with(['+', '-']) {
+            return zone.parse().ok().map(Self::Named);
+        }
+        let offsets = if utc_offsets_reach_14_hours {
+            CONVERT_TZ_OFFSETS
+        } else {
+            CONVERT_TZ_OFFSETS_5_7
+        };
+        let seconds = utc_offset_seconds(zone).filter(|seconds| offsets.contains(seconds))?;
+        FixedOffset::east_opt(seconds).map(Self::Offset)
+    }
+
+    /// Interprets `datetime` as local time in this zone and returns the same instant as a UTC
+    /// datetime, or `None` if the local time does not exist or is ambiguous in this zone.
+    fn local_to_utc(&self, datetime: &NaiveDateTime) -> Option<NaiveDateTime> {
+        match self {
+            Self::Named(tz) => tz
+                .from_local_datetime(datetime)
+                .single()
+                .map(|dt| dt.naive_utc()),
+            Self::Offset(offset) => offset
+                .from_local_datetime(datetime)
+                .single()
+                .map(|dt| dt.naive_utc()),
+        }
+    }
+
+    /// Returns the local datetime in this zone at the instant `utc`.
+    fn utc_to_local(&self, utc: &NaiveDateTime) -> NaiveDateTime {
+        match self {
+            Self::Named(tz) => tz.from_utc_datetime(utc).naive_local(),
+            Self::Offset(offset) => offset.from_utc_datetime(utc).naive_local(),
+        }
+    }
+}
+
 /// Transforms a `[NaiveDateTime]` into a new one with a different timezone.
 /// The `[NaiveDateTime]` is interpreted as having the timezone specified by the
 /// `src` parameter, and then it's transformed to timezone specified by the `target` parameter.
-fn convert_tz(datetime: &NaiveDateTime, src: &str, target: &str) -> ReadySetResult<NaiveDateTime> {
+/// Each timezone is an IANA name or a UTC offset such as `+05:30`.
+fn convert_tz(
+    datetime: &NaiveDateTime,
+    src: &str,
+    target: &str,
+    timestamp_reaches_3001: bool,
+    utc_offsets_reach_14_hours: bool,
+) -> ReadySetResult<NaiveDateTime> {
     let mk_err = |message: &str| ReadySetError::ProjectExprBuiltInFunctionError {
         function: "convert_tz".to_owned(),
         message: message.to_owned(),
     };
 
-    let src_tz: Tz = src
-        .parse()
-        .map_err(|_| mk_err("Failed to parse the source timezone"))?;
-    let target_tz: Tz = target
-        .parse()
-        .map_err(|_| mk_err("Failed to parse the target timezone"))?;
+    let src_tz = ConvertTzZone::parse(src, utc_offsets_reach_14_hours)
+        .ok_or_else(|| mk_err("Failed to parse the source timezone"))?;
+    let target_tz = ConvertTzZone::parse(target, utc_offsets_reach_14_hours)
+        .ok_or_else(|| mk_err("Failed to parse the target timezone"))?;
 
-    let datetime_tz = match src_tz.from_local_datetime(datetime) {
-        LocalResult::Single(dt) => dt,
-        LocalResult::None => {
-            return Err(mk_err(
-                "Failed to transform the datetime to a different timezone",
-            ))
-        }
-        LocalResult::Ambiguous(_, _) => {
-            return Err(mk_err(
-                "Failed to transform the datetime to a different timezone",
-            ))
-        }
+    let utc = src_tz
+        .local_to_utc(datetime)
+        .ok_or_else(|| mk_err("Failed to transform the datetime to a different timezone"))?;
+    // MySQL returns the value unchanged when its UTC time is outside the TIMESTAMP range.
+    let last = if timestamp_reaches_3001 {
+        NaiveDate::from_ymd_opt(3001, 1, 18).and_then(|d| d.and_hms_micro_opt(23, 59, 59, 999_999))
+    } else {
+        NaiveDate::from_ymd_opt(2038, 1, 19).and_then(|d| d.and_hms_micro_opt(3, 14, 7, 999_999))
     };
-
-    Ok(datetime_tz.with_timezone(&target_tz).naive_local())
+    let in_timestamp_range = NaiveDate::from_ymd_opt(1970, 1, 1)
+        .and_then(|d| d.and_hms_opt(0, 0, 1))
+        .zip(last)
+        .is_some_and(|(first, last)| (first..=last).contains(&utc));
+    if !in_timestamp_range {
+        return Ok(*datetime);
+    }
+    Ok(target_tz.utc_to_local(&utc))
 }
 
 fn day_of_week(date: &NaiveDate) -> u8 {
@@ -175,7 +296,7 @@ fn timediff_arg(
     let is_date = NaiveDate::from_str(text).is_ok();
     if is_date && beside_a_date {
         Some((TimediffKind::Date, get_time_or_default(value, ty)))
-    } else if !is_date && TimestampTz::from_str(text).is_ok() {
+    } else if !is_date && TimestampTz::from_str(text).is_ok_and(|ts| !ts.is_infinite()) {
         Some((TimediffKind::DateTime, get_time_or_default(value, ty)))
     } else if beside_a_date {
         None
@@ -436,6 +557,34 @@ fn invalid_extract_call_error(calendar_type: &str, field: TimestampField) -> Rea
     )
 }
 
+/// Extracts `field` from an infinite date or timestamp, as Postgres does: fields that grow with
+/// time are infinite, the others are NULL, and a date still rejects the fields it doesn't have.
+fn extract_from_infinity(
+    field: TimestampField,
+    date_only: bool,
+    negative: bool,
+) -> ReadySetResult<DfValue> {
+    use TimestampField::*;
+
+    match field {
+        Millennium | Century | Decade | Year | Isoyear | Julian | Epoch => Ok(if negative {
+            Decimal::NegativeInfinity
+        } else {
+            Decimal::Infinity
+        }
+        .into()),
+        Quarter | Month | Week | Day | Dow | Isodow | Doy => Ok(DfValue::None),
+        Hour | Minute | Second | Milliseconds | Microseconds | Timezone | TimezoneHour
+        | TimezoneMinute => {
+            if date_only {
+                Err(invalid_extract_call_error("date", field))
+            } else {
+                Ok(DfValue::None)
+            }
+        }
+    }
+}
+
 fn extract_from_time(field: TimestampField, tm: &MySqlTime) -> ReadySetResult<DfValue> {
     macro_rules! seconds_term {
         ($tm:expr, $units_in_second:expr) => {
@@ -490,7 +639,16 @@ fn extract_from_timestamptz(field: TimestampField, tz: &TimestampTz) -> ReadySet
         };
     }
 
-    let dt_utc = tz.to_chrono().naive_utc();
+    if tz.is_zero() {
+        return Ok((0_i32).into());
+    }
+
+    let dt_utc = match tz.to_chrono_or_infinity() {
+        Timestamp::Value(dt) => dt.naive_utc(),
+        Timestamp::PosInfinity => return extract_from_infinity(field, tz.has_date_only(), false),
+        Timestamp::NegInfinity => return extract_from_infinity(field, tz.has_date_only(), true),
+    };
+
     let result: DfValue = match field {
         TimestampField::Millennium => years_term(dt_utc.year(), 1000).into(),
         TimestampField::Century => years_term(dt_utc.year(), 100).into(),
@@ -783,30 +941,75 @@ where
     Ok(res)
 }
 
+/// Formats the zero date (`0000-00-00 00:00:00`) as MySQL's DATE_FORMAT does: every numeric field
+/// is zero, and a name or weekday field makes the whole result NULL. Verified against MySQL 8.0.
+///
+/// The zero date has no week either, so a week field also makes the result NULL. MySQL instead
+/// prints the output of an unsigned overflow in its week calculation (`%U` gives 613566757).
+fn mysql_zero_date_format(format_string: &str) -> Option<String> {
+    let mut res = String::with_capacity(format_string.len().next_power_of_two());
+    let mut chars = format_string.chars();
+    while let Some(c) = chars.next() {
+        if c != '%' {
+            res.push(c);
+            continue;
+        }
+        let Some(format_spec) = chars.next() else {
+            res.push(c);
+            break;
+        };
+        match format_spec {
+            'a' | 'b' | 'M' | 'W' | 'w' | 'U' | 'u' | 'V' | 'v' | 'X' | 'x' => return None,
+            'c' | 'e' | 'k' => res.push('0'),
+            'd' | 'H' | 'i' | 'm' | 'S' | 's' | 'y' => res.push_str("00"),
+            'D' => res.push_str("0th"),
+            'f' => res.push_str("000000"),
+            'h' | 'I' | 'l' => res.push_str("12"),
+            'j' => res.push_str("000"),
+            'p' => res.push_str("AM"),
+            'r' => res.push_str("12:00:00 AM"),
+            'T' => res.push_str("00:00:00"),
+            'Y' => res.push_str("0000"),
+            c => res.push(c),
+        }
+    }
+    Some(res)
+}
+
 fn greatest_or_least<F, D>(
     args: &Vec1<Expr>,
     record: &[D],
     compare_as: &DfType,
     ty: &DfType,
+    dialect: &Dialect,
     mut compare: F,
 ) -> ReadySetResult<DfValue>
 where
     F: FnMut(&DfValue, &DfValue) -> bool,
     D: Borrow<DfValue>,
 {
-    let arg1 = args.first();
-    let mut res = non_null!(arg1.eval(record)?);
-    let mut res_ty = arg1.ty();
-    let mut res_compare = try_cast_or_none!(res, compare_as, arg1.ty());
-    for arg in args.iter().skip(1) {
-        let val = non_null!(arg.eval(record)?);
+    // MySQL returns NULL if any argument is NULL, and Postgres skips NULL arguments.
+    let skip_nulls = dialect.engine() == SqlEngine::PostgreSQL;
+    let mut best: Option<(DfValue, &DfType, DfValue)> = None;
+    for arg in args.iter() {
+        let val = arg.eval(record)?;
+        if val.is_none() {
+            if skip_nulls {
+                continue;
+            }
+            return Ok(DfValue::None);
+        }
         let val_compare = try_cast_or_none!(val, compare_as, arg.ty());
-        if compare(&val_compare, &res_compare) {
-            res = val;
-            res_ty = arg.ty();
-            res_compare = val_compare;
+        if best
+            .as_ref()
+            .is_none_or(|(_, _, best_compare)| compare(&val_compare, best_compare))
+        {
+            best = Some((val, arg.ty(), val_compare));
         }
     }
+    let Some((res, res_ty, _)) = best else {
+        return Ok(DfValue::None);
+    };
     Ok(try_cast_or_none!(res, ty, res_ty))
 }
 
@@ -860,25 +1063,63 @@ fn ascii(val: &DfValue, dialect: &Dialect, _ty: &DfType) -> ReadySetResult<DfVal
     }
 }
 
+/// The number of digits ROUND keeps for a precision of `value`, read as MySQL reads it: a decimal
+/// rounds half away from zero, and a string takes its leading integer digits.
+pub(crate) fn round_digits(value: DfValue) -> ReadySetResult<i32> {
+    let saturate = |digits: i128| digits.clamp(i32::MIN.into(), i32::MAX.into()) as i32;
+    Ok(match value {
+        DfValue::Int(digits) => saturate(digits.into()),
+        DfValue::UnsignedInt(digits) => saturate(digits.into()),
+        DfValue::Float(f) => f.round_ties_even() as i32,
+        DfValue::Double(f) => f.round_ties_even() as i32,
+        // XXX(mvzink): Yes, MySQL does round the second argument (up) if it's a decimal
+        // before using that to round the first argument. However, Postgres throws an
+        // error, so we are not matching that.
+        DfValue::Numeric(d) => d
+            .round_dp_with_strategy(0, RoundingMode::HalfUp)
+            .try_into()?,
+        value => {
+            let s = value.as_str().unwrap_or_default().trim_start();
+            let sign = usize::from(s.starts_with(['-', '+']));
+            let end = sign + s[sign..].bytes().take_while(u8::is_ascii_digit).count();
+            s[..end].parse::<i128>().map_or(0, saturate)
+        }
+    })
+}
+
 impl BuiltinFunction {
     pub(crate) fn eval<D>(&self, ty: &DfType, record: &[D]) -> ReadySetResult<DfValue>
     where
         D: Borrow<DfValue>,
     {
         match self {
-            BuiltinFunction::ConvertTZ([arg1, arg2, arg3]) => {
+            BuiltinFunction::ConvertTZ {
+                args: [arg1, arg2, arg3],
+                timestamp_reaches_3001,
+                utc_offsets_reach_14_hours,
+            } => {
+                let dt_val = non_null!(arg1.eval(record)?);
+                if is_zero_date(&dt_val) {
+                    return Ok(DfValue::None);
+                }
                 match convert_tz(
-                    &(&non_null!(arg1.eval(record)?)).try_into()?,
+                    &(&dt_val).try_into()?,
                     (&non_null!(arg2.eval(record)?)).try_into()?,
                     (&non_null!(arg3.eval(record)?)).try_into()?,
+                    *timestamp_reaches_3001,
+                    *utc_offsets_reach_14_hours,
                 ) {
                     Ok(v) => Ok(DfValue::TimestampTz(v.into())),
                     Err(_) => Ok(DfValue::None),
                 }
             }
-            BuiltinFunction::DayOfWeek(arg) => Ok(DfValue::Int(day_of_week(
-                &(NaiveDate::try_from(&non_null!(arg.eval(record)?))?),
-            ) as i64)),
+            BuiltinFunction::DayOfWeek(arg) => {
+                let v = non_null!(arg.eval(record)?);
+                if is_zero_date(&v) {
+                    return Ok(DfValue::None);
+                }
+                Ok(DfValue::Int(day_of_week(&(NaiveDate::try_from(&v)?)) as i64))
+            }
             BuiltinFunction::IfNull(arg1, arg2) => {
                 let param1 = arg1.eval(record)?;
                 let param2 = arg2.eval(record)?;
@@ -888,10 +1129,16 @@ impl BuiltinFunction {
                     Ok(param1)
                 }
             }
-            BuiltinFunction::Month(arg) => Ok(DfValue::UnsignedInt(month(
-                &(NaiveDate::try_from(non_null!(&arg.eval(record)?))?),
-            ) as u64)),
-            BuiltinFunction::Timediff(arg1, arg2) => {
+            BuiltinFunction::Month(arg) => {
+                let v = non_null!(arg.eval(record)?);
+                if is_zero_date(&v) {
+                    return Ok(DfValue::UnsignedInt(0));
+                }
+                Ok(DfValue::UnsignedInt(
+                    month(&(NaiveDate::try_from(&v)?)) as u64
+                ))
+            }
+            BuiltinFunction::Timediff(arg1, arg2, date_as_midnight) => {
                 let beside_a_date = [arg1.ty(), arg2.ty()]
                     .into_iter()
                     .any(|ty| *ty == DfType::Date || ty.is_date_and_time());
@@ -901,13 +1148,15 @@ impl BuiltinFunction {
                 ) else {
                     return Ok(DfValue::None);
                 };
-                if kind1 != kind2 {
+                let date_and_datetime =
+                    *date_as_midnight && kind1 != TimediffKind::Time && kind2 != TimediffKind::Time;
+                if kind1 != kind2 && !date_and_datetime {
                     return Ok(DfValue::None);
                 }
                 let time = if kind1 != TimediffKind::Time {
                     timediff_datetimes(
-                        &(NaiveDateTime::try_from(&time_param1)?),
-                        &(NaiveDateTime::try_from(&time_param2)?),
+                        &naive_datetime_for_arithmetic(&time_param1)?,
+                        &naive_datetime_for_arithmetic(&time_param2)?,
                     )
                 } else {
                     timediff_times(
@@ -917,9 +1166,12 @@ impl BuiltinFunction {
                 };
                 Ok(DfValue::Time(time))
             }
-            BuiltinFunction::Addtime(arg1, arg2) => {
+            BuiltinFunction::Addtime(arg1, arg2, null_past_range) => {
                 let param1 = arg1.eval(record)?;
                 let param2 = arg2.eval(record)?;
+                if is_zero_date(&param1) || is_zero_date(&param2) {
+                    return Ok(DfValue::None);
+                }
                 if param1.is_none() || param2.is_none() {
                     return Ok(DfValue::None);
                 }
@@ -938,10 +1190,13 @@ impl BuiltinFunction {
                         .into(),
                     ))
                 } else {
-                    Ok(DfValue::Time(addtime_times(
-                        &(MySqlTime::try_from(&time_param1)?),
-                        &(MySqlTime::try_from(&time_param2)?),
-                    )))
+                    let time1 = MySqlTime::try_from(&time_param1)?;
+                    let time2 = MySqlTime::try_from(&time_param2)?;
+                    let sum = Duration::from(time1) + Duration::from(time2);
+                    if *null_past_range && sum.abs() > Duration::from(MySqlTime::MAX) {
+                        return Ok(DfValue::None);
+                    }
+                    Ok(DfValue::Time(addtime_times(&time1, &time2)))
                 }
             }
             BuiltinFunction::DateFormat(arg1, arg2) => {
@@ -949,7 +1204,9 @@ impl BuiltinFunction {
                 let format_string_v =
                     try_cast_or_none!(arg2.eval(record)?, &DfType::DEFAULT_TEXT, arg2.ty());
                 let format_str: &str = (&format_string_v).try_into()?;
-                if let Ok(t) = NaiveDateTime::try_from(&date) {
+                if is_zero_date(&date) {
+                    Ok(mysql_zero_date_format(format_str).map_or(DfValue::None, DfValue::from))
+                } else if let Ok(t) = NaiveDateTime::try_from(&date) {
                     Ok(mysql_date_format(t, format_str)?.into())
                 } else {
                     Ok(DfValue::None)
@@ -957,63 +1214,25 @@ impl BuiltinFunction {
             }
             BuiltinFunction::Round(arg1, arg2) => {
                 let expr = arg1.eval(record)?;
-                let param2 = arg2.eval(record)?;
-                let rnd_prec = match non_null!(param2) {
-                    DfValue::Int(inner) => inner as i32,
-                    DfValue::UnsignedInt(inner) => inner as i32,
-                    DfValue::Float(f) => f.round() as i32,
-                    DfValue::Double(f) => f.round() as i32,
-                    // XXX(mvzink): Yes, MySQL does round the second argument (up) if it's a decimal
-                    // before using that to round the first argument. However, Postgres throws an
-                    // error, so we are not matching that.
-                    DfValue::Numeric(d) => d
-                        .round_dp_with_strategy(0, RoundingMode::HalfUp)
-                        .try_into()?,
-                    _ => 0,
-                };
-
-                macro_rules! round {
-                    ($real:expr, $real_type:ty) => {{
-                        let base: $real_type = 10.0;
-                        if rnd_prec > 0 {
-                            // If rounding precision is positive, than we keep the returned
-                            // type as a float. We never return greater precision than was
-                            // stored so we choose the minimum of stored precision or rounded
-                            // precision.
-                            let rounded_float = ($real * base.powf(rnd_prec as $real_type)).round()
-                                / base.powf(rnd_prec as $real_type);
-                            let real = DfValue::try_from(rounded_float).unwrap();
-                            Ok(real)
-                        } else {
-                            // Rounding precision is negative, so we need to zero out some
-                            // digits.
-                            let rounded_float = (($real / base.powf(-rnd_prec as $real_type))
-                                .round()
-                                * base.powf(-rnd_prec as $real_type));
-                            let real = DfValue::try_from(rounded_float).unwrap();
-                            Ok(real)
-                        }
-                    }};
-                }
-
-                match non_null!(expr) {
-                    DfValue::Float(float) => round!(float, f32),
-                    DfValue::Double(double) => round!(double, f64),
+                let rnd_prec = round_digits(non_null!(arg2.eval(record)?))?;
+                let value = match non_null!(expr) {
                     DfValue::Int(val) => {
-                        let rounded = integer_rnd(val as i128, rnd_prec);
-                        Ok(DfValue::Int(rounded as _))
+                        return Ok(DfValue::Int(integer_rnd(val.into(), rnd_prec) as _));
                     }
                     DfValue::UnsignedInt(val) => {
-                        let rounded = integer_rnd(val as i128, rnd_prec);
-                        Ok(DfValue::Int(rounded as _))
+                        return Ok(DfValue::Int(integer_rnd(val.into(), rnd_prec) as _));
                     }
+                    // Postgres keeps at most 2000 digits on either side of the point, and so
+                    // does Readyset, so a huge precision doesn't pad a value with as many zeros.
                     DfValue::Numeric(d) => {
-                        let rounded_dec = d.round_dp_with_strategy(
-                            rnd_prec as _,
-                            readyset_decimal::RoundingMode::HalfUp,
-                        );
-                        Ok(DfValue::Numeric(rounded_dec.into()))
+                        let digits = rnd_prec.clamp(-2000, 2000).into();
+                        return Ok(DfValue::Numeric(
+                            d.round_dp_with_strategy(digits, RoundingMode::HalfUp)
+                                .into(),
+                        ));
                     }
+                    DfValue::Float(f) => f.into(),
+                    DfValue::Double(f) => f,
                     dt => {
                         let dt_str = dt.to_string();
                         // MySQL will parse as many characters as it possibly can from a string
@@ -1023,7 +1242,7 @@ impl BuiltinFunction {
                         if dt_str.starts_with('-') {
                             chars += 1;
                         }
-                        while chars < dt_str.len() {
+                        while chars <= dt_str.len() {
                             // This is very sad that Rust doesn't tell us how many characters of
                             // a string it was able to parse, but for now we just try to parse
                             // incrementally more characters until we fail
@@ -1035,9 +1254,25 @@ impl BuiltinFunction {
                                 Err(_) => break,
                             }
                         }
-                        round!(double, f64)
+                        double
                     }
-                }
+                };
+                // MySQL and Postgres round anything else as a double. Like MySQL, rounding to more
+                // digits than a double holds leaves it as it is, and rounding off more leaves zero.
+                let factor = 10f64.powf(f64::from(rnd_prec).abs());
+                let rounded = if rnd_prec > 0 {
+                    let scaled = value * factor;
+                    if scaled.is_infinite() {
+                        value
+                    } else {
+                        scaled.round_ties_even() / factor
+                    }
+                } else if factor.is_infinite() {
+                    0.0
+                } else {
+                    (value / factor).round_ties_even() * factor
+                };
+                Ok(DfValue::Double(rounded))
             }
             BuiltinFunction::JsonValid(expr) => {
                 let value = expr.eval(record)?;
@@ -1363,12 +1598,16 @@ impl BuiltinFunction {
                     ),
                 }
             }
-            BuiltinFunction::Greatest { args, compare_as } => {
-                greatest_or_least(args, record, compare_as, ty, |v1, v2| v1 > v2)
-            }
-            BuiltinFunction::Least { args, compare_as } => {
-                greatest_or_least(args, record, compare_as, ty, |v1, v2| v1 < v2)
-            }
+            BuiltinFunction::Greatest {
+                args,
+                compare_as,
+                dialect,
+            } => greatest_or_least(args, record, compare_as, ty, dialect, |v1, v2| v1 > v2),
+            BuiltinFunction::Least {
+                args,
+                compare_as,
+                dialect,
+            } => greatest_or_least(args, record, compare_as, ty, dialect, |v1, v2| v1 < v2),
             BuiltinFunction::ArrayToString(array, delimiter, null_string) => {
                 let elem_type = match array.ty() {
                     DfType::Array(t) => t.as_ref(),
@@ -1434,13 +1673,40 @@ impl BuiltinFunction {
                     }
                 };
 
-                let datetime = timestamptz.to_chrono();
+                if timestamptz.is_infinite() {
+                    // Postgres returns the same infinite value for date_trunc() on an infinite
+                    // timestamp.
+                    return Ok(DfValue::TimestampTz(timestamptz));
+                }
+                let datetime = timestamptz.to_chrono()?;
                 Ok(DfValue::from(
                     date_trunc(precision, datetime.naive_utc()).unwrap(),
                 ))
             }
             BuiltinFunction::Extract(field, expr) => {
                 let ts = non_null!(expr.eval(record)?);
+                // PostgreSQL 13 computes the second fields in double precision from the whole
+                // seconds and the microseconds, so its last digit can differ from the exact value.
+                let units_in_second = match field {
+                    TimestampField::Second => Some(1.0),
+                    TimestampField::Milliseconds => Some(1000.0),
+                    _ => None,
+                };
+                if let (DfType::Double, Some(units)) = (ty, units_in_second) {
+                    let (seconds, micros) = match &ts {
+                        // The second fields of an infinite timestamp are NULL.
+                        DfValue::TimestampTz(tz) if tz.is_infinite() => return Ok(DfValue::None),
+                        DfValue::TimestampTz(tz) => {
+                            let dt = tz.to_chrono()?.naive_utc();
+                            (dt.second(), dt.nanosecond() / NANOS_IN_MICRO)
+                        }
+                        DfValue::Time(tm) => (u32::from(tm.seconds()), tm.microseconds()),
+                        _ => internal!("EXTRACT function input expected to be DfValue::TimestampTz or DfValue::Time. Found {}", ts),
+                    };
+                    return Ok(DfValue::Double(
+                        f64::from(seconds) * units + f64::from(micros) / (1_000_000.0 / units),
+                    ));
+                }
                 if let DfValue::TimestampTz(tz) = ts {
                     extract_from_timestamptz(*field, &tz)
                 } else if let DfValue::Time(tm) = ts {
@@ -1568,10 +1834,13 @@ impl BuiltinFunction {
                 let datetime_val = non_null!(expr.eval(record)?);
 
                 let (datetime, tz) = match datetime_val {
-                    DfValue::TimestampTz(ts) if ts.has_timezone() => {
-                        (ts.to_chrono(), Some(ts.to_chrono().timezone()))
+                    DfValue::TimestampTz(ts) if ts.is_infinite() => {
+                        return Ok(DfValue::TimestampTz(ts))
                     }
-                    DfValue::TimestampTz(ts) => (ts.to_chrono(), None),
+                    DfValue::TimestampTz(ts) if ts.has_timezone() => {
+                        (ts.to_chrono()?, Some(ts.to_chrono()?.timezone()))
+                    }
+                    DfValue::TimestampTz(ts) => (ts.to_chrono()?, None),
                     _ => {
                         return Err(invalid_query_err!(
                             "Bucket function requires a timestamp or timestamptz argument"
@@ -1712,6 +1981,41 @@ mod tests {
         Expr::lower(ast, expr_dialect, &numbered_columns()).unwrap()
     }
 
+    fn lower_for_mysql(expr: &str, version: &str) -> Expr {
+        let ast = parse_expr(MySQL, expr).unwrap();
+        let dialect = crate::Dialect::DEFAULT_MYSQL.with_version(version);
+        Expr::lower(ast, dialect, &numbered_columns()).unwrap()
+    }
+
+    /// `convert_tz(c0, c1, c2)` as lowering builds it for literal zones. Lowering leaves a zone
+    /// that is not a literal to the upstream, but evaluation must handle every zone a literal names.
+    fn convert_tz_over_columns() -> Expr {
+        let Expr::Call { func, ty } = parse_and_lower("convert_tz(c0, '+00:00', '+00:00')", MySQL)
+        else {
+            panic!("CONVERT_TZ lowers to a call");
+        };
+        let BuiltinFunction::ConvertTZ {
+            args: [input, _, _],
+            timestamp_reaches_3001,
+            utc_offsets_reach_14_hours,
+        } = *func
+        else {
+            panic!("CONVERT_TZ lowers to ConvertTZ");
+        };
+        let zone = |index| Expr::Column {
+            index,
+            ty: DfType::DEFAULT_TEXT,
+        };
+        Expr::Call {
+            func: Box::new(BuiltinFunction::ConvertTZ {
+                args: [input, zone(1), zone(2)],
+                timestamp_reaches_3001,
+                utc_offsets_reach_14_hours,
+            }),
+            ty,
+        }
+    }
+
     /// Postgres passes non-finite values through `round` unchanged.
     #[test]
     fn eval_call_round_non_finite() {
@@ -1744,8 +2048,100 @@ mod tests {
     }
 
     #[test]
+    fn eval_call_convert_tz_with_utc_offsets() {
+        // Expected values come from MySQL 8.4.
+        let expr = convert_tz_over_columns();
+        let datetime = NaiveDate::from_ymd_opt(2020, 1, 1)
+            .unwrap()
+            .and_hms_opt(10, 0, 0)
+            .unwrap();
+        let eval = |src: &str, target: &str| {
+            expr.eval::<DfValue>(&[datetime.into(), src.into(), target.into()])
+                .unwrap()
+        };
+        let at = |d: u32, h: u32, m: u32| {
+            DfValue::from(
+                NaiveDate::from_ymd_opt(2020, 1, d)
+                    .unwrap()
+                    .and_hms_opt(h, m, 0)
+                    .unwrap(),
+            )
+        };
+        assert_eq!(eval("+00:00", "+05:30"), at(1, 15, 30));
+        assert_eq!(eval("+0:00", "+1:00"), at(1, 11, 0));
+        assert_eq!(eval("+00:00", "-00:00"), at(1, 10, 0));
+        assert_eq!(eval("+05:30", "+00:00"), at(1, 4, 30));
+        assert_eq!(eval("UTC", "+05:30"), at(1, 15, 30));
+        assert_eq!(eval("+00:00", "Asia/Tokyo"), at(1, 19, 0));
+        assert_eq!(
+            eval("+00:00", "-13:59"),
+            DfValue::from(
+                NaiveDate::from_ymd_opt(2019, 12, 31)
+                    .unwrap()
+                    .and_hms_opt(20, 1, 0)
+                    .unwrap()
+            )
+        );
+        assert_eq!(eval("+00:00", "+14:00"), at(2, 0, 0));
+        assert_eq!(eval("+00:00", "+05:3"), at(1, 15, 3));
+        assert_eq!(eval("+00:00", "+005:30"), at(1, 15, 30));
+        assert_eq!(eval("+00:00", "+:30"), at(1, 10, 30));
+        for bad in [
+            "+14:01", "-14:00", "+00:60", "05:30", "+5", "+05:30 ", "+0530", "+05:", "+:5",
+        ] {
+            assert_eq!(eval("+00:00", bad), DfValue::None, "target {bad:?}");
+        }
+    }
+
+    #[test]
+    fn eval_call_convert_tz_offset_range_by_version() {
+        let convert = |zone: &str, version| {
+            let expr = format!("convert_tz('2020-01-01 10:00:00', '+00:00', '{zone}')");
+            let result = lower_for_mysql(&expr, version).eval::<DfValue>(&[]);
+            result.unwrap().to_string()
+        };
+        assert_eq!(convert("+13:00", "8.0.18"), "2020-01-01 23:00:00");
+        assert_eq!(convert("-12:59", "8.0.18"), "2019-12-31 21:01:00");
+        assert_eq!(convert("+13:01", "8.0.18"), "NULL");
+        assert_eq!(convert("-13:00", "8.0.18"), "NULL");
+        assert_eq!(convert("+14:00", "8.0.19"), "2020-01-02 00:00:00");
+        assert_eq!(convert("-13:59", "8.0.19"), "2019-12-31 20:01:00");
+        assert_eq!(convert("+14:01", "8.0.19"), "NULL");
+        assert_eq!(convert("-14:00", "8.0.19"), "NULL");
+    }
+
+    #[test]
+    fn eval_call_convert_tz_outside_the_timestamp_range() {
+        let convert = |datetime: &str, version| {
+            let expr = format!("convert_tz('{datetime}', '+00:00', '+01:00')");
+            let result = lower_for_mysql(&expr, version).eval::<DfValue>(&[]);
+            result.unwrap().to_string()
+        };
+        assert_eq!(
+            convert("2038-01-19 03:14:07", "8.0.27"),
+            "2038-01-19 04:14:07"
+        );
+        assert_eq!(
+            convert("2038-01-19 03:14:08", "8.0.27"),
+            "2038-01-19 03:14:08"
+        );
+        assert_eq!(
+            convert("2038-01-19 03:14:08", "8.0.28"),
+            "2038-01-19 04:14:08"
+        );
+        assert_eq!(
+            convert("3001-01-18 23:59:59", "8.0.28"),
+            "3001-01-19 00:59:59"
+        );
+        assert_eq!(
+            convert("3001-01-19 00:00:00", "8.0.28"),
+            "3001-01-19 00:00:00"
+        );
+    }
+
+    #[test]
     fn eval_call_convert_tz() {
-        let expr = parse_and_lower("convert_tz(c0, c1, c2)", MySQL);
+        let expr = convert_tz_over_columns();
         let datetime = NaiveDateTime::new(
             NaiveDate::from_ymd_opt(2003, 10, 12).unwrap(),
             NaiveTime::from_hms_opt(5, 13, 33).unwrap(),
@@ -1880,21 +2276,31 @@ mod tests {
     }
 
     #[test]
-    fn eval_call_timediff_of_a_date_and_a_datetime_is_null() {
+    fn eval_call_timediff_of_a_date_and_a_datetime() {
         let date = NaiveDate::from_ymd_opt(2020, 1, 1).unwrap();
         let dt = date.and_hms_opt(12, 30, 45).unwrap();
-        for (expr, args) in [
+        for (expr, args, positive) in [
             (
                 "timediff(cast(c0 as datetime), cast(c1 as date))",
                 [dt.into(), date.into()],
+                true,
             ),
             (
                 "timediff(cast(c0 as date), cast(c1 as datetime))",
                 [date.into(), dt.into()],
+                false,
             ),
         ] {
-            let result = parse_and_lower(expr, MySQL).eval::<DfValue>(&args).unwrap();
-            assert_eq!(result, DfValue::None);
+            let eval = |version| {
+                lower_for_mysql(expr, version)
+                    .eval::<DfValue>(&args)
+                    .unwrap()
+            };
+            assert_eq!(eval("9.6.0"), DfValue::None);
+            assert_eq!(
+                eval("9.7.0"),
+                DfValue::Time(MySqlTime::from_hmsus(positive, 12, 30, 45, 0))
+            );
         }
         assert_eq!(
             parse_and_lower("timediff(cast(c0 as date), cast(c1 as date))", MySQL)
@@ -1929,6 +2335,8 @@ mod tests {
             ("timediff('2020-02-01 12:30:45', '2020-01-01')", &tm),
             ("timediff('1999-01-01', '12:30:45')", &tm),
             ("timediff('abc', 'abc')", &tm),
+            ("timediff('infinity', 'infinity')", &tm),
+            ("timediff(cast(c0 as datetime), 'infinity')", &dt),
         ] {
             assert_eq!(eval(expr, arg), DfValue::None, "{expr}");
         }
@@ -1944,6 +2352,183 @@ mod tests {
         ] {
             assert_eq!(eval(expr, arg).to_string(), expected, "{expr}");
         }
+    }
+
+    /// Date and time builtins on `infinity` and `-infinity`, as Postgres evaluates them.
+    #[test]
+    fn eval_infinity_date_builtins() {
+        for (text, negative) in [("infinity", false), ("-infinity", true)] {
+            let ts = format!("cast('{text}' as timestamp)");
+            let tstz = format!("cast('{text}' as timestamptz)");
+            let date = format!("cast('{text}' as date)");
+            let infinite = DfValue::TimestampTz(if negative {
+                TimestampTz::neg_infinity()
+            } else {
+                TimestampTz::pos_infinity()
+            });
+            let unbounded = DfValue::from(if negative {
+                Decimal::NegativeInfinity
+            } else {
+                Decimal::Infinity
+            });
+
+            // Fields that grow with time are infinite, the others are NULL.
+            for field in [
+                "year",
+                "century",
+                "decade",
+                "millennium",
+                "isoyear",
+                "julian",
+                "epoch",
+            ] {
+                for value in [&ts, &date] {
+                    let expr = format!("extract({field} from {value})");
+                    assert_eq!(eval_expr(&expr, PostgreSQL), unbounded, "{expr}");
+                }
+            }
+            for field in ["quarter", "month", "week", "day", "dow", "isodow", "doy"] {
+                for value in [&ts, &date] {
+                    let expr = format!("extract({field} from {value})");
+                    assert_eq!(eval_expr(&expr, PostgreSQL), DfValue::None, "{expr}");
+                }
+            }
+
+            // A time field is NULL for a timestamp, and still an error for a date.
+            for field in ["hour", "minute", "second"] {
+                let expr = format!("extract({field} from {ts})");
+                assert_eq!(eval_expr(&expr, PostgreSQL), DfValue::None, "{expr}");
+                let expr = format!("extract({field} from {date})");
+                assert!(try_eval_expr(&expr, PostgreSQL).is_err(), "{expr}");
+            }
+
+            // date_trunc and AT TIME ZONE keep the infinite value.
+            for expr in [
+                format!("date_trunc('day', {ts})"),
+                format!("date_trunc('day', {tstz})"),
+                format!("{ts} at time zone 'UTC'"),
+                format!("{tstz} at time zone 'UTC'"),
+            ] {
+                assert_eq!(eval_expr(&expr, PostgreSQL), infinite, "{expr}");
+            }
+
+            // bucket keeps the infinite value.
+            let bucket = Expr::Call {
+                func: Box::new(BuiltinFunction::Bucket {
+                    expr: Expr::Column {
+                        index: 0,
+                        ty: DfType::TimestampTz {
+                            subsecond_digits: 6,
+                        },
+                    },
+                    interval: TimeInterval::Hour(1.try_into().unwrap()),
+                }),
+                ty: DfType::TimestampTz {
+                    subsecond_digits: 6,
+                },
+            };
+            assert_eq!(
+                bucket.eval(std::slice::from_ref(&infinite)).unwrap(),
+                infinite,
+                "{text}"
+            );
+        }
+    }
+
+    /// PostgreSQL 13 returns EXTRACT as a double precision, and reads a date as midnight for a
+    /// time field.
+    #[test]
+    fn eval_infinity_extract_postgres_13() {
+        let eval = |expr: &str| {
+            let ast = parse_expr(PostgreSQL, expr).unwrap();
+            let dialect = crate::Dialect::DEFAULT_POSTGRESQL.with_version("13.0");
+            Expr::lower(ast, dialect, &numbered_columns())
+                .unwrap()
+                .eval::<DfValue>(&[])
+                .unwrap()
+        };
+        for (text, unbounded) in [
+            ("infinity", f64::INFINITY),
+            ("-infinity", f64::NEG_INFINITY),
+        ] {
+            for ty in ["timestamp", "timestamptz", "date"] {
+                let value = format!("cast('{text}' as {ty})");
+                for field in ["year", "epoch"] {
+                    let expr = format!("extract({field} from {value})");
+                    assert_eq!(eval(&expr), DfValue::Double(unbounded), "{expr}");
+                }
+                for field in ["day", "hour", "second", "milliseconds"] {
+                    let expr = format!("extract({field} from {value})");
+                    assert_eq!(eval(&expr), DfValue::None, "{expr}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn eval_zero_date_builtins_return_null_or_the_stored_component() {
+        let eval = |expr: &str| parse_and_lower(expr, MySQL).eval::<DfValue>(&[]).unwrap();
+
+        // Functions that need a real instant return NULL on the zero date, matching MySQL.
+        for expr in [
+            "convert_tz('0000-00-00 00:00:00', '+00:00', '+05:00')",
+            "dayofweek('0000-00-00')",
+        ] {
+            assert_eq!(eval(expr), DfValue::None, "{expr}");
+        }
+
+        // TIMEDIFF doesn't special-case the zero date at all: it treats it as an extremely
+        // early point in time, computes a huge duration, and that saturates to the TIME type's
+        // bound the same way it would for any other out-of-range difference. Verified against
+        // MySQL: `SELECT timediff('0000-00-00 00:00:00', '2020-01-01 00:00:00')` -> -838:59:59.
+        assert_eq!(
+            eval("timediff('0000-00-00 00:00:00', '2020-01-01 00:00:00')").to_string(),
+            "-838:59:59"
+        );
+        assert_eq!(
+            eval("timediff('2020-01-01 00:00:00', '0000-00-00 00:00:00')").to_string(),
+            "838:59:59"
+        );
+
+        // Functions that read a stored component directly return it as-is (0), like
+        // YEAR()/MONTH()/DAY() and EXTRACT() do in MySQL.
+        assert_eq!(eval("month('0000-00-00')"), DfValue::UnsignedInt(0));
+        for field in ["year", "month", "day", "hour", "minute", "second"] {
+            assert_eq!(
+                eval(&format!(
+                    "extract({field} from cast('0000-00-00 00:00:00' as datetime))"
+                )),
+                DfValue::Int(0),
+                "{field}"
+            );
+        }
+
+        // DATE_FORMAT prints zeros for numeric fields, and NULL for a name, weekday or week field.
+        // Verified against MySQL, except the week fields, where MySQL prints an overflowed value.
+        let zero = "cast('0000-00-00 00:00:00' as datetime)";
+        for (fmt, expected) in [
+            ("%Y-%m-%d %H:%i:%s", "0000-00-00 00:00:00"),
+            ("%y %c %e %j %D %f %k", "00 0 0 000 0th 000000 0"),
+            ("%r %T %p %h %I %l", "12:00:00 AM 00:00:00 AM 12 12 12"),
+            ("abc %q %%", "abc q %"),
+        ] {
+            let expr = format!("date_format({zero}, '{fmt}')");
+            assert_eq!(eval(&expr), DfValue::from(expected), "{fmt}");
+        }
+        for fmt in [
+            "%a", "%b", "%M", "%W", "%w", "%Y %W", "%U", "%u", "%V", "%v", "%X", "%x",
+        ] {
+            let expr = format!("date_format({zero}, '{fmt}')");
+            assert_eq!(eval(&expr), DfValue::None, "{fmt}");
+        }
+
+        // Unlike a non-zero DATE, EXTRACT of a time field from a DATE-only zero value doesn't
+        // error: MySQL returns 0 for it too. Verified against MySQL:
+        // `SELECT extract(hour from d) FROM zero_date_test WHERE id = <a zero date>` -> 0.
+        assert_eq!(
+            eval("extract(hour from cast('0000-00-00' as date))"),
+            DfValue::Int(0)
+        );
     }
 
     #[test]
@@ -2056,6 +2641,28 @@ mod tests {
                 (-param2 * 1_000_000_f64) as i64
             ))
         );
+    }
+
+    #[test]
+    fn eval_call_addtime_past_the_time_range() {
+        let addtime = |version| lower_for_mysql("addtime(cast(c0 as time), c1)", version);
+        let limit = DfValue::Time(MySqlTime::MAX);
+        for (args, before_9_5, from_9_5) in [
+            (["838:00:00", "00:59:59"], &limit, &limit),
+            (["838:00:00", "01:00:00"], &limit, &DfValue::None),
+            (
+                ["-838:00:00", "-01:00:00"],
+                &DfValue::Time(MySqlTime::MIN),
+                &DfValue::None,
+            ),
+        ] {
+            let args = args.map(DfValue::from);
+            assert_eq!(
+                &addtime("9.4.0").eval::<DfValue>(&args).unwrap(),
+                before_9_5
+            );
+            assert_eq!(&addtime("9.5.0").eval::<DfValue>(&args).unwrap(), from_9_5);
+        }
     }
 
     #[test]
@@ -2219,16 +2826,40 @@ mod tests {
         let precision = 3;
         let param1 = DfValue::try_from(number).unwrap();
         let param2 = DfValue::Int(precision);
-        let want = DfValue::try_from(4.123_f64).unwrap();
+        let want = DfValue::Double(4.123);
         assert_eq!(
             expr.eval::<DfValue>(&[param1, param2.clone()]).unwrap(),
             want
         );
 
+        // MySQL rounds a FLOAT as a DOUBLE.
         let number: f32 = 4.12345;
         let param1 = DfValue::try_from(number).unwrap();
-        let want = DfValue::try_from(4.123_f32).unwrap();
         assert_eq!(expr.eval::<DfValue>(&[param1, param2]).unwrap(), want);
+    }
+
+    // The expected values come from MySQL 8.0.46 and PostgreSQL 15.
+    #[test]
+    fn eval_call_round_float_half_to_even() {
+        let round = parse_and_lower("round(c0)", PostgreSQL);
+        for (val, want) in [(0.5, 0.0), (2.5, 2.0), (3.5, 4.0), (-2.5, -2.0)] {
+            assert_eq!(
+                round.eval(&[DfValue::Double(val)]).unwrap(),
+                DfValue::Double(want),
+                "round({val})"
+            );
+        }
+        let round = parse_and_lower("round(c0, c1)", MySQL);
+        for (val, precision, want) in [(0.125, 2.0, 0.12), (25.0, -1.0, 20.0), (1.23456, 2.5, 1.23)]
+        {
+            assert_eq!(
+                round
+                    .eval(&[DfValue::Double(val), DfValue::Double(precision)])
+                    .unwrap(),
+                DfValue::Double(want),
+                "round({val}, {precision})"
+            );
+        }
     }
 
     #[test]
@@ -2398,6 +3029,8 @@ mod tests {
             &datetime,
             &Atlantic::Cape_Verde.to_string(),
             &Asia::Kathmandu.to_string(),
+            true,
+            true,
         )
         .unwrap_err();
     }
@@ -2418,12 +3051,14 @@ mod tests {
             .unwrap()
             .with_timezone(&target_tz)
             .naive_local();
+        let convert_tz =
+            |src: &str, target: &str| super::convert_tz(&datetime, src, target, true, true);
         assert_eq!(
-            super::convert_tz(&datetime, &src_tz.to_string(), &target_tz.to_string()).unwrap(),
+            convert_tz(&src_tz.to_string(), &target_tz.to_string()).unwrap(),
             expected
         );
-        super::convert_tz(&datetime, "invalid timezone", &target_tz.to_string()).unwrap_err();
-        super::convert_tz(&datetime, &src_tz.to_string(), "invalid timezone").unwrap_err();
+        convert_tz("invalid timezone", &target_tz.to_string()).unwrap_err();
+        convert_tz(&src_tz.to_string(), "invalid timezone").unwrap_err();
     }
 
     #[tags(no_retry)]
@@ -4186,5 +4821,41 @@ mod tests {
         let date = NaiveDate::from_ymd_opt(2025, 3, 15).unwrap();
         let res = expr.eval::<DfValue>(&[DfValue::from(date)]).unwrap();
         assert_eq!(res, "2025".into());
+    }
+    #[test]
+    fn round_digits_reads_a_precision_as_mysql_does() {
+        for (precision, digits) in [
+            (DfValue::from("1.5"), 1),
+            (DfValue::from("-0.5"), 0),
+            (DfValue::from(" 2abc"), 2),
+            (DfValue::from("abc"), 0),
+            (DfValue::Int(4294967296), i32::MAX),
+            (DfValue::Int(-4294967296), i32::MIN),
+            (
+                DfValue::Numeric(Decimal::from_str("1.5").unwrap().into()),
+                2,
+            ),
+            (
+                DfValue::Numeric(Decimal::from_str("-0.5").unwrap().into()),
+                -1,
+            ),
+        ] {
+            assert_eq!(
+                round_digits(precision.clone()).unwrap(),
+                digits,
+                "{precision:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn greatest_skips_nulls_in_postgres_only() {
+        let eval = |dialect| {
+            parse_and_lower("greatest(NULL, 1)", dialect)
+                .eval::<DfValue>(&[])
+                .unwrap()
+        };
+        assert_eq!(eval(PostgreSQL), DfValue::from(1));
+        assert_eq!(eval(MySQL), DfValue::None);
     }
 }

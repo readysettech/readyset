@@ -46,6 +46,11 @@ impl PacketFilter {
         self.requested_keys.entry(target).or_default();
     }
 
+    /// Remove a node from the filter list.
+    pub fn remove(&mut self, target: NodeIndex) {
+        self.requested_keys.remove(&target);
+    }
+
     /// Processes a given [`Packet`], provided with some contextual information.
     /// The processing modifies the packet in-place.
     ///

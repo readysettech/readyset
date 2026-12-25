@@ -11,6 +11,7 @@ use serde::{Deserialize, Deserializer};
 use serde_bytes::{ByteBuf, Bytes};
 use strum::{EnumString, FromRepr, VariantNames};
 
+use crate::timestamp::TimestampTzInner;
 use crate::{Collation, DfValue, Text, TimestampTz, TinyText};
 
 #[derive(VariantNames, EnumString, FromRepr, Clone, Copy)]
@@ -80,9 +81,17 @@ impl serde::ser::Serialize for DfValue {
             DfValue::BitVector(bits) => serialize_variant(serializer, Variant::BitVector, &bits),
             DfValue::TimestampTz(ts) => {
                 let extra = ts.extra;
-                let nt = ts.to_chrono();
-                let ts = nt.naive_utc().and_utc().timestamp() as u64 as u128
-                    + ((nt.naive_utc().and_utc().timestamp_subsec_nanos() as u128) << 64);
+                // infinity and -infinity are encoded with sentinels outside the range a real
+                // NaiveDateTime can ever produce (nsecs never fills the upper 64 bits).
+                let ts = match ts.inner {
+                    TimestampTzInner::Value(dt) => {
+                        let nt = dt.and_utc();
+                        nt.timestamp() as u64 as u128
+                            + ((nt.timestamp_subsec_nanos() as u128) << 64)
+                    }
+                    TimestampTzInner::PosInfinity => u128::MAX,
+                    TimestampTzInner::NegInfinity => u128::MAX - 1,
+                };
                 serialize_variant(serializer, Variant::TimestampTz, &(ts, extra))
             }
             DfValue::Array(vs) => serialize_variant(serializer, Variant::Array, &vs),
@@ -216,12 +225,19 @@ impl<'de> Deserialize<'de> for DfValue {
                     (Variant::TimestampTz, variant) => {
                         VariantAccess::newtype_variant::<(u128, [u8; 3])>(variant).map(
                             |(ts, extra)| {
-                                // We deserialize the NaiveDateTime by extracting nsecs from the top 64 bits
-                                // of the encoded i128, and secs from the low 64 bits
-                                let datetime = DateTime::from_timestamp(ts as _, (ts >> 64) as _)
-                                    .unwrap()
-                                    .naive_utc();
-                                DfValue::TimestampTz(TimestampTz { datetime, extra })
+                                let inner = match ts {
+                                    u128::MAX => TimestampTzInner::PosInfinity,
+                                    _ if ts == u128::MAX - 1 => TimestampTzInner::NegInfinity,
+                                    // We deserialize the NaiveDateTime by extracting nsecs from
+                                    // the top 64 bits of the encoded i128, and secs from the low
+                                    // 64 bits.
+                                    _ => TimestampTzInner::Value(
+                                        DateTime::from_timestamp(ts as _, (ts >> 64) as _)
+                                            .unwrap()
+                                            .naive_utc(),
+                                    ),
+                                };
+                                DfValue::TimestampTz(TimestampTz { inner, extra })
                             },
                         )
                     }

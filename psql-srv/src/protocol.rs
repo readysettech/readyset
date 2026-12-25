@@ -372,8 +372,7 @@ impl Protocol {
 
                 Flush => Ok(Response::Empty),
 
-                // A request to terminate the connection.
-                Terminate => Ok(Response::Empty),
+                Terminate => Err(Error::InternalError("unexpected Terminate".into())),
 
                 m => Err(Error::UnsupportedMessage(m)),
             },
@@ -406,8 +405,10 @@ impl Protocol {
             ));
         }
 
-        let database =
-            database.ok_or_else(|| Error::Unsupported("database is required".to_string()))?;
+        // As in PostgreSQL, the database defaults to the user name.
+        let database = database
+            .or_else(|| user.clone())
+            .ok_or(Error::NoUserSpecified)?;
         let response = match backend.on_init(database.borrow()).await? {
             crate::CredentialsNeeded::None => {
                 // Establish the session even with authentication disabled, so
@@ -430,7 +431,7 @@ impl Protocol {
                     user: user.ok_or(Error::NoUserSpecified)?,
                 });
                 smallvec![AuthenticationSasl {
-                    allow_channel_binding: self.is_tls
+                    allow_channel_binding: self.channel_binding_available()
                 }]
             }
         };
@@ -510,7 +511,7 @@ impl Protocol {
         // > then this is an indication that there has been a downgrade attack (e.g., an
         // > attacker changed the server's mechanism list to exclude the -PLUS suffixed
         // > SCRAM mechanism name(s)).
-        if self.tls_mode != TlsMode::Disabled
+        if self.channel_binding_available()
             && client_first_message
                 .channel_binding_support()
                 .is_supported_but_not_used()
@@ -531,12 +532,19 @@ impl Protocol {
             )));
         }
 
+        // > If the channel binding flag was "p" and the server does not support the indicated
+        // > channel binding type, then the server MUST fail authentication.
         if let ClientChannelBindingSupport::Required(channel_binding_type) =
             client_first_message.channel_binding_support()
         {
             if channel_binding_type != "tls-server-end-point" {
                 return Err(Error::Unsupported(
                     "channel binding type other than tls-server-end-point".into(),
+                ));
+            }
+            if !self.channel_binding_available() {
+                return Err(Error::Unsupported(
+                    "channel binding on this connection".into(),
                 ));
             }
         }
@@ -1063,6 +1071,12 @@ impl Protocol {
         self.state == State::SslHandshake
     }
 
+    /// Whether the connection supports SCRAM channel binding, which needs TLS and the
+    /// tls-server-end-point data of the server's certificate.
+    fn channel_binding_available(&self) -> bool {
+        self.is_tls && self.tls_server_end_point.is_some()
+    }
+
     /// Informs the `Protocol` that we have initiated a TLS connection with the client, storing the
     /// TLS server endpoint for optional use in channel binding later.
     pub fn completed_ssl_handshake(&mut self, server_end_point: Option<Vec<u8>>) {
@@ -1291,6 +1305,7 @@ mod tests {
         last_execute_params: Option<Vec<PsqlValue>>,
         last_transfer_formats: Option<Vec<TransferFormat>>,
         needed_credentials: Option<Credentials>,
+        uses_scram: bool,
     }
 
     impl Backend {
@@ -1308,6 +1323,7 @@ mod tests {
                 last_execute_params: None,
                 last_transfer_formats: None,
                 needed_credentials: None,
+                uses_scram: false,
             }
         }
     }
@@ -1330,6 +1346,7 @@ mod tests {
         async fn on_init(&mut self, database: &str) -> Result<CredentialsNeeded, Error> {
             self.database = Some(database.to_string());
             match &self.needed_credentials {
+                Some(_) if self.uses_scram => Ok(CredentialsNeeded::ScramSha256),
                 Some(_) => Ok(CredentialsNeeded::Cleartext),
                 None => Ok(CredentialsNeeded::None),
             }
@@ -1532,6 +1549,57 @@ mod tests {
     }
 
     #[test]
+    fn scram_offers_channel_binding_with_server_end_point() {
+        for (server_end_point, mechanism, gs2_header, rejected) in [
+            (None, "SCRAM-SHA-256", "y,,", false),
+            (None, "SCRAM-SHA-256-PLUS", "p=tls-server-end-point,,", true),
+            (Some(vec![0; 32]), "SCRAM-SHA-256", "y,,", true),
+            (
+                Some(vec![0; 32]),
+                "SCRAM-SHA-256-PLUS",
+                "p=tls-server-end-point,,",
+                false,
+            ),
+        ] {
+            let offered = server_end_point.is_some();
+            let mut protocol = Protocol::new(TlsMode::Optional);
+            protocol.completed_ssl_handshake(server_end_point);
+            let mut backend = Backend::new();
+            backend.needed_credentials = Some(Credentials::CleartextPassword("password".into()));
+            backend.uses_scram = true;
+            let mut channel = Channel::<NullBytestream>::new(NullBytestream);
+            let request = FrontendMessage::StartupMessage {
+                protocol_version: 12345,
+                user: Some(bytes_str("user_name")),
+                database: Some(bytes_str("database_name")),
+                application_name: None,
+            };
+            match block_on(protocol.on_request(request, &mut backend, &mut channel)).unwrap() {
+                Response::Messages(ms) => assert_matches!(
+                    ms.as_ref(),
+                    [BackendMessage::AuthenticationSasl { allow_channel_binding }]
+                        if *allow_channel_binding == offered
+                ),
+                _ => panic!(),
+            }
+
+            // The "y" flag says that the client supports channel binding but the server did not
+            // offer it, and the "p" flag says that the client uses channel binding. Each flag
+            // fails authentication when it contradicts the offer.
+            let data = format!("{gs2_header}n=user_name,r=nonce");
+            let mut body = BytesMut::new();
+            body.extend_from_slice(format!("{mechanism}\0").as_bytes());
+            body.extend_from_slice(&i32::try_from(data.len()).unwrap().to_be_bytes());
+            body.extend_from_slice(data.as_bytes());
+            let request = FrontendMessage::Authenticate {
+                body: body.freeze(),
+            };
+            let result = block_on(protocol.on_request(request, &mut backend, &mut channel));
+            assert_eq!(result.is_err(), rejected);
+        }
+    }
+
+    #[test]
     fn authentication_flow_successful() {
         let expected_username = bytes_str("user_name");
         let expected_password = "password";
@@ -1645,8 +1713,23 @@ mod tests {
         };
         let mut backend = Backend::new();
         let mut channel = Channel::<NullBytestream>::new(NullBytestream);
-        // A StartupMessage with no database specified triggers an error.
-        block_on(protocol.on_request(request, &mut backend, &mut channel)).unwrap_err();
+        block_on(protocol.on_request(request, &mut backend, &mut channel)).unwrap();
+        assert_eq!(backend.database.as_deref(), Some("user_name"));
+    }
+
+    #[test]
+    fn startup_message_without_database_or_user() {
+        let mut protocol = Protocol::new(TlsMode::Disabled);
+        let request = FrontendMessage::StartupMessage {
+            protocol_version: 12345,
+            user: None,
+            database: None,
+            application_name: None,
+        };
+        let mut backend = Backend::new();
+        let mut channel = Channel::<NullBytestream>::new(NullBytestream);
+        let err = block_on(protocol.on_request(request, &mut backend, &mut channel)).unwrap_err();
+        assert!(matches!(err, Error::NoUserSpecified), "err = {err:?}");
     }
 
     #[test]
@@ -1708,28 +1791,6 @@ mod tests {
             )),
             _ => panic!(),
         }
-    }
-
-    #[test]
-    fn terminate() {
-        let mut protocol = Protocol::new(TlsMode::Disabled);
-        let mut backend = Backend::new();
-        let mut channel = Channel::<NullBytestream>::new(NullBytestream);
-
-        let startup_request = FrontendMessage::StartupMessage {
-            protocol_version: 12345,
-            user: Some(bytes_str("user_name")),
-            database: Some(bytes_str("database_name")),
-            application_name: None,
-        };
-        block_on(protocol.on_request(startup_request, &mut backend, &mut channel)).unwrap();
-
-        // A Terminate message is accepted (no response message is returned).
-        let request = FrontendMessage::Terminate;
-        assert!(matches!(
-            block_on(protocol.on_request(request, &mut backend, &mut channel)).unwrap(),
-            Response::Empty
-        ));
     }
 
     #[tokio::test]

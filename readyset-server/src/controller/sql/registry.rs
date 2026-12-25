@@ -9,8 +9,8 @@ use readyset_errors::{internal_err, unsupported_err, ReadySetError, ReadySetResu
 use readyset_sql::analysis::visit::{self, Visitor};
 use readyset_sql::ast::{
     CacheType, CreateTableBody, CreateTableStatement, CreateViewStatement, EvictionPolicy,
-    ItemPlaceholder, Literal, Relation, SelectSpecification, SelectStatement, SqlType,
-    TrxCachePolicy,
+    ItemPlaceholder, Literal, Relation, SelectSpecification, SelectStatement, SqlIdentifier,
+    SqlType, TrxCachePolicy,
 };
 use readyset_sql_passes::SelectStatementSkeleton;
 use readyset_util::redacted::Sensitive;
@@ -37,6 +37,8 @@ pub(crate) enum RecipeExpr {
     /// Expression that represents a `CREATE CACHE` statement.
     Cache {
         name: Relation,
+        /// The catalog that the statement's relations resolve in.
+        catalog: Option<SqlIdentifier>,
         statement: SelectStatement,
         trx_cache_policy: TrxCachePolicy,
         cache_type: Option<CacheType>,
@@ -123,7 +125,7 @@ impl RecipeExpr {
                 struct CollectCustomTypesVisitor<'a>(Vec<&'a Relation>);
 
                 impl<'a> Visitor<'a> for CollectCustomTypesVisitor<'a> {
-                    type Error = std::convert::Infallible;
+                    type Error = !;
 
                     fn visit_sql_type(&mut self, sql_type: &'a SqlType) -> Result<(), Self::Error> {
                         if let SqlType::Other(ty) = sql_type {
@@ -135,7 +137,7 @@ impl RecipeExpr {
                 }
 
                 let mut visitor = CollectCustomTypesVisitor::default();
-                let Ok(()) = visitor.visit_select_statement(statement);
+                visitor.visit_select_statement(statement);
                 visitor.0
             }
             _ => vec![], // TODO: compound select statements,
@@ -495,6 +497,21 @@ impl ExprRegistry {
         })
     }
 
+    /// Return an iterator over the *original names* of the caches in `catalog`.
+    pub(super) fn cache_names_in_catalog<'a>(
+        &'a self,
+        catalog: &'a SqlIdentifier,
+    ) -> impl Iterator<Item = &'a Relation> {
+        self.expressions
+            .values()
+            .filter_map(move |expr| match expr {
+                RecipeExpr::Cache {
+                    name, catalog: c, ..
+                } if c.as_ref() == Some(catalog) => Some(name),
+                _ => None,
+            })
+    }
+
     /// Returns an iterator over all *original names* for all tables in the recipe (not including
     /// aliases)
     pub(super) fn table_names(&self) -> impl Iterator<Item = &Relation> + '_ {
@@ -747,7 +764,8 @@ mod tests {
             trx_cache_policy: TrxCachePolicy::Never,
             cache_type: Some(CacheType::Deep),
             policy: None,
-            query_id: QueryId::from_select(&statement, &[]),
+            catalog: None,
+            query_id: QueryId::from_select(&statement, &[], None),
             statement,
             topk_buffer_multiplier: None,
         }
@@ -1071,14 +1089,8 @@ mod tests {
                 .insert_invalidating_tables(
                     "test_query".into(),
                     [
-                        Relation {
-                            schema: Some("s1".into()),
-                            name: "t1".into(),
-                        },
-                        Relation {
-                            schema: Some("s2".into()),
-                            name: "t2".into(),
-                        },
+                        Relation::new(Some("s1".into()), "t1".into()),
+                        Relation::new(Some("s2".into()), "t2".into()),
                     ],
                 )
                 .unwrap();
@@ -1090,18 +1102,12 @@ mod tests {
             registry
                 .insert_invalidating_tables(
                     "test_query2".into(),
-                    [Relation {
-                        schema: Some("s1".into()),
-                        name: "t1".into(),
-                    }],
+                    [Relation::new(Some("s1".into()), "t1".into())],
                 )
                 .unwrap();
 
             let result = registry
-                .queries_to_invalidate_for_table(&Relation {
-                    schema: Some("s1".into()),
-                    name: "t1".into(),
-                })
+                .queries_to_invalidate_for_table(&Relation::new(Some("s1".into()), "t1".into()))
                 .collect::<HashSet<_>>();
 
             assert_eq!(
@@ -1126,10 +1132,7 @@ mod tests {
         fn insert_custom_type_and_table() {
             let mut registry = setup();
 
-            let ty = Relation {
-                schema: Some("public".into()),
-                name: "abc".into(),
-            };
+            let ty = Relation::new(Some("public".into()), "abc".into());
             registry.add_custom_type(ty.clone());
 
             let table = parse_create_table(
@@ -1157,10 +1160,7 @@ mod tests {
         fn query_referencing_custom_type() {
             let mut registry = setup();
 
-            let ty = Relation {
-                schema: Some("public".into()),
-                name: "abc".into(),
-            };
+            let ty = Relation::new(Some("public".into()), "abc".into());
             registry.add_custom_type(ty.clone());
 
             let statement =
@@ -1168,7 +1168,8 @@ mod tests {
             assert!(registry
                 .add_query(RecipeExpr::Cache {
                     name: "foo".into(),
-                    query_id: QueryId::from_select(&statement, &[]),
+                    catalog: None,
+                    query_id: QueryId::from_select(&statement, &[], None),
                     statement: statement.clone(),
                     trx_cache_policy: TrxCachePolicy::Never,
                     cache_type: Some(CacheType::Deep),

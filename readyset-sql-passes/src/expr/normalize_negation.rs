@@ -96,7 +96,7 @@ fn negate_expr(expr: &mut Expr) -> bool {
 
 struct NormalizeNegationVisitor;
 impl<'ast> VisitorMut<'ast> for NormalizeNegationVisitor {
-    type Error = std::convert::Infallible;
+    type Error = !;
 
     fn visit_expr(&mut self, expr: &'ast mut Expr) -> Result<(), Self::Error> {
         if let Expr::UnaryOp {
@@ -114,7 +114,7 @@ impl<'ast> VisitorMut<'ast> for NormalizeNegationVisitor {
 }
 
 pub fn normalize_negation(expr: &mut Expr) {
-    let Ok(()) = NormalizeNegationVisitor.visit_expr(expr);
+    NormalizeNegationVisitor.visit_expr(expr);
 }
 
 #[cfg(test)]
@@ -157,7 +157,7 @@ mod tests {
             }),
         };
 
-        let Ok(()) = NormalizeNegationVisitor.visit_expr(&mut expr);
+        NormalizeNegationVisitor.visit_expr(&mut expr);
         assert_eq!(
             expr,
             target,

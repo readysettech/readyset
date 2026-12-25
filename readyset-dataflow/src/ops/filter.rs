@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 
 use dataflow_expression::Expr;
-use dataflow_state::PointKey;
+use dataflow_state::{PointKey, RangeKey};
 use readyset_errors::ReadySetResult;
 use serde::{Deserialize, Serialize};
 use tracing::error;
@@ -26,6 +26,11 @@ impl Filter {
             src: src.into(),
             expression,
         }
+    }
+
+    /// The predicate that rows have to satisfy to pass the filter
+    pub(crate) fn expression(&self) -> &Expr {
+        &self.expression
     }
 }
 
@@ -102,7 +107,29 @@ impl Ingredient for Filter {
         states: &'a StateMap,
         mode: LookupMode,
     ) -> ReadySetResult<IngredientLookupResult<'a>> {
-        match self.lookup(*self.src, columns, key, nodes, states, mode)? {
+        let rows = self.lookup(*self.src, columns, key, nodes, states, mode)?;
+        self.filter_rows(rows)
+    }
+
+    fn query_through_range<'a>(
+        &self,
+        columns: &[usize],
+        key: &RangeKey,
+        nodes: &DomainNodes,
+        states: &'a StateMap,
+    ) -> ReadySetResult<IngredientLookupResult<'a>> {
+        let rows = self.lookup_range(*self.src, columns, key, nodes, states)?;
+        self.filter_rows(rows)
+    }
+}
+
+impl Filter {
+    /// The rows of `rows` for which the filter's expression is truthy.
+    fn filter_rows<'a>(
+        &self,
+        rows: IngredientLookupResult<'a>,
+    ) -> ReadySetResult<IngredientLookupResult<'a>> {
+        match rows {
             IngredientLookupResult::Records(rs) => {
                 let f = self.expression.clone();
                 let filter = move |r: &[DfValue]| Ok(f.eval(r)?.is_truthy());

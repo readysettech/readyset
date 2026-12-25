@@ -1,6 +1,6 @@
 [package]
 name = "readyset"
-version = "1.32.0"
+version = "1.35.0"
 publish = false
 authors = ["Readyset Technology, Inc. <info@readyset.io>"]
 edition = "2021"
@@ -27,7 +27,6 @@ serde_json = { workspace = true }
 sysinfo = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["full"] }
-tokio-native-tls = { workspace = true }
 tokio-postgres = { workspace = true, features = ["with-chrono-0_4"] }
 tokio-stream = { workspace = true, features = ["net"] }
 tokio-util = "0.7"
@@ -37,6 +36,7 @@ walkdir = { workspace = true }
 
 # Local dependencies
 database-utils = { path = "../database-utils" }
+readyset-tls = { path = "../readyset-tls" }
 dataflow-state = { path = "../dataflow-state" }
 health-reporter = { path = "../health-reporter" }
 metric = { path = "../metric" }
@@ -85,7 +85,7 @@ test-utils = { path = "../test-utils" }
 
 [[test]]
 name = "tests"
-path = "tests.rs"
+path = "tests/main.rs"
 
 [[bench]]
 name = "query_logger"
@@ -104,11 +104,17 @@ assets = [
     { source = "target/release/readyset", dest = "/usr/bin/readyset", mode = "755" },
     { source = "pkg/common/readyset.conf", dest = "/etc/readyset/readyset.conf", mode = "600", config = "noreplace" },
     { source = "pkg/common/readyset.service", dest = "/lib/systemd/system/readyset.service", mode = "644" },
+    { source = "pkg/THIRD-PARTY-NOTICES.txt", dest = "/usr/share/doc/readyset/THIRD-PARTY-NOTICES.txt", mode = "644", doc = true },
 ]
 # These get set using cargo-generate-rpm --metadata-overwrite=<SCRIPTLETS.TOML> at package build time.
 #post_install_script = ...
 #pre_uninstall_script = ...
 #post_uninstall_script = ...
+
+# The pre-install scriptlet creates the service user with useradd, provided by shadow-utils which is
+# normally available on an actual host but may not be present in a docker container.
+[package.metadata.generate-rpm.requires]
+shadow-utils = "*"
 
 # Debug symbols, packaged separately so they can be installed alongside the application rpm.
 [package.metadata.generate-rpm.variants.debuginfo]
@@ -143,6 +149,11 @@ assets = [
     [
         "pkg/common/readyset.service",
         "/lib/systemd/system/readyset.service",
+        "644",
+    ],
+    [
+        "pkg/THIRD-PARTY-NOTICES.txt",
+        "usr/share/doc/readyset/",
         "644",
     ],
 ]

@@ -19,13 +19,19 @@ use strum::{EnumDiscriminants, EnumIter};
 use vec1::Vec1;
 
 pub use crate::binary_operator::*;
-pub use crate::lower::LowerContext;
+pub use crate::lower::{literal_type, values_column_type, LowerContext};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, EnumDiscriminants)]
 #[strum_discriminants(derive(Serialize, Deserialize, EnumIter))]
 pub enum BuiltinFunction {
     /// [`convert_tz`](https://dev.mysql.com/doc/refman/8.0/en/date-and-time-functions.html#function_convert-tz)
-    ConvertTZ([Expr; 3]),
+    ConvertTZ {
+        args: [Expr; 3],
+        /// True if the TIMESTAMP range reaches 3001, as on MySQL 8.0.28 and later.
+        timestamp_reaches_3001: bool,
+        /// True if UTC offsets range from -13:59 to +14:00, as on MySQL 8.0.19 and later.
+        utc_offsets_reach_14_hours: bool,
+    },
     /// [`dayofweek`](https://dev.mysql.com/doc/refman/8.0/en/date-and-time-functions.html#function_dayofweek)
     DayOfWeek(Expr),
     /// [`ifnull`](https://dev.mysql.com/doc/refman/8.0/en/flow-control-functions.html#function_ifnull)
@@ -33,9 +39,15 @@ pub enum BuiltinFunction {
     /// [`month`](https://dev.mysql.com/doc/refman/8.0/en/date-and-time-functions.html#function_month)
     Month(Expr),
     /// [`timediff`](https://dev.mysql.com/doc/refman/8.0/en/date-and-time-functions.html#function_timediff)
-    Timediff(Expr, Expr),
+    ///
+    /// The bool is true if a date beside a datetime reads as midnight of that day, as on MySQL 9.7
+    /// and later.
+    Timediff(Expr, Expr, bool),
     /// [`addtime`](https://dev.mysql.com/doc/refman/8.0/en/date-and-time-functions.html#function_addtime)
-    Addtime(Expr, Expr),
+    ///
+    /// The bool is true if the first argument is a TIME and a result past the TIME range is NULL,
+    /// as on MySQL 9.5 and later.
+    Addtime(Expr, Expr, bool),
     /// [`date_format`](https://dev.mysql.com/doc/refman/8.0/en/date-and-time-functions.html#function_date-format)
     DateFormat(Expr, Expr),
     /// [`round`](https://dev.mysql.com/doc/refman/8.0/en/mathematical-functions.html#function_round)
@@ -116,6 +128,7 @@ pub enum BuiltinFunction {
         /// Which type to coerce the arguments to *for comparison*. This might be distinct from the
         /// actual return type of the function call.
         compare_as: DfType,
+        dialect: Dialect,
     },
 
     /// `least`:
@@ -127,6 +140,7 @@ pub enum BuiltinFunction {
         /// Which type to coerce the arguments to *for comparison*. This might be distinct from the
         /// actual return type of the function call.
         compare_as: DfType,
+        dialect: Dialect,
     },
 
     /// [`array_to_string`](https://www.postgresql.org/docs/current/functions-array.html)
@@ -256,7 +270,10 @@ impl Display for BuiltinFunction {
         write!(f, "{}", self.name())?;
 
         match self {
-            ConvertTZ([arg1, arg2, arg3]) => {
+            ConvertTZ {
+                args: [arg1, arg2, arg3],
+                ..
+            } => {
                 write!(f, "({arg1}, {arg2}, {arg3})")
             }
             DayOfWeek(arg) => {
@@ -268,10 +285,10 @@ impl Display for BuiltinFunction {
             Month(arg) => {
                 write!(f, "({arg})")
             }
-            Timediff(arg1, arg2) => {
+            Timediff(arg1, arg2, _) => {
                 write!(f, "({arg1}, {arg2})")
             }
-            Addtime(arg1, arg2) => {
+            Addtime(arg1, arg2, _) => {
                 write!(f, "({arg1}, {arg2})")
             }
             DateFormat(arg1, arg2) => {

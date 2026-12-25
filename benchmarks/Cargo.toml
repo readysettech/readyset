@@ -17,11 +17,9 @@ itertools = { workspace = true }
 metrics = { workspace = true }
 metrics-exporter-prometheus = { workspace = true }
 metrics-util = { workspace = true }
-nom = { workspace = true }
-nom_locate = { workspace = true }
 rand = { workspace = true }
 rand_distr = { workspace = true }
-reqwest = { workspace = true, features = ["stream", "native-tls"] }
+reqwest = { workspace = true, features = ["stream"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
 serde_yaml_ng = { workspace = true }
@@ -34,7 +32,7 @@ walkdir = { workspace = true }
 # local dependencies
 data-generator = { path = "../data-generator" }
 database-utils = { path = "../database-utils" }
-nom-sql = { path = "../nom-sql" }
+readyset-tls = { path = "../readyset-tls" }
 query-generator = { path = "../query-generator" }
 readyset-client = { path = "../readyset-client" }
 readyset-data = { path = "../readyset-data" }

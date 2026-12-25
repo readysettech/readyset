@@ -7,7 +7,9 @@ use readyset_adapter::backend::{MigrationMode, QueryInfo};
 use readyset_adapter::query_status_cache::{MigrationStyle, QueryStatusCache};
 use readyset_client_metrics::QueryDestination;
 use readyset_client_test_helpers::mysql_helpers::{self, MySQLAdapter};
-use readyset_client_test_helpers::{TestBuilder, TestShutdownSender, sleep, wait_for_schema_generation_change};
+use readyset_client_test_helpers::{
+    TestBuilder, TestShutdownSender, sleep, wait_for_schema_generation_change,
+};
 use readyset_server::Handle;
 use readyset_sql_parsing::ParsingPreset;
 use readyset_util::eventually;
@@ -89,7 +91,10 @@ async fn assert_last_target_was(rs_conn: &mut Conn, expected: QueryDestination) 
 /// Bring up an adapter over a fresh database, with `autoparameterize` deciding whether caches
 /// keep the literals their author wrote inline. Out-of-band migration keeps a plain SELECT from
 /// creating a cache of its own, so what routes a read is only ever an explicit CREATE CACHE.
-async fn adapter(db_name: &str, schema: &str) -> (Conn, Conn, Handle, TestShutdownSender<MySQLAdapter>) {
+async fn adapter(
+    db_name: &str,
+    schema: &str,
+) -> (Conn, Conn, Handle, TestShutdownSender<MySQLAdapter>) {
     adapter_with_preset(db_name, schema, ParsingPreset::for_tests()).await
 }
 
@@ -599,12 +604,12 @@ async fn show_caches_names_a_cache_that_keeps_its_literals() {
         .unwrap();
     sleep().await;
 
-    let rows: Vec<(String, String, String, String, String)> =
+    let rows: Vec<(String, String, String, String, String, String)> =
         rs_conn.query("SHOW CACHES").await.unwrap();
     let properties = |name: &str| {
         rows.iter()
             .find(|(_, n, ..)| n == name)
-            .map(|(_, _, _, p, _)| p.clone())
+            .map(|(_, _, _, p, ..)| p.clone())
             .unwrap_or_else(|| panic!("{name} is not listed"))
     };
     assert!(
@@ -1195,14 +1200,23 @@ async fn a_kept_literal_cache_survives_a_schema_change_that_keeps_it() {
     upstream_conn.query_drop(T).await.unwrap();
     sleep().await;
 
+    // MySQL 9.3 and later round 1 / 3 to 0.3333, so on those versions the cache is filed with that
+    // constant folded, and has to be filed again the same way.
+    // TODO(REA-7337): earlier versions leave the quotient out. They keep it unfolded, and a kept
+    // cache with an unfolded quotient is not filed again after a schema change.
+    let quotient = if upstream_conn.server_version() >= (9, 3, 0) {
+        " AND v > 1 / 3"
+    } else {
+        ""
+    };
     rs_conn
-        .query_drop(
+        .query_drop(format!(
             "CREATE CACHE kept WITH (AUTOPARAM OFF) \
-             FROM SELECT v FROM t WHERE id = ? AND status = 'active'",
-        )
+             FROM SELECT v FROM t WHERE id = ? AND status = 'active'{quotient}"
+        ))
         .await
         .unwrap();
-    let read = "SELECT v FROM t WHERE id = 1 AND status = 'active'";
+    let read = &format!("SELECT v FROM t WHERE id = 1 AND status = 'active'{quotient}");
     let served = QueryDestination::Readyset(Some("kept".into()));
     let rows: Vec<i32> = eventually_readyset(&mut rs_conn, read, served.clone()).await;
     assert_eq!(rows, vec![10]);
@@ -1247,7 +1261,10 @@ const TK: &str = "CREATE TABLE t (id int, status varchar(16), v int); \
 /// Like [`adapter`], but with the server building TopK nodes, the production default. A literal
 /// `LIMIT` under an `ORDER BY` then stays in the shape a read hashes to, while a placeholder
 /// `LIMIT` is stripped from it, so the two spellings of one query take different shapes.
-async fn topk_adapter(db_name: &str, schema: &str) -> (Conn, Conn, Handle, TestShutdownSender<MySQLAdapter>) {
+async fn topk_adapter(
+    db_name: &str,
+    schema: &str,
+) -> (Conn, Conn, Handle, TestShutdownSender<MySQLAdapter>) {
     readyset_tracing::init_test_logging();
     mysql_helpers::recreate_database(db_name).await;
 
@@ -1427,13 +1444,12 @@ async fn a_read_prefers_the_cache_that_kept_its_exact_limit() {
     shutdown_tx.shutdown().await;
 }
 
-/// The second attempt runs exactly where the router retries an ordinary cache: behind an
-/// `ORDER BY`. An order-less literal limit keeps its one shape, so a cache filed under the
-/// stripped form is not reached by it.
+/// An order-less literal limit is retried without its limit too, so it reaches a cache filed under
+/// the stripped form, and the read's own limit bounds the rows, ad-hoc and prepared alike.
 #[tokio::test]
 #[tags(serial)]
 #[upstream(mysql)]
-async fn an_orderless_limit_read_takes_one_shape() {
+async fn an_orderless_limit_read_reaches_a_cache_with_a_placeholder_limit() {
     let (mut rs_conn, _upstream, _handle, shutdown_tx) =
         topk_adapter("autoparam_topk_orderless", TK).await;
 
@@ -1445,17 +1461,14 @@ async fn an_orderless_limit_read_takes_one_shape() {
         .await
         .unwrap();
 
-    let rows: Vec<i32> = eventually_readyset(
-        &mut rs_conn,
-        "SELECT v FROM t WHERE status = 'archived' LIMIT 1",
-        QueryDestination::Upstream,
-    )
-    .await;
+    let served = QueryDestination::Readyset(Some("par_nord".into()));
+    let read = "SELECT v FROM t WHERE status = 'archived' LIMIT 1";
+    let rows: Vec<i32> = eventually_readyset(&mut rs_conn, read, served.clone()).await;
     assert_eq!(rows.len(), 1);
-    assert!(
-        [20, 40, 60].contains(&rows[0]),
-        "an archived row, from upstream: {rows:?}"
-    );
+    assert!([20, 40, 60].contains(&rows[0]), "an archived row: {rows:?}");
+    let rows: Vec<i32> = eventually_readyset_exec(&mut rs_conn, read, (), served).await;
+    assert_eq!(rows.len(), 1);
+    assert!([20, 40, 60].contains(&rows[0]), "an archived row: {rows:?}");
 
     shutdown_tx.shutdown().await;
 }

@@ -8,6 +8,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::ReplicationOffset;
 
+/// Prefix of the logical decoding messages that act as write markers: a writer emits one right
+/// after its commit, then waits for the replicator to reach it.
+pub const WRITE_MARKER_PREFIX: &str = "readyset_rw";
+
 /// Represents a position within the Postgres write-ahead log.
 ///
 /// Postgres reorders WAL events so that we receive all of the events in a given transaction at

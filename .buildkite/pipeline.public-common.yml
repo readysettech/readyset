@@ -22,11 +22,19 @@ steps:
   # it must have a "depends_on: build-image" set.  Putting "depends_on" on these steps won't do the
   # trick and may in fact interfere with correct buildkite step scheduling.
 
-  - label: ':rust: Check rustfmt'
-    key: check-rustfmt
+  - label: ':rust: :clippy: Lint (rustfmt, Cargo.lock, cargo-deny, clippy)'
+    key: lint
     commands:
       - '[ -d public ] && cd public'
-      - "cargo fmt -- --check"
+      - >-
+        .buildkite/run-checks.sh
+        'rustfmt=cargo fmt -- --check'
+        'Cargo.lock=cargo update --workspace --locked'
+        'cargo-deny=cargo deny --locked check bans licenses sources'
+        'cargo-about=cargo about generate --locked -c about.toml -m readyset/Cargo.toml -o /dev/null about.hbs'
+        'clippy=cargo clippy --locked --workspace --all-targets --all-features -- -D warnings'
+        'check (no default features)=cargo check --locked --workspace --all-targets --no-default-features'
+        'advisories?=cargo deny --locked check advisories'
     plugins:
       - docker#${DOCKER_PLUGIN_VERSION}:
           image: '305232526136.dkr.ecr.us-east-2.amazonaws.com/readyset-build:${BUILDKITE_COMMIT}'
@@ -40,53 +48,9 @@ steps:
       - ecr#${ECR_PLUGIN_VERSION}:
           login: true
           retries: 3
-    agents: { queue: c7a-xlarge-nospot }
+    agents: { queue: c7g-2xlarge }
     retry: *retry_on_agent_kill
-
-  - label: ':rust: :lock: Check Cargo.lock'
-    key: check-cargo-lock
-    commands:
-      - '[ -d public ] && cd public'
-      - cargo update --workspace --locked
-    plugins:
-      - docker#${DOCKER_PLUGIN_VERSION}:
-          image: '305232526136.dkr.ecr.us-east-2.amazonaws.com/readyset-build:${BUILDKITE_COMMIT}'
-      - ecr#${ECR_PLUGIN_VERSION}:
-          login: true
-          retries: 3
-    agents: { queue: c7a-xlarge-nospot }
-    retry: *retry_on_agent_kill
-
-  - label: ':rust: :lock: Check cargo-deny'
-    key: check-deny
-    command: |
-      [ -d public ] && cd public
-      export RUST_BACKTRACE=full
-      hard_fail=0
-      soft_fail=0
-      cargo deny --locked check bans licenses sources  || hard_fail=1
-      cargo deny --locked check advisories             || soft_fail=1
-
-      if [ $$hard_fail -eq 1 ]; then
-        exit 1  # Hard fail for bans/licenses/sources
-      elif [ $$soft_fail -eq 1 ]; then
-        exit 3  # Soft fail for advisories only
-      else
-        exit 0
-      fi
-    plugins:
-      - docker#${DOCKER_PLUGIN_VERSION}:
-          image: '305232526136.dkr.ecr.us-east-2.amazonaws.com/readyset-build:${BUILDKITE_COMMIT}'
-          environment:
-            - SCCACHE_BUCKET=readysettech-build-sccache-us-east-2
-            - SCCACHE_REGION=us-east-2
-            - CARGO_INCREMENTAL=0
-            - RUST_BACKTRACE=full
-      - ecr#${ECR_PLUGIN_VERSION}:
-          login: true
-          retries: 3
-    agents: { queue: c7a-2xlarge-nospot }
-    retry: *retry_on_agent_kill
+    # Exit 3 means only the advisories check failed.
     soft_fail:
       - exit_status: 3
     notify:
@@ -97,94 +61,80 @@ steps:
           step.outcome == "soft_failed" &&
           build.branch == "refs/heads/main"
 
-  - label: ':clippy: Check clippy'
-    key: check-clippy
-    commands:
-      - '[ -d public ] && cd public'
-      - export RUST_BACKTRACE=full
-      - cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
-      - cargo check --locked --workspace --all-targets --no-default-features
-    plugins:
-      - docker#${DOCKER_PLUGIN_VERSION}:
-          image: '305232526136.dkr.ecr.us-east-2.amazonaws.com/readyset-build:${BUILDKITE_COMMIT}'
-          volumes:
-            - 'target:/workdir/target'
-          environment:
-            - SCCACHE_BUCKET=readysettech-build-sccache-us-east-2
-            - SCCACHE_REGION=us-east-2
-            - CARGO_INCREMENTAL=0
-            - RUST_BACKTRACE=full
-      - ecr#${ECR_PLUGIN_VERSION}:
-          login: true
-          retries: 3
-    agents: { queue: c7a-2xlarge-nospot }
-    retry: *retry_on_agent_kill
-
-  - label: ":rust: Run tests: {{ matrix.arch }}"
+  # No need to run tests for both architectures on Gerrit CL builds.
+  - group: ":rust: Run tests"
     key: rust-tests
-    command: |
-      [ -d public ] && cd public
-      ../.buildkite/retrieve_last_artifact.sh '**/proptest-regressions/*.txt'
-      ../.buildkite/retrieve_last_artifact.sh '**/*.proptest-regressions'
-      .buildkite/run-tests.sh
-      echo "~~~ Show sccache stats"
-      sccache --show-stats
-    timeout_in_minutes: 60
-    plugins:
-      - docker-compose#${DOCKER_COMPOSE_PLUGIN_VERSION}:
-          run: app
-          tty: true           # nextest makes colored output if we use tty
-          env:
-            - BUILDKITE_PARALLEL_JOB
-            - BUILDKITE_JOB_ID
-            - BUILDKITE_API_TOKEN             # buildkite vars needed to fetch regression artifacts
-            - BUILDKITE_GRAPHQL_API_TOKEN
-            - BUILDKITE_ORGANIZATION_SLUG
-            - BUILDKITE_PIPELINE_SLUG
-            - BUILDKITE_BRANCH
-            - BUILDKITE_STEP_KEY
-            - BUILDKITE_LABEL
-            - SCCACHE_BUCKET=readysettech-build-sccache-us-east-2
-            - SCCACHE_REGION=us-east-2
-            - CARGO_INCREMENTAL=0
-            - RUST_BACKTRACE=full
-            - CARGO_TERM_PROGRESS_WHEN=never     # disable progress bars if tty=true
-            - PROPTEST_CASES=5 # just smoke-test proptests, otherwise they get really slow
-          volumes:
-            - 'target:/workdir/public/target'
-          config:
-            - "${GIT_PUBLIC_ROOT}build/docker-compose.ci-tcv.yml"
-          mount-buildkite-agent: true
-          quiet-pull: true    # don't log all the image pulls
-          progress: plain     # more log reduction
-          pull-retries: 3
-          upload-container-logs: always
-      - ecr#${ECR_PLUGIN_VERSION}:
-          login: true
-          retries: 3
-    agents: { queue: "{{ matrix.queue }}" }
-    matrix:
-      setup:
-        queue:
-          - "c6a-4xlarge-nospot"
-        arch:
-          - "x86"
-      adjustments:
-        - with:
-            queue: "c7g-4xlarge-nospot"
-            arch: "arm"
-    retry: *retry_on_agent_kill
+    steps:
+      - &rust_tests
+        label: ":rust: Run tests: arm"
+        key: rust-tests-arm
+        command: |
+          [ -d public ] && cd public
+          ../.buildkite/retrieve_last_artifact.sh '**/proptest-regressions/*.txt'
+          ../.buildkite/retrieve_last_artifact.sh '**/*.proptest-regressions'
+          .buildkite/run-tests.sh
+          echo "~~~ Show sccache stats"
+          sccache --show-stats
+        timeout_in_minutes: 60
+        parallelism: 2            # run-tests.sh splits the tests across these jobs
+        plugins:
+          - docker-compose#${DOCKER_COMPOSE_PLUGIN_VERSION}:
+              run: app
+              tty: true           # nextest makes colored output if we use tty
+              env:
+                - BUILDKITE_PARALLEL_JOB
+                - BUILDKITE_PARALLEL_JOB_COUNT
+                - BUILDKITE_JOB_ID
+                - BUILDKITE_API_TOKEN             # buildkite vars needed to fetch regression artifacts
+                - BUILDKITE_GRAPHQL_API_TOKEN
+                - BUILDKITE_ORGANIZATION_SLUG
+                - BUILDKITE_PIPELINE_SLUG
+                - BUILDKITE_BRANCH
+                - BUILDKITE_STEP_KEY
+                - BUILDKITE_LABEL
+                - SCCACHE_BUCKET=readysettech-build-sccache-us-east-2
+                - SCCACHE_REGION=us-east-2
+                - CARGO_INCREMENTAL=0
+                - RUST_BACKTRACE=full
+                - CARGO_TERM_PROGRESS_WHEN=never     # disable progress bars if tty=true
+                - PROPTEST_CASES=5 # just smoke-test proptests, otherwise they get really slow
+              volumes:
+                - 'target:/workdir/public/target'
+              config:
+                - "${GIT_PUBLIC_ROOT}build/docker-compose.ci-tcv.yml"
+              mount-buildkite-agent: true
+              quiet-pull: true    # don't log all the image pulls
+              progress: plain     # more log reduction
+              pull-retries: 3
+              upload-container-logs: always
+          - ecr#${ECR_PLUGIN_VERSION}:
+              login: true
+              retries: 3
+        agents: { queue: c7g-4xlarge }
+        retry: *retry_on_agent_kill
+
+      # Add x86 run when not a Gerrit CL build, or if dist packages were requested.
+      - <<: *rust_tests
+        label: ":rust: Run tests: x86"
+        key: rust-tests-x86
+        if: >-
+          (build.env("GERRIT_CHANGE_ID") == null && build.env("GERRIT_PATCHSET") == null)
+          || build.env("BUILD_DIST_PACKAGE_ON_CL") != null
+        agents: { queue: c6a-4xlarge }
 
   - label: ":junit: Annotate JUnit XML"
     depends_on:
       - rust-tests
     allow_dependency_failure: true
+    checkout: { skip: true }  # the plugin only needs the uploaded artifacts
     plugins:
       - junit-annotate#v2.7.0:
           artifacts: target/nextest/**/junit-*.xml
           failed-download-exit-code: 0
           ruby-image: ${PUBLIC_REPO_BASE:-public.ecr.aws}/docker/library/ruby:3.1-alpine
     agents: { queue: t3a-small }
+    timeout_in_minutes: 10
+    soft_fail: true  # Don't fail the build over this.
 
   - label: ':rust: Run doctests :books:'
     key: rust-dectests
@@ -229,7 +179,7 @@ steps:
       - ecr#${ECR_PLUGIN_VERSION}:
           login: true
           retries: 3
-    agents: { queue: c6a-4xlarge-nospot }
+    agents: { queue: c7g-4xlarge }
     retry: *retry_on_agent_kill
 
   - label: ":sqlite: Run logictest"
@@ -259,5 +209,5 @@ steps:
           pull-retries: 3
       - ecr#${ECR_PLUGIN_VERSION}:
           retries: 3
-    agents: { queue: "c6a-4xlarge-nospot" }
+    agents: { queue: "c6a-4xlarge" }
     retry: *retry_on_agent_kill

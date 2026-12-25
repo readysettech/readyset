@@ -8,7 +8,6 @@ use anyhow::{anyhow, bail, Context};
 use clap::Parser;
 use itertools::Itertools;
 
-use database_utils::tls::ServerCertVerification;
 use database_utils::{DatabaseConnection, DatabaseURL, QueryableConnection};
 use query_generator::{GeneratorState, QuerySeed};
 use readyset_sql::ast::{
@@ -17,6 +16,7 @@ use readyset_sql::ast::{
 };
 use readyset_sql::{Dialect, DialectDisplay};
 use readyset_sql_parsing::parse_query;
+use readyset_tls::ServerCertVerification;
 use tracing::{debug, info};
 
 use crate::ast::{

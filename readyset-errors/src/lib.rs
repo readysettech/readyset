@@ -659,10 +659,6 @@ pub enum ReadySetError {
         placeholders: Vec1<u32>,
     },
 
-    /// Error interacting with native_tls
-    #[error("TLS error: {0}")]
-    NativeTlsError(String),
-
     /// Failed to reach the Controller
     #[error("The Readyset Controller could not be reached")]
     ControllerUnavailable,
@@ -708,6 +704,10 @@ pub enum ReadySetError {
 
     #[error("Readyset schema error: {0}")]
     ReadysetSchemaError(String),
+
+    /// Error from TLS.
+    #[error("TLS error: {0}")]
+    TlsError(String),
 }
 
 impl ReadySetError {
@@ -792,6 +792,11 @@ impl ReadySetError {
     /// [`ControllerRecovering`]
     pub fn caused_by_controller_recovering(&self) -> bool {
         self.any_cause(|e| e.is_controller_recovering())
+    }
+
+    /// Returns true if the error or any of its causes is a recipe invariant violation.
+    pub fn caused_by_recipe_invariant_violation(&self) -> bool {
+        self.any_cause(|e| matches!(e, Self::RecipeInvariantViolated(_)))
     }
 
     /// Returns `true` if self is ['ViewNotFound'] or ['ViewNotFoundForQuery'].
@@ -1271,11 +1276,11 @@ impl From<tokio_postgres::Error> for ReadySetError {
 
 impl_from_to_string!(io::Error, IOError);
 impl_from_to_string!(tikv_jemalloc_ctl::Error, JemallocCtlError);
-impl_from_to_string!(tokio_native_tls::native_tls::Error, NativeTlsError);
 impl_from_to_string!(reqwest::Error, HttpError);
 impl_from_to_string!(readyset_decimal::ReadysetDecimalError, DecimalError);
 impl_from_to_string!(readyset_sql::AstConversionError, AstConversionError);
 impl_from_to_string!(pem::PemError, PemError);
+impl_from_to_string!(rustls::Error, TlsError);
 
 impl From<Size0Error> for ReadySetError {
     fn from(_: Size0Error) -> Self {
@@ -1289,6 +1294,12 @@ impl From<Utf8Error> for ReadySetError {
             encoding: "unknown".into(),
             message: e.to_string(),
         }
+    }
+}
+
+impl From<!> for ReadySetError {
+    fn from(never: !) -> Self {
+        never
     }
 }
 
@@ -1340,6 +1351,23 @@ mod test {
             internal!("honk")
         }
         example().unwrap();
+    }
+
+    #[test]
+    fn recipe_invariant_violation_survives_error_wrapping() {
+        let violation = ReadySetError::RecipeInvariantViolated("broken recipe".into());
+        let ordinary_failure = ReadySetError::Unsupported("unsupported definition".into());
+        for (cause, expected) in [(violation, true), (ordinary_failure, false)] {
+            let mut err = cause;
+            for _ in 0..3 {
+                assert_eq!(
+                    err.caused_by_recipe_invariant_violation(),
+                    expected,
+                    "{err:?}"
+                );
+                err = crate::rpc::rpc_err("extend_recipe", err.context("applying replicated DDL"));
+            }
+        }
     }
 
     #[test]

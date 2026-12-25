@@ -95,6 +95,13 @@ fn postgres_all() {
     assert_eq!(7 + 7, 14);
 }
 
+// A list of MySQL versions
+#[upstream(mysql, [57, 84])]
+#[test]
+fn mysql_list() {
+    assert_eq!(10 + 10, 20);
+}
+
 // Single PostgreSQL version
 #[upstream(postgres, 15)]
 #[test]
@@ -115,13 +122,14 @@ async fn mysql_modern_async() {
 mod _verify_expansion {
     // ── Explicit variants ──
     use super::mysql_all::{mysql57, mysql80, mysql84, mysql97};
+    use super::mysql_list::{mysql57 as _l57, mysql84 as _l84};
     use super::mysql_modern::{mysql80 as _m80, mysql84 as _m84, mysql97 as _m97};
     use super::mysql_modern_gtid::{mysql80_gtid, mysql84_gtid, mysql97_gtid};
     use super::mysql_modern_mrbr::{mysql80_mrbr, mysql84_mrbr, mysql97_mrbr};
     use super::mysql_modern_nogtid::{mysql80_nogtid, mysql84_nogtid, mysql97_nogtid};
     use super::mysql_single_gtid::mysql84_gtid as _s84g;
     use super::mysql_single_mrbr_gtid::mysql84_mrbr_gtid as _s84mg;
-    use super::postgres_all::{postgres13, postgres15};
+    use super::postgres_all::{postgres13, postgres15, postgres16, postgres17};
     use super::postgres_single::postgres15 as _p15;
 
     // ── __xp_ auto-expansion for unflagged modern MySQL ──

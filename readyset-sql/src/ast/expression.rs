@@ -2406,8 +2406,7 @@ impl TryFromDialect<sqlparser::ast::Expr> for Expr {
                 if is_variable {
                     Ok(Self::Variable(idents.try_into_dialect(dialect)?))
                 } else {
-                    let column: Column = idents.into_dialect(dialect);
-                    Ok(Self::Column(column))
+                    Ok(Self::Column(idents.try_into_dialect(dialect)?))
                 }
             }
             Convert {
@@ -3798,10 +3797,7 @@ mod tests {
         let max_over = |table: &str| {
             Expr::Call(FunctionExpr::Max(Box::new(Expr::Column(Column {
                 name: "val".into(),
-                table: Some(Relation {
-                    schema: None,
-                    name: table.into(),
-                }),
+                table: Some(Relation::new(None, table.into())),
             }))))
         };
         // Long table names sharing a >64-char prefix, differing only in the final char.

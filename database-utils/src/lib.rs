@@ -7,25 +7,24 @@ use std::str::{self, FromStr};
 use std::time::Duration;
 
 use clap::{Parser, ValueEnum};
-use connection::DatabaseConnectionPoolBuilder;
 use derive_more::From;
 use error::DatabaseTypeParseError;
 use mysql_async::OptsBuilder;
 use pem::Pem;
 use serde::{Deserialize, Serialize};
+use tokio_postgres_rustls::MakeRustlsConnect;
 use uuid::Uuid;
 
 use readyset_errors::{ReadySetError, ReadySetResult};
 use readyset_sql::{Dialect, ast::SqlIdentifier};
+use readyset_tls::{ServerCertVerification, get_mysql_tls_config, get_tls_client_config};
 use readyset_util::redacted::RedactedString;
 use {mysql_async as mysql, tokio_postgres as pgsql};
 
 use crate::error::DatabaseURLParseError;
-use crate::tls::{ServerCertVerification, get_mysql_tls_config, get_tls_connector};
 
 mod connection;
 pub mod error;
-pub mod tls;
 pub mod upstream_health;
 pub mod upstream_registry;
 pub mod upstream_servers;
@@ -46,6 +45,17 @@ pub use upstream_registry::{
 pub use upstream_servers::{UpstreamServer, UpstreamServers};
 
 const DEFAULT_TIMEZONE_NAME: &str = "Etc/UTC";
+
+/// The database that Postgres connections use when the URL doesn't have one.
+pub const DEFAULT_POSTGRES_DB_NAME: &str = "postgres";
+
+/// Return `config`, with [`DEFAULT_POSTGRES_DB_NAME`] as its database if it doesn't have one.
+fn with_default_db_name(mut config: pgsql::Config) -> pgsql::Config {
+    if config.get_dbname().is_none() {
+        config.dbname(DEFAULT_POSTGRES_DB_NAME);
+    }
+    config
+}
 
 #[allow(missing_docs)] // If we add docs they get added into --help binary text which is confusing
 #[derive(Debug, Clone, Parser, PartialEq, Eq, Serialize, Deserialize)]
@@ -122,9 +132,10 @@ pub struct UpstreamConfig {
     /// upstream DB.
     ///
     /// For Postgres, this ends up being a suffix of the replication slot or resnapshot replication
-    /// slot, which have prefixes of 'readyset_' and 'readyset_resnapshot_', respectively. Since a
+    /// slot, which have prefixes of 'readyset_' and 'resnapshot_readyset_', respectively. Since a
     /// replication slot is limited by postgres to a length of 63 bytes, that means this server id
-    /// must be 43 bytes or fewer.
+    /// must be 43 bytes or fewer. With --replication-databases, the slots of those databases also
+    /// end in an underscore and 8 characters, so the server id must be 34 bytes or fewer.
     ///
     /// For MySQL, this must be parseable as a u32 that is unique across the replication topology.
     #[arg(long, env = "REPLICATION_SERVER_ID", value_parser = parse_repl_server_id)]
@@ -259,6 +270,17 @@ pub struct UpstreamConfig {
     #[serde(default)]
     pub replication_tables_ignore: Option<String>,
 
+    /// Comma-separated list of PostgreSQL databases to replicate in addition to the database in
+    /// --upstream-db-url (or --cdc-db-url). Every database must be on the same server. This
+    /// option applies on the first startup only, and later startups use the stored list.
+    #[arg(
+        long = "replication-databases",
+        env = "REPLICATION_DATABASES",
+        value_delimiter = ','
+    )]
+    #[serde(default)]
+    pub replication_catalogs: Vec<String>,
+
     /// Sets the time (in seconds) between reports of progress snapshotting the database. A value
     /// of 0 disables reporting.
     #[arg(long, default_value = "30", hide = true)]
@@ -339,6 +361,17 @@ impl UpstreamConfig {
         let contents = tokio::fs::read(path).await?;
         let certs = pem::parse_many(&contents)?;
         Ok(Some(certs))
+    }
+
+    /// The verification of upstream server certificates that this configuration specifies.
+    pub async fn server_cert_verification(&self) -> ReadySetResult<ServerCertVerification> {
+        Ok(if self.disable_upstream_ssl_verification {
+            ServerCertVerification::None
+        } else if let Some(certs) = self.get_root_certs().await? {
+            ServerCertVerification::CustomCertificate(certs)
+        } else {
+            ServerCertVerification::Default
+        })
     }
 
     /// The `--upstream-db-url` servers, or `None` when it is unset. Errors if they do not form a
@@ -455,7 +488,7 @@ impl From<&std::ffi::OsStr> for ReplicationServerId {
 fn parse_repl_server_id(s: &str) -> Result<ReplicationServerId, String> {
     let s = s.trim();
     // Postgres restricts identifiers to 63 bytes or fewer, and we add a prefix of at most 20 bytes
-    // ("readyset_resnapshot_")
+    // ("resnapshot_readyset_")
     if s.len() > 43 {
         return Err("Replication server id must be 43 characters or fewer".to_string());
     }
@@ -554,6 +587,7 @@ impl Default for UpstreamConfig {
             upstream_connect_retries: 3,
             replication_tables: Default::default(),
             replication_tables_ignore: Default::default(),
+            replication_catalogs: Default::default(),
             snapshot_report_interval_secs: 30,
             ssl_root_cert: None,
             replication_pool_size: 50,
@@ -695,12 +729,7 @@ impl FromStr for DatabaseURL {
             let builder = OptsBuilder::from_opts(mysql::Opts::from_url(s)?).prefer_socket(false);
             Ok(Self::MySQL(builder.into()))
         } else if s.starts_with("postgresql://") || s.starts_with("postgres://") {
-            let result = Self::PostgreSQL(pgsql::Config::from_str(s)?);
-            // Require that Postgres URLs specify a database
-            match result.db_name() {
-                Some(_) => Ok(result),
-                None => Err(DatabaseURLParseError::MissingPostgresDbName),
-            }
+            Ok(Self::PostgreSQL(pgsql::Config::from_str(s)?))
         } else {
             Err(DatabaseURLParseError::InvalidFormat)
         }
@@ -721,19 +750,20 @@ impl DatabaseURL {
     ) -> Result<DatabaseConnection, DatabaseError> {
         match self {
             DatabaseURL::MySQL(opts) => {
-                let opts = if let Some(ssl_opts) = get_mysql_tls_config(verification) {
-                    OptsBuilder::from_opts(opts.clone())
-                        .ssl_opts(ssl_opts)
-                        .into()
-                } else {
-                    opts.clone()
-                };
+                let opts =
+                    if let Some(ssl_opts) = get_mysql_tls_config(opts.ssl_opts(), verification)? {
+                        OptsBuilder::from_opts(opts.clone())
+                            .ssl_opts(ssl_opts)
+                            .into()
+                    } else {
+                        opts.clone()
+                    };
                 Ok(DatabaseConnection::MySQL(mysql::Conn::new(opts).await?))
             }
             DatabaseURL::PostgreSQL(config) => {
-                let connector = get_tls_connector(verification)?;
-                let tls = postgres_native_tls::MakeTlsConnector::new(connector);
-                let (client, connection) = config.connect(tls).await?;
+                let tls = MakeRustlsConnect::new(get_tls_client_config(verification)?);
+                let (client, connection) =
+                    with_default_db_name(config.clone()).connect(tls).await?;
                 let connection_handle =
                     tokio::spawn(async move { connection.await.map_err(Into::into) });
                 Ok(DatabaseConnection::PostgreSQL(client, connection_handle))
@@ -751,51 +781,6 @@ impl DatabaseURL {
         match tokio::time::timeout(timeout, self.connect(verification)).await {
             Ok(result) => result,
             Err(_) => Err(DatabaseError::ConnectTimeout(timeout)),
-        }
-    }
-
-    /// Construct a new [`DatabaseConnectionPoolBuilder`] which can be used to build a connection
-    /// pool for this database URL
-    ///
-    /// # Examples
-    ///
-    /// ```no_run
-    /// # use database_utils::tls::ServerCertVerification;
-    /// # use database_utils::{DatabaseURL, DatabaseError, QueryableConnection};
-    /// # use std::str::FromStr;
-    /// # #[tokio::main]
-    /// # async fn main() -> Result<(), DatabaseError> {
-    /// let mut url = DatabaseURL::from_str("mysql://root:noria@localhost/test").unwrap();
-    /// let pool = url.pool_builder(&ServerCertVerification::Default)?.max_connections(16).build()?;
-    /// let mut conn = pool.get_conn().await?;
-    /// conn.query_drop("SHOW TABLES").await?;
-    /// # Ok(())
-    /// # }
-    /// ```
-    pub fn pool_builder(
-        self,
-        verification: &ServerCertVerification,
-    ) -> Result<DatabaseConnectionPoolBuilder, DatabaseError> {
-        match self {
-            DatabaseURL::MySQL(opts) => {
-                let mut builder = mysql_async::OptsBuilder::from_opts(opts);
-                if let Some(ssl_opts) = get_mysql_tls_config(verification) {
-                    builder = builder.ssl_opts(ssl_opts);
-                }
-                Ok(DatabaseConnectionPoolBuilder::MySQL(
-                    builder,
-                    mysql_async::PoolOpts::default(),
-                ))
-            }
-            DatabaseURL::PostgreSQL(opts) => Ok(DatabaseConnectionPoolBuilder::PostgreSQL(
-                deadpool_postgres::Pool::builder(deadpool_postgres::Manager::from_config(
-                    opts,
-                    postgres_native_tls::MakeTlsConnector::new(get_tls_connector(verification)?),
-                    deadpool_postgres::ManagerConfig {
-                        recycling_method: deadpool_postgres::RecyclingMethod::Fast,
-                    },
-                )),
-            )),
         }
     }
 
@@ -877,7 +862,7 @@ impl DatabaseURL {
         }
     }
 
-    /// Returns the underlying database name.
+    /// Return the database portion of the URL.
     pub fn db_name(&self) -> Option<&str> {
         match self {
             DatabaseURL::MySQL(opts) => opts.db_name(),
@@ -885,7 +870,18 @@ impl DatabaseURL {
         }
     }
 
-    /// Sets the underlying database nname.
+    /// Return the database that connections to this URL use, or `None` if the dialect doesn't
+    /// support connecting to a database different from the one in the URL.
+    pub fn connection_db_name(&self) -> Option<&str> {
+        match self {
+            DatabaseURL::MySQL(_) => None,
+            DatabaseURL::PostgreSQL(config) => {
+                Some(config.get_dbname().unwrap_or(DEFAULT_POSTGRES_DB_NAME))
+            }
+        }
+    }
+
+    /// Set the underlying database name.
     pub fn set_db_name(&mut self, db_name: String) {
         match self {
             DatabaseURL::MySQL(opts) => {
@@ -995,4 +991,59 @@ pub enum TlsMode {
     Disabled,
     /// Only TLS connections are allowed
     Required,
+}
+
+#[cfg(test)]
+mod tests {
+    use tokio::io::AsyncReadExt;
+    use tokio::net::TcpListener;
+    use tokio_postgres::config::{SslMode, SslNegotiation};
+
+    use super::*;
+
+    #[tokio::test]
+    async fn postgres_connector_requests_postgresql_alpn() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut config = tokio_postgres::Config::new();
+        config
+            .host("127.0.0.1")
+            .port(listener.local_addr().unwrap().port())
+            .ssl_mode(SslMode::Require)
+            .ssl_negotiation(SslNegotiation::Direct);
+        // The connection fails once the listener closes it.
+        let client = tokio::spawn(async move {
+            let _ = DatabaseURL::PostgreSQL(config)
+                .connect(&ServerCertVerification::None)
+                .await;
+        });
+
+        // Read the TLS record holding the ClientHello: a 5-byte header ending in its length.
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut header = [0; 5];
+        socket.read_exact(&mut header).await.unwrap();
+        let mut hello = vec![0; u16::from_be_bytes([header[3], header[4]]).into()];
+        socket.read_exact(&mut hello).await.unwrap();
+        drop(socket);
+        client.await.unwrap();
+
+        // ALPN protocol names are length-prefixed in the ClientHello.
+        assert!(hello.windows(11).any(|w| w == b"\x0apostgresql"));
+    }
+
+    #[test]
+    fn postgres_url_without_database() {
+        let url: DatabaseURL = "postgresql://u:p@host:5432".parse().unwrap(); // trufflehog:ignore
+        assert_eq!(url.db_name(), None);
+        assert_eq!(url.connection_db_name(), Some(DEFAULT_POSTGRES_DB_NAME));
+
+        let url: DatabaseURL = "postgresql://u:p@host:5432/db".parse().unwrap(); // trufflehog:ignore
+        assert_eq!(url.connection_db_name(), Some("db"));
+    }
+
+    #[test]
+    fn mysql_url_connection_db_name() {
+        let url: DatabaseURL = "mysql://u:p@host:3306/db".parse().unwrap(); // trufflehog:ignore
+        assert_eq!(url.db_name(), Some("db"));
+        assert_eq!(url.connection_db_name(), None);
+    }
 }

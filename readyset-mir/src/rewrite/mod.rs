@@ -11,6 +11,7 @@ mod predicate_pushup;
 mod prune_columns;
 mod pull_columns;
 mod pull_keys;
+mod reject_self_joins;
 mod zerofill;
 
 impl MirQuery<'_> {
@@ -37,6 +38,8 @@ impl MirQuery<'_> {
         if dialect == readyset_sql::Dialect::MySQL {
             zerofill::refuse_unsupported_zerofill_uses(&self)?;
         }
+
+        reject_self_joins::reject_self_joins(&self)?;
 
         Ok(self)
     }

@@ -522,7 +522,9 @@ where
         if let Some(refreshing) = refreshing
             && !cache.is_scheduled()
         {
-            CacheResult::HitAndRefresh(res, Self::make_guard(cache, key, Some(refreshing)))
+            let mut guard = Self::make_guard(cache, key, Some(refreshing));
+            guard.set_metadata((*res.metadata).clone());
+            CacheResult::HitAndRefresh(res, guard)
         } else {
             CacheResult::Hit(res)
         }
@@ -653,6 +655,11 @@ where
         self.metadata = Some(metadata);
     }
 
+    /// Whether the metadata for this result set is set.
+    pub fn has_metadata(&self) -> bool {
+        self.metadata.is_some()
+    }
+
     /// Set the warnings the statement raised.
     pub fn set_warnings(&mut self, warnings: Warnings) {
         self.warnings = Some(Arc::new(warnings));
@@ -765,6 +772,7 @@ mod tests {
         CacheDDLRequest {
             unparsed_stmt: "CREATE SHALLOW CACHE test AS SELECT 1".to_string(),
             schema_search_path: vec![],
+            catalog: None,
             dialect: readyset_sql::Dialect::PostgreSQL.into(),
             cache_name: None,
         }

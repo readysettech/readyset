@@ -130,7 +130,7 @@ where
 // TODO(malte): not strictly ok to treat DECIMAL and NUMERIC as identical; the
 // former has "at least" M precision, the latter "exactly".
 // See https://dev.mysql.com/doc/refman/5.7/en/precision-math-decimal-characteristics.html
-fn decimal_or_numeric(i: LocatedSpan<&[u8]>) -> NomSqlResult<&[u8], SqlType> {
+fn decimal_or_numeric(dialect: Dialect, i: LocatedSpan<&[u8]>) -> NomSqlResult<&[u8], SqlType> {
     let (i, _) = alt((tag_no_case("decimal"), tag_no_case("numeric")))(i)?;
     let (i, precision) = opt(precision)(i)?;
     let (i, _) = whitespace0(i)?;
@@ -138,7 +138,7 @@ fn decimal_or_numeric(i: LocatedSpan<&[u8]>) -> NomSqlResult<&[u8], SqlType> {
     let (i, _) = opt_signed(i)?;
 
     match precision {
-        None => Ok((i, SqlType::Decimal(32, 0))),
+        None => Ok((i, SqlType::bare_decimal(dialect))),
         Some((m, None)) => Ok((i, SqlType::Decimal(m, 0))),
         Some((m, Some(d))) => Ok((i, SqlType::Decimal(m, d))),
     }
@@ -351,7 +351,7 @@ fn type_identifier_part1(
     }
 }
 
-fn type_identifier_part2(i: LocatedSpan<&[u8]>) -> NomSqlResult<&[u8], SqlType> {
+fn type_identifier_part2(dialect: Dialect, i: LocatedSpan<&[u8]>) -> NomSqlResult<&[u8], SqlType> {
     alt((
         map(tag_no_case("timestamptz"), |_| SqlType::TimestampTz),
         map(
@@ -397,7 +397,7 @@ fn type_identifier_part2(i: LocatedSpan<&[u8]>) -> NomSqlResult<&[u8], SqlType> 
             terminated(tag_no_case("time"), opt_without_time_zone),
             |_| SqlType::Time,
         ),
-        decimal_or_numeric,
+        |i| decimal_or_numeric(dialect, i),
         map(
             tuple((tag_no_case("binary"), opt(delim_u16), whitespace0)),
             |t| SqlType::Binary(t.1),
@@ -531,7 +531,7 @@ fn type_identifier_no_arrays(
     move |i| {
         alt((
             type_identifier_part1(dialect),
-            type_identifier_part2,
+            |i| type_identifier_part2(dialect, i),
             type_identifier_part3(dialect),
         ))(i)
     }
@@ -987,10 +987,7 @@ mod tests {
             let res = test_parse!(type_identifier(Dialect::PostgreSQL), b"foo.custom");
             assert_eq!(
                 res,
-                SqlType::Other(Relation {
-                    schema: Some("foo".into()),
-                    name: "custom".into()
-                })
+                SqlType::Other(Relation::new(Some("foo".into()), "custom".into()))
             );
         }
 
@@ -1074,10 +1071,7 @@ mod tests {
         fn mediumint_not_recognized() {
             assert_eq!(
                 test_parse!(type_identifier(Dialect::PostgreSQL), b"mediumint"),
-                SqlType::Other(Relation {
-                    schema: None,
-                    name: "mediumint".into()
-                })
+                SqlType::Other(Relation::new(None, "mediumint".into()))
             );
         }
 

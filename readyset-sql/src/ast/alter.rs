@@ -74,12 +74,8 @@ impl fmt::Display for DropBehavior {
 #[derive(Clone, Debug, Eq, Hash, PartialEq, Serialize, Deserialize, Arbitrary)]
 pub enum ReplicaIdentity {
     Default,
-    UsingIndex {
-        index_name: SqlIdentifier,
-    },
+    UsingIndex { index_name: SqlIdentifier },
     Full,
-    // FIXME(REA-5862): Not correctly parsed by sqlparser
-    #[weight(0)]
     Nothing,
 }
 
@@ -251,6 +247,10 @@ impl TryFromDialect<sqlparser::ast::AlterTableOperation> for AlterTableDefinitio
                 spec: column_def.try_into_dialect(dialect)?,
                 position: column_position.map(Into::into),
             }),
+            AddConstraint {
+                constraint,
+                not_valid: _,
+            } => Ok(Self::AddKey(constraint.try_into_dialect(dialect)?)),
             DropConstraint {
                 if_exists: _,
                 name,
@@ -304,6 +304,24 @@ impl TryFromDialect<sqlparser::ast::AlterTableOperation> for AlterTableDefinitio
                 .try_into_dialect(dialect)?,
                 position: column_position.map(Into::into),
             }),
+            ModifyColumn {
+                col_name,
+                data_type,
+                options,
+                column_position,
+            } => Ok(Self::ChangeColumn {
+                name: col_name.clone().into_dialect(dialect),
+                spec: sqlparser::ast::ColumnDef {
+                    name: col_name,
+                    data_type,
+                    options: options
+                        .into_iter()
+                        .map(|option| sqlparser::ast::ColumnOptionDef { name: None, option })
+                        .collect(),
+                }
+                .try_into_dialect(dialect)?,
+                position: column_position.map(Into::into),
+            }),
             AlterColumn { column_name, op } => Ok(Self::AlterColumn {
                 name: column_name.into_dialect(dialect),
                 operation: op.try_into()?,
@@ -316,6 +334,19 @@ impl TryFromDialect<sqlparser::ast::AlterTableOperation> for AlterTableDefinitio
                 equals,
                 algorithm: algorithm.into(),
             }),
+            DropForeignKey { name, .. } => Ok(Self::DropForeignKey {
+                name: name.into_dialect(dialect),
+            }),
+            ReplicaIdentity { identity, .. } => Ok(Self::ReplicaIdentity(match identity {
+                sqlparser::ast::ReplicaIdentity::Default => super::ReplicaIdentity::Default,
+                sqlparser::ast::ReplicaIdentity::Full => super::ReplicaIdentity::Full,
+                sqlparser::ast::ReplicaIdentity::Nothing => super::ReplicaIdentity::Nothing,
+                sqlparser::ast::ReplicaIdentity::Index(index_name) => {
+                    super::ReplicaIdentity::UsingIndex {
+                        index_name: index_name.into_dialect(dialect),
+                    }
+                }
+            })),
             _ => unsupported!("ALTER TABLE definition {value}"),
         }
     }
@@ -486,6 +517,20 @@ pub struct AddTablesStatement {
     pub tables: Vec<Relation>,
 }
 
+/// `ALTER READYSET ADD DATABASES <database>[, <database>...]`. Start replicating the databases.
+#[derive(Clone, Debug, Eq, Hash, PartialEq, Serialize, Deserialize, Arbitrary)]
+pub struct AddDatabasesStatement {
+    #[strategy(any_with::<Vec<SqlIdentifier>>(size_range(1..8).lift()))]
+    pub databases: Vec<SqlIdentifier>,
+}
+
+/// `ALTER READYSET DROP DATABASES <database>[, <database>...]`. Stop replicating the databases.
+#[derive(Clone, Debug, Eq, Hash, PartialEq, Serialize, Deserialize, Arbitrary)]
+pub struct DropDatabasesStatement {
+    #[strategy(any_with::<Vec<SqlIdentifier>>(size_range(1..8).lift()))]
+    pub databases: Vec<SqlIdentifier>,
+}
+
 #[derive(Clone, Debug, Eq, Hash, PartialEq, Serialize, Deserialize, Arbitrary)]
 pub struct SetEviction {
     /// The memory limit in bytes
@@ -504,6 +549,8 @@ pub struct ChangeUpstreamStatement {
 pub struct SetReplicationPositionStatement {
     /// The replication position string (e.g. "mysql-bin.000003:154" or "0/16B3748").
     pub position: String,
+    /// The replication channel the statement applies to.
+    pub channel: Option<String>,
 }
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq, Serialize, Deserialize, Arbitrary)]
@@ -595,18 +642,34 @@ pub struct DropUserStatement {
     pub user: SqlIdentifier,
 }
 
+/// Display a ` FOR CHANNEL '<name>'` clause, or nothing when `channel` is `None`.
+fn for_channel(channel: &Option<String>) -> impl fmt::Display + '_ {
+    fmt_with(move |f| match channel {
+        Some(channel) => write!(f, " FOR CHANNEL '{}'", channel.replace('\'', "''")),
+        None => Ok(()),
+    })
+}
+
 #[derive(Clone, Debug, Eq, Hash, PartialEq, Serialize, Deserialize, Arbitrary)]
 pub enum AlterReadysetStatement {
     ResnapshotTable(ResnapshotTableStatement),
     AddTables(AddTablesStatement),
+    AddDatabases(AddDatabasesStatement),
+    DropDatabases(DropDatabasesStatement),
     EnterMaintenanceMode,
     ExitMaintenanceMode,
     Shutdown(ShutdownStatement),
     SetLogLevel(String),
     SetEviction(SetEviction),
     ChangeUpstream(ChangeUpstreamStatement),
-    StopReplication,
-    StartReplication,
+    StopReplication {
+        /// The replication channel the statement applies to.
+        channel: Option<String>,
+    },
+    StartReplication {
+        /// The replication channel the statement applies to.
+        channel: Option<String>,
+    },
     SetReplicationPosition(SetReplicationPositionStatement),
     ChangeCdc(ChangeCdcStatement),
     ShallowCacheAllowlistChange(ShallowCacheAllowlistChange),
@@ -628,6 +691,16 @@ impl DialectDisplay for AlterReadysetStatement {
                     "ADD TABLES {}",
                     stmt.tables.iter().map(|t| t.display(dialect)).join(", ")
                 )
+            }
+            Self::AddDatabases(stmt) => {
+                let databases = stmt.databases.iter();
+                let mut databases = databases.map(|database| dialect.quote_identifier(database));
+                write!(f, "ADD DATABASES {}", databases.join(", "))
+            }
+            Self::DropDatabases(stmt) => {
+                let databases = stmt.databases.iter();
+                let mut databases = databases.map(|database| dialect.quote_identifier(database));
+                write!(f, "DROP DATABASES {}", databases.join(", "))
             }
             Self::EnterMaintenanceMode => {
                 write!(f, "ENTER MAINTENANCE MODE")
@@ -658,14 +731,19 @@ impl DialectDisplay for AlterReadysetStatement {
             Self::ChangeUpstream(stmt) => {
                 write!(f, "CHANGE UPSTREAM TO '{}'", stmt.url)
             }
-            Self::StopReplication => {
-                write!(f, "STOP REPLICATION")
+            Self::StopReplication { channel } => {
+                write!(f, "STOP REPLICATION{}", for_channel(channel))
             }
-            Self::StartReplication => {
-                write!(f, "START REPLICATION")
+            Self::StartReplication { channel } => {
+                write!(f, "START REPLICATION{}", for_channel(channel))
             }
             Self::SetReplicationPosition(stmt) => {
-                write!(f, "SET REPLICATION POSITION '{}'", stmt.position)
+                write!(
+                    f,
+                    "SET REPLICATION POSITION '{}'{}",
+                    stmt.position,
+                    for_channel(&stmt.channel)
+                )
             }
             Self::ChangeCdc(stmt) => {
                 write!(f, "CHANGE CDC TO '{}'", stmt.url)

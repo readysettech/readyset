@@ -41,7 +41,7 @@ struct ScalarOptimizeExpressionsVisitor {
 }
 
 impl<'ast> VisitorMut<'ast> for ScalarOptimizeExpressionsVisitor {
-    type Error = std::convert::Infallible;
+    type Error = !;
 
     fn visit_expr(&mut self, expr: &'ast mut Expr) -> Result<(), Self::Error> {
         scalar_optimize_expr(expr, self.dialect);
@@ -55,7 +55,7 @@ pub trait ScalarOptimizeExpressions {
 
 impl ScalarOptimizeExpressions for SelectStatement {
     fn scalar_optimize_expressions<C: RewriteDialectContext>(&mut self, context: C) -> &mut Self {
-        let Ok(()) = ScalarOptimizeExpressionsVisitor {
+        ScalarOptimizeExpressionsVisitor {
             dialect: context.dialect(),
         }
         .visit_select_statement(self);

@@ -9,8 +9,8 @@ use mysql_srv::{AuthCache, AuthPlugin, MySqlIntermediary, UserPasswords};
 use readyset_adapter::backend::UsersSync;
 use readyset_client::consensus::AllowedUsersMap;
 use readyset_mysql::{user_passwords, MySqlQueryHandler, MySqlUpstream};
+use readyset_tls::TlsAcceptor;
 use tokio::net::TcpStream;
-use tokio_native_tls::TlsAcceptor;
 use tracing::{debug, error};
 
 use crate::ConnectionHandler;
@@ -76,10 +76,7 @@ impl ConnectionHandler for MySqlHandler {
         // this error under the default filter.
         let addr = stream.peer_addr().ok();
         if let Err(e) = MySqlIntermediary::run_on_tcp(
-            readyset_mysql::Backend {
-                noria: backend,
-                enable_statement_logging: self.enable_statement_logging,
-            },
+            readyset_mysql::Backend { noria: backend },
             stream,
             self.enable_statement_logging,
             self.tls_acceptor.clone(),

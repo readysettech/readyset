@@ -21,3 +21,19 @@ fn unsigned_decimal_and_float_types_convert_to_signed_types() {
         }
     }
 }
+
+#[test]
+fn bare_decimal_follows_the_dialect() {
+    for (dialect, expected) in [
+        (Dialect::MySQL, SqlType::Decimal(10, 0)),
+        (Dialect::PostgreSQL, SqlType::Numeric(None)),
+    ] {
+        let sql = "CREATE TABLE t (x decimal)";
+        match parse_query_with_config(ParsingPreset::BothPanicOnMismatch, dialect, sql) {
+            Ok(SqlQuery::CreateTable(CreateTableStatement { body: Ok(body), .. })) => {
+                assert_eq!(body.fields[0].sql_type, expected, "{dialect:?}")
+            }
+            other => panic!("{dialect:?}: {other:?}"),
+        }
+    }
+}

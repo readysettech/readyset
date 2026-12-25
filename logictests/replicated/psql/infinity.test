@@ -1,0 +1,75 @@
+-- REA-7174: infinity and -infinity replicate into timestamp, timestamptz and date columns
+statement ok
+create table inf (id int primary key, ts timestamp, tz timestamptz, d date);
+
+statement ok
+insert into inf values
+  (1, '2023-04-25 21:23:26', '2023-04-25 21:23:26+00', '2023-04-25'),
+  (2, 'infinity', 'infinity', 'infinity'),
+  (3, '-infinity', '-infinity', '-infinity');
+
+query IZZD rowsort
+select id, ts, tz, d from inf
+----
+1
+2023-04-25 21:23:26
+2023-04-25 21:23:26+00
+2023-04-25
+2
+infinity
+infinity
+infinity
+3
+-infinity
+-infinity
+-infinity
+
+query ZZD
+select ts, tz, d from inf where id = $1
+$1 = 2
+----
+infinity
+infinity
+infinity
+
+query I rowsort
+select id from inf where ts > '2024-01-01'
+----
+2
+
+query I rowsort
+select id from inf where d < '2024-01-01'
+----
+1
+3
+
+query ZZZZ
+select min(ts), max(ts), min(tz), max(tz) from inf
+----
+-infinity
+infinity
+-infinity
+infinity
+
+statement ok
+update inf set ts = 'infinity', tz = '-infinity', d = 'infinity' where id = 1
+
+query ZZD
+select ts, tz, d from inf where id = $1
+$1 = 1
+----
+infinity
+-infinity
+infinity
+
+statement ok
+update inf set ts = '2020-01-01 00:00:00', tz = '2020-01-01 00:00:00+00', d = '2020-01-01'
+  where id = 2
+
+query ZZD
+select ts, tz, d from inf where id = $1
+$1 = 2
+----
+2020-01-01 00:00:00
+2020-01-01 00:00:00+00
+2020-01-01

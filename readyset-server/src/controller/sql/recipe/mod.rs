@@ -9,7 +9,7 @@ use readyset_client::{TableStatus, ViewCreateRequest};
 use readyset_data::Dialect;
 use readyset_errors::ReadySetResult;
 use readyset_sql::ast::NonReplicatedRelation;
-use readyset_sql::ast::{Relation, SelectStatement};
+use readyset_sql::ast::{Relation, SelectStatement, SqlIdentifier};
 use readyset_sql_passes::adapter_rewrites::AdapterRewriteParams;
 use readyset_util::hash::hash;
 use schema_catalog::{SchemaCatalog, SchemaGeneration};
@@ -170,6 +170,15 @@ impl Recipe {
         self.inc.registry.table_names()
     }
 
+    /// Return the caches, views, tables, non-replicated relations and custom types in `catalog`,
+    /// with dependents before the relations they depend on.
+    pub(in crate::controller) fn relations_in_catalog(
+        &self,
+        catalog: &SqlIdentifier,
+    ) -> Vec<Relation> {
+        self.inc.relations_in_catalog(catalog)
+    }
+
     /// Obtains the `NodeIndex` for the node corresponding to a named query or a write type.
     pub(in crate::controller) fn node_addr_for(
         &self,
@@ -232,6 +241,7 @@ impl Recipe {
     ) -> ReadySetResult<Option<ExprInfo>> {
         let statement = self.inc.rewrite(
             query.statement,
+            query.catalog.as_ref(),
             None,
             &query.schema_search_path,
             dialect,
@@ -255,6 +265,7 @@ impl Recipe {
             server_supports_pagination: self.mir_config().allow_paginate
                 && self.mir_config().allow_topk,
             autoparameterize: true,
+            features: Default::default(),
         }
     }
 

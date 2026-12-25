@@ -14,11 +14,12 @@ use psql_srv::{
     PsqlValue, QueryResponse, TransferFormat, DEFAULT_CONNECT_TIMEOUT,
 };
 use readyset_adapter_types::{DeallocateId, PreparedStatementType};
+use readyset_tls::{get_tls_client_config, ServerCertVerification, TlsAcceptor};
 use readyset_util::redacted::RedactedString;
 use test_utils::tags;
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
-use tokio_native_tls::{native_tls, TlsAcceptor};
+use tokio_postgres_rustls::MakeRustlsConnect;
 
 struct Value(Result<PsqlValue, Error>);
 
@@ -99,10 +100,9 @@ impl PsqlBackend for ScramSha256Backend {
 
 async fn run_server(backend: ScramSha256Backend) -> u16 {
     let identity_file = include_bytes!("tls_certs/keyStore.p12");
-    let identity = native_tls::Identity::from_pkcs12(identity_file, "password").unwrap();
-    let tls_acceptor = Some(Arc::new(TlsAcceptor::from(
-        native_tls::TlsAcceptor::new(identity).unwrap(),
-    )));
+    let tls_acceptor = Some(Arc::new(
+        TlsAcceptor::from_pkcs12(identity_file, "password", &[]).unwrap(),
+    ));
 
     let (send_port, recv_port) = oneshot::channel();
     tokio::spawn(async move {
@@ -198,11 +198,8 @@ async fn connect_scram_sha256_over_tls_with_channel_binding_required() {
         .password(password)
         .ssl_mode(SslMode::Require)
         .channel_binding(ChannelBinding::Require)
-        .connect(postgres_native_tls::MakeTlsConnector::new(
-            native_tls::TlsConnector::builder()
-                .danger_accept_invalid_certs(true)
-                .build()
-                .unwrap(),
+        .connect(MakeRustlsConnect::new(
+            get_tls_client_config(&ServerCertVerification::None).unwrap(),
         ))
         .await
         .unwrap();

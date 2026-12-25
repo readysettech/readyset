@@ -9,7 +9,6 @@ use failpoint_macros::set_failpoint;
 use futures::FutureExt;
 use metrics::histogram;
 use pgsql::SimpleQueryMessage;
-use postgres_native_tls::MakeTlsConnector;
 use postgres_protocol::escape::escape_literal;
 use readyset_client::{PersistencePoint, ReadySetHandle, TableOperation};
 use readyset_errors::{
@@ -24,11 +23,12 @@ use replication_offset::postgres::{CommitLsn, Lsn, PostgresPosition};
 use replication_offset::ReplicationOffset;
 use tokio_postgres as pgsql;
 use tokio_postgres::error::{DbError, SqlState};
+use tokio_postgres_rustls::MakeRustlsConnect;
 use tracing::{debug, error, info, trace, warn};
 
 use super::ddl_replication::setup_ddl_replication;
 use super::wal_reader::{WalEvent, WalReader};
-use super::PUBLICATION_NAME;
+use super::{PUBLICATION_NAME, REPLICATION_SLOT};
 use crate::noria_adapter::{Connector, ReplicationAction};
 use crate::table_filter::TableFilter;
 
@@ -195,10 +195,17 @@ pub struct PostgresWalConnector {
     /// The time at which we last sent a status update to the upstream database reporting our
     /// current WAL position
     time_last_position_reported: Instant,
+    /// When a flush last carried a log position, for the caller to record the replication offset
+    /// of the schema and of the tables the flush left alone. `None` until the first one.
+    time_last_log_position: Option<Instant>,
+    /// Whether committed transactions were flushed since then without a log position.
+    log_position_owed: bool,
     /// Whether we are currently in the middle of processing a transaction
     in_transaction: bool,
     /// A handle to the controller
     controller: ReadySetHandle,
+    /// The catalog of the replicated relations
+    catalog: Option<SqlIdentifier>,
     /// The most recent min-persisted LSN we successfully fetched from the controller. We
     /// re-ack this if a later RPC fails, so a busy base-table domain can't push the
     /// replicator into restart territory just by failing to answer the persistence query.
@@ -212,6 +219,8 @@ pub struct PostgresWalConnector {
     table_filter: TableFilter,
     /// Parsing mode that determines which parser(s) to use and how to handle conflicts
     parsing_config: ParsingConfig,
+    /// The collation that columns with the `default` collation use
+    database_collation: String,
     /// Group commit state: accumulated pending row actions plus the
     /// window-tracking fields that decide when to flush.
     group_commit: GroupCommitState,
@@ -238,7 +247,7 @@ pub(crate) struct ServerIdentity {
     /// base backup used to initialize the standby came from the same cluster.
     pub(crate) id: String,
     /// Current timeline ID. Also useful to check that the standby is consistent with the master.
-    pub(crate) timeline: i8,
+    pub(crate) timeline: u32,
     /// Current WAL flush location. Useful to get a known location in the write-ahead log where
     /// streaming can start.
     pub(crate) xlogpos: Lsn,
@@ -271,9 +280,10 @@ impl PostgresWalConnector {
     pub(crate) async fn connect<S: AsRef<str>>(
         mut pg_config: pgsql::Config,
         dbname: S,
+        catalog: Option<SqlIdentifier>,
         config: &UpstreamConfig,
         next_position: Option<Lsn>,
-        tls_connector: MakeTlsConnector,
+        tls_connector: MakeRustlsConnect,
         repl_slot_name: &str,
         enable_statement_logging: bool,
         full_resnapshot: bool,
@@ -298,6 +308,7 @@ impl PostgresWalConnector {
             ReadySetError::ReplicationFailed(format!("Failed to connect: {e}"))
         })?;
         let connection_handle = tokio::spawn(connection);
+        let database_collation = super::database_collation(&client).await?;
         let status_update_interval = Duration::from_secs(config.status_update_interval_secs as u64);
 
         let mut connector = PostgresWalConnector {
@@ -314,17 +325,21 @@ impl PostgresWalConnector {
             time_last_position_reported: Instant::now()
                 - status_update_interval
                 - Duration::from_secs(1),
+            time_last_log_position: None,
+            log_position_owed: false,
             // We'll never start replicating in the middle of a transaction, since Postgres's
             // logical replication protocol only streams whole transactions to us at a time. This
             // means we know that when we first initiate a replication connection to the upstream
             // database, we'll always start replicating outside of a transaction
             in_transaction: false,
             controller,
+            catalog,
             last_successful_min_persisted_lsn: None,
             status_update_interval,
             had_table_error: false,
             table_filter,
             parsing_config: parsing_preset.into_config().rate_limit_logging(false),
+            database_collation,
             group_commit: GroupCommitState::new(
                 config.replication_batch_size,
                 config.group_commit_max_trx,
@@ -434,7 +449,7 @@ impl PostgresWalConnector {
     }
 
     /// Thin wrapper around [`GroupCommitState::accumulate_row`] that
-    /// assembles the `Relation` from the WAL event's schema/table fields
+    /// assembles the `Relation` in `self.catalog` from the WAL event's schema/table fields
     /// and pairs each operation with `event_pos` (the position of the
     /// WAL event that produced these operations).
     fn accumulate_row(
@@ -444,21 +459,33 @@ impl PostgresWalConnector {
         ops: impl IntoIterator<Item = TableOperation>,
         event_pos: ReplicationOffset,
     ) -> bool {
-        let relation = Relation {
-            schema: Some(schema),
-            name: table,
-        };
+        let relation = Relation::new(Some(schema), table).with_catalog(self.catalog.clone());
         self.group_commit
             .accumulate_row(relation, ops.into_iter().map(|op| (op, event_pos.clone())))
     }
 
-    /// Drain pending row actions and append a
-    /// [`ReplicationAction::LogPosition`] marker so the caller can
-    /// persist the replication offset alongside the flushed rows.
-    fn flush_pending_actions_with_log_position(&mut self) -> Vec<ReplicationAction> {
+    /// Drain pending row actions. A [`ReplicationAction::LogPosition`] goes with them, for the
+    /// caller to persist the replication offset, when `force_log_position` is set and otherwise
+    /// once per status update interval, which is as often as a restart or the upstream's WAL
+    /// retention needs it.
+    fn flush_pending_actions(&mut self, force_log_position: bool) -> Vec<ReplicationAction> {
         let mut actions = self.group_commit.flush();
-        actions.push(ReplicationAction::LogPosition);
+        let due = self
+            .time_last_log_position
+            .is_none_or(|at| at.elapsed() > self.status_update_interval);
+        if force_log_position || due {
+            actions.push(ReplicationAction::LogPosition);
+            self.time_last_log_position = Some(Instant::now());
+            self.log_position_owed = false;
+        } else {
+            self.log_position_owed = true;
+        }
         actions
+    }
+
+    /// Whether the transaction that just committed carried a write marker.
+    fn committed_write_marker(&self) -> bool {
+        (self.reader.as_ref()).is_some_and(WalReader::has_committed_marker)
     }
 
     /// Requests the server to identify itself. Server replies with a result set of a single row,
@@ -475,7 +502,7 @@ impl PostgresWalConnector {
         let [id, timeline_str, xlogpos_str, dbname] =
             self.one_row_query::<4>("IDENTIFY_SYSTEM").await?;
 
-        let timeline: i8 = timeline_str.parse().map_err(|_| {
+        let timeline: u32 = timeline_str.parse().map_err(|_| {
             ReadySetError::ReplicationFailed("Unable to parse identify system".into())
         })?;
         let xlogpos = xlogpos_str.parse()?;
@@ -661,7 +688,9 @@ impl PostgresWalConnector {
         // not a reason to tear down the replicator; if we have a cached value from a
         // prior successful fetch, re-ack it so Postgres doesn't grow WAL retention any
         // more than it already would, and otherwise skip this status update entirely.
-        let rpc_result = fetch_min_persisted_replication_offset(&mut self.controller).await;
+        let rpc_result =
+            fetch_min_persisted_replication_offset(&mut self.controller, self.catalog.clone())
+                .await;
         let (lsn_to_ack, new_cache) =
             select_ack_lsn(rpc_result, cur_pos, self.last_successful_min_persisted_lsn)?;
         self.last_successful_min_persisted_lsn = new_cache;
@@ -745,7 +774,7 @@ impl PostgresWalConnector {
     }
 }
 
-/// Wraps the controller-level `min_persisted_replication_offset` RPC with
+/// Wraps the controller-level `min_persisted_replication_offset` RPC for `catalog` with
 /// an explicit timeout so a hung call can't block the replicator.
 ///
 /// Also hosts the [`failpoints::POSTGRES_MIN_PERSISTED_RPC`] failpoint so
@@ -753,11 +782,12 @@ impl PostgresWalConnector {
 /// needing an actual controller failure.
 async fn fetch_min_persisted_replication_offset(
     controller: &mut ReadySetHandle,
+    catalog: Option<SqlIdentifier>,
 ) -> ReadySetResult<PersistencePoint> {
     set_failpoint_return_err!(failpoints::POSTGRES_MIN_PERSISTED_RPC);
     match tokio::time::timeout(
         MIN_PERSISTED_RPC_TIMEOUT,
-        controller.min_persisted_replication_offset(),
+        controller.min_persisted_replication_offset(catalog),
     )
     .await
     {
@@ -849,8 +879,21 @@ pub async fn drop_replication_slot(client: &mut pgsql::Client, name: &str) -> Re
     }
 }
 
+/// Return whether a Readyset replication slot exists in the current database.
+pub async fn readyset_replication_slot_exists(client: &pgsql::Client) -> ReadySetResult<bool> {
+    let messages = client
+        .simple_query(&format!(
+            "SELECT 1 FROM pg_replication_slots \
+             WHERE database = current_database() AND slot_name LIKE '{REPLICATION_SLOT}%'"
+        ))
+        .await?;
+    Ok(messages
+        .iter()
+        .any(|m| matches!(m, SimpleQueryMessage::Row(_))))
+}
+
 pub async fn drop_publication(client: &mut pgsql::Client, name: &str) -> ReadySetResult<()> {
-    info!(slot = name, "Dropping publication if exists");
+    info!(publication = name, "Dropping publication if exists");
     client
         .simple_query(&format!("DROP PUBLICATION IF EXISTS {name}"))
         .await
@@ -891,6 +934,13 @@ fn should_deadline_flush(
     deadline_expired && pending_row_count > 0 && !in_transaction
 }
 
+/// How long to wait for the next event while nothing is pending: the status update interval, so
+/// that an idle stream reports the log position it owes, kept between one second and 30. The
+/// lower bound lets a stream idle under an interval of zero.
+fn idle_read_timeout(status_update_interval: Duration) -> Duration {
+    status_update_interval.clamp(Duration::from_secs(1), Duration::from_secs(30))
+}
+
 #[async_trait]
 impl Connector for PostgresWalConnector {
     /// Process WAL events and batch them into actions.
@@ -928,7 +978,7 @@ impl Connector for PostgresWalConnector {
                         self.group_commit.pending_row_count,
                         self.in_transaction,
                     ) {
-                        let actions = self.flush_pending_actions_with_log_position();
+                        let actions = self.flush_pending_actions(false);
                         return Ok((actions, cur_pos.into()));
                     }
                     // While a later transaction is open we defer the flush, so
@@ -941,7 +991,7 @@ impl Connector for PostgresWalConnector {
                         remaining
                     }
                 }
-                None => Duration::from_secs(30),
+                None => idle_read_timeout(self.status_update_interval),
             };
 
             // Send a status update to the upstream database if the interval
@@ -965,7 +1015,7 @@ impl Connector for PostgresWalConnector {
             }
 
             // Get the next buffered event, or read a new one with timeout.
-            let event = match self.peek.take() {
+            let mut event = match self.peek.take() {
                 Some(buffered) => {
                     // If the peek was stashed from a flush-pending-first
                     // branch (DDL or Truncate that arrived after BEGIN had
@@ -987,7 +1037,16 @@ impl Connector for PostgresWalConnector {
                             self.group_commit.pending_row_count,
                             self.in_transaction,
                         ) {
-                            let actions = self.flush_pending_actions_with_log_position();
+                            let actions = self.flush_pending_actions(false);
+                            return Ok((actions, cur_pos.into()));
+                        }
+                        // The stream went idle after a flush that carried no log position.
+                        // Report it now, so that idle tables do not stay behind.
+                        if self.log_position_owed
+                            && !self.in_transaction
+                            && self.group_commit.pending_row_count == 0
+                        {
+                            let actions = self.flush_pending_actions(true);
                             return Ok((actions, cur_pos.into()));
                         }
                         continue;
@@ -1011,7 +1070,7 @@ impl Connector for PostgresWalConnector {
             if event.is_err() && self.group_commit.pending_row_count > 0 {
                 self.peek = Some(event);
                 self.peek_cur_pos = Some(cur_pos);
-                let actions = self.flush_pending_actions_with_log_position();
+                let actions = self.flush_pending_actions(true);
                 return Ok((actions, cur_pos.into()));
             }
 
@@ -1020,7 +1079,9 @@ impl Connector for PostgresWalConnector {
                 info!(target: "replicator_statement", "{:?}", event);
             }
 
-            if let Err(ReadySetError::TableError { .. }) = event {
+            // The WAL reader builds the failing table's relation without a catalog.
+            if let Err(ReadySetError::TableError { table, .. }) = &mut event {
+                table.catalog = self.catalog.clone();
                 self.had_table_error = true;
             }
 
@@ -1050,10 +1111,25 @@ impl Connector for PostgresWalConnector {
                     return Ok((
                         vec![ReplicationAction::DdlChange {
                             schema: ddl_event.schema().to_string(),
-                            changes: vec![ddl_event.try_into_change(self.parsing_config)?],
+                            changes: vec![ddl_event.try_into_change(
+                                self.parsing_config,
+                                &self.database_collation,
+                                self.catalog.clone(),
+                            )?],
                         }],
                         cur_pos.with_lsn(lsn).into(),
                     ));
+                }
+
+                WalEvent::WriteMarker { lsn } => {
+                    // A marker vouches for every commit before it, so pending rows go out
+                    // first; the marker is stashed in peek and surfaced on the next call.
+                    if self.group_commit.pending_row_count > 0 {
+                        self.peek = Some(Ok(WalEvent::WriteMarker { lsn }));
+                        let actions = self.flush_pending_actions(false);
+                        return Ok((actions, cur_pos.into()));
+                    }
+                    return Ok((vec![ReplicationAction::WriteMarker { lsn }], cur_pos.into()));
                 }
 
                 WalEvent::WantsKeepaliveResponse { end } => {
@@ -1109,7 +1185,8 @@ impl Connector for PostgresWalConnector {
                     // During catchup (until is Some), flush on every commit
                     // to stop precisely at the target position.
                     if until.is_some() || self.group_commit.should_flush() {
-                        let actions = self.flush_pending_actions_with_log_position();
+                        let last = matches!(until, Some(until) if &ReplicationOffset::from(cur_pos) >= until);
+                        let actions = self.flush_pending_actions(last);
                         return Ok((actions, cur_pos.into()));
                     }
 
@@ -1120,8 +1197,16 @@ impl Connector for PostgresWalConnector {
                         "group commit: coalescing COMMIT"
                     );
                     if self.group_commit.pending_row_count == 0 {
-                        // Empty transaction — just report position.
-                        return Ok((vec![ReplicationAction::LogPosition], cur_pos.into()));
+                        // An empty transaction just reports its position. That of a write
+                        // marker reports it as often as a transaction with rows does.
+                        let actions = if self.committed_write_marker() {
+                            self.flush_pending_actions(false)
+                        } else {
+                            vec![ReplicationAction::LogPosition]
+                        };
+                        if !actions.is_empty() {
+                            return Ok((actions, cur_pos.into()));
+                        }
                     }
                 }
 
@@ -1156,10 +1241,8 @@ impl Connector for PostgresWalConnector {
                         self.peek = Some(Ok(WalEvent::Truncate { tables, lsn }));
                     }
 
-                    let table = Relation {
-                        schema: Some(schema.into()),
-                        name: name.into(),
-                    };
+                    let table = Relation::new(Some(schema.into()), name.into())
+                        .with_catalog(self.catalog.clone());
                     cur_pos = cur_pos.with_lsn(lsn);
                     let event_pos: ReplicationOffset = cur_pos.into();
                     return Ok((
@@ -1293,6 +1376,15 @@ mod tests {
         Lsn::from(n)
     }
 
+    #[test]
+    fn idle_read_timeout_follows_the_status_update_interval() {
+        let secs = Duration::from_secs;
+        assert_eq!(idle_read_timeout(secs(10)), secs(10));
+        assert_eq!(idle_read_timeout(secs(60)), secs(30));
+        // An interval of zero still has an idle stream wait.
+        assert_eq!(idle_read_timeout(Duration::ZERO), secs(1));
+    }
+
     fn offset_at(commit: i64, lsn: i64) -> ReplicationOffset {
         PostgresPosition {
             commit_lsn: CommitLsn::from(commit),
@@ -1360,10 +1452,7 @@ mod tests {
     }
 
     fn relation(name: &str) -> Relation {
-        Relation {
-            schema: Some("public".into()),
-            name: SqlIdentifier::from(name),
-        }
+        Relation::new(Some("public".into()), SqlIdentifier::from(name))
     }
 
     /// A plain `TableOperation::Insert` of a single integer paired with

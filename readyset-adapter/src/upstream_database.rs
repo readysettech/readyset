@@ -12,8 +12,12 @@ use readyset_data::encoding::Encoding;
 use readyset_data::upstream_system_props::UpstreamCollation;
 use readyset_errors::ReadySetError;
 use readyset_shallow::{CacheInsertGuard, ContentHash, Warning};
-use readyset_sql::ast::{Literal, Relation, SqlIdentifier};
+use readyset_sql::ast::{
+    CommitStatement, Literal, Relation, RollbackStatement, SetStatement, SqlIdentifier,
+};
 use readyset_util::SizeOf;
+use replication_offset::WritePosition;
+use replication_offset::postgres::Lsn;
 
 use crate::shallow_key::ShallowKey;
 
@@ -82,6 +86,18 @@ pub trait IsFatalError {
 pub enum AclProbeOutcome {
     Authorized,
     Denied,
+}
+
+/// Where a write that just committed is in the upstream's change log
+/// ([`UpstreamDatabase::committed_write`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CommittedWrite {
+    /// The connection cannot tell; a write marker emitted after the commit follows it.
+    FollowWithMarker,
+    /// At this position.
+    At(WritePosition),
+    /// Nowhere the replicator applies, as for a statement that committed no write.
+    NotTracked,
 }
 
 /// Order-insensitive hash of engine-reported privilege rows, used as a grant
@@ -160,9 +176,11 @@ pub trait UpstreamDatabase: Sized + Send {
 
     /// Create a new connection to this upstream database
     ///
+    /// Connect to `database` when it is set, and otherwise to the database in the upstream URL.
     /// Connect will return an error if the upstream database is running an unsupported version.
     async fn connect(
         upstream_config: UpstreamConfig,
+        database: Option<&str>,
         username: Option<String>,
         password: Option<String>,
         interactive: bool,
@@ -307,10 +325,53 @@ pub trait UpstreamDatabase: Sized + Send {
     ) -> Result<Self::QueryResult<'a>, Self::Error>;
 
     /// Handle committing a transaction to the upstream database.
-    async fn commit<'a>(&'a mut self) -> Result<Self::QueryResult<'a>, Self::Error>;
+    async fn commit<'a>(
+        &'a mut self,
+        stmt: &CommitStatement,
+    ) -> Result<Self::QueryResult<'a>, Self::Error>;
 
     /// Handle rolling back the ongoing transaction for this connection to the upstream db.
-    async fn rollback<'a>(&'a mut self) -> Result<Self::QueryResult<'a>, Self::Error>;
+    async fn rollback<'a>(
+        &'a mut self,
+        stmt: &RollbackStatement,
+    ) -> Result<Self::QueryResult<'a>, Self::Error>;
+
+    /// Return whether `result`, the result of a COMMIT, shows that the upstream rolled the
+    /// transaction back instead. The default implementation returns false, for upstreams that
+    /// never do that.
+    fn commit_rolled_back(_result: &Self::QueryResult<'_>) -> bool {
+        false
+    }
+
+    /// Mark the current end of the upstream's change log, so that a replicator reaching the
+    /// marker has seen every commit that finished before this call. Return the marker's
+    /// position, or `None` on an upstream without such markers, as the default implementation
+    /// does.
+    async fn emit_write_marker(&mut self) -> Result<Option<Lsn>, Self::Error> {
+        Ok(None)
+    }
+
+    /// Return where the write that a statement committed is in the upstream's change log, given
+    /// the statement's `result` when the upstream ran it. The default implementation returns
+    /// [`CommittedWrite::FollowWithMarker`], for upstreams that locate writes with markers.
+    fn committed_write(_result: Option<&Self::QueryResult<'_>>) -> CommittedWrite {
+        CommittedWrite::FollowWithMarker
+    }
+
+    /// Have the upstream report where each write the session commits lands, for
+    /// [`Self::committed_write`], on an upstream that reports it only when asked. Called before
+    /// each statement of a session that holds its writes. The default implementation does nothing.
+    async fn track_committed_writes(&mut self) {}
+
+    /// Return `SET` statements that give each setting in `names` the value it has on this
+    /// connection. The default implementation returns none, for upstreams whose `SET` is not
+    /// transactional.
+    async fn current_settings<I>(&mut self, _names: I) -> Result<Vec<SetStatement>, Self::Error>
+    where
+        I: IntoIterator<Item = String> + Send,
+    {
+        Ok(Vec::new())
+    }
 
     /// Query the upstream database for the currently configured schema search path.
     ///

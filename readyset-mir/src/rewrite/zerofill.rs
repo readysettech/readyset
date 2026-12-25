@@ -3,7 +3,6 @@
 //! In text results from MySQL, a `ZEROFILL` value is padded with zeros to the display width.
 
 use std::collections::HashSet;
-use std::convert::Infallible;
 use std::fmt;
 
 use dataflow::ops::union::DuplicateMode;
@@ -82,7 +81,7 @@ struct Operands<'a> {
 }
 
 impl<'a> Visitor<'a> for Operands<'a> {
-    type Error = Infallible;
+    type Error = !;
 
     fn visit_expr(&mut self, expr: &'a Expr) -> Result<(), Self::Error> {
         if let Expr::Column(column) = expr {
@@ -109,12 +108,12 @@ fn uses(inner: &MirNodeInner) -> Vec<(Column, Use<'_>)> {
     let mut uses = vec![];
     match inner {
         MirNodeInner::Filter { conditions } => {
-            let Ok(()) = operands.visit_expr(conditions);
+            operands.visit_expr(conditions);
         }
         MirNodeInner::Project { emit } => {
             for expr in emit {
                 if let ProjectExpr::Expr { expr, .. } = expr {
-                    let Ok(()) = operands.visit_expr(expr);
+                    operands.visit_expr(expr);
                 }
             }
         }
@@ -125,7 +124,7 @@ fn uses(inner: &MirNodeInner) -> Vec<(Column, Use<'_>)> {
             left_local_preds, ..
         } => {
             for predicate in left_local_preds {
-                let Ok(()) = operands.visit_expr(predicate);
+                operands.visit_expr(predicate);
             }
         }
         MirNodeInner::Aggregation { on, .. }

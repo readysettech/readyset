@@ -1,0 +1,88 @@
+# A reader key holding the join column and a column only the right side has replays to that side
+# alone. Read while neither table holds a row for it, the key is filled empty and the left side
+# keeps its hole at the join value; the rows written afterwards, in either order, must reach it.
+
+statement ok
+create table ka1 (x int, y int)
+
+statement ok
+create table kb1 (x int, y int)
+
+query II rowsort
+select ka1.y, kb1.y from ka1 join kb1 on kb1.x = ka1.x where kb1.y = ? and ka1.x = ?
+? = 500
+? = 5
+----
+
+query II rowsort
+select count(*), kb1.y from ka1 join kb1 on kb1.x = ka1.x where kb1.y = ? and ka1.x = ? group by kb1.y
+? = 500
+? = 5
+----
+
+statement ok
+insert into ka1 (x, y) values (5, 50), (5, 51)
+
+statement ok
+insert into kb1 (x, y) values (5, 500)
+
+query II rowsort
+select ka1.y, kb1.y from ka1 join kb1 on kb1.x = ka1.x where kb1.y = ? and ka1.x = ?
+? = 500
+? = 5
+----
+50
+500
+51
+500
+
+query II rowsort
+select count(*), kb1.y from ka1 join kb1 on kb1.x = ka1.x where kb1.y = ? and ka1.x = ? group by kb1.y
+? = 500
+? = 5
+----
+2
+500
+
+
+statement ok
+create table ka2 (x int, y int)
+
+statement ok
+create table kb2 (x int, y int)
+
+query II rowsort
+select ka2.y, kb2.y from ka2 join kb2 on kb2.x = ka2.x where kb2.y = ? and ka2.x = ?
+? = 500
+? = 5
+----
+
+query II rowsort
+select count(*), kb2.y from ka2 join kb2 on kb2.x = ka2.x where kb2.y = ? and ka2.x = ? group by kb2.y
+? = 500
+? = 5
+----
+
+statement ok
+insert into kb2 (x, y) values (5, 500)
+
+statement ok
+insert into ka2 (x, y) values (5, 50), (5, 51)
+
+query II rowsort
+select ka2.y, kb2.y from ka2 join kb2 on kb2.x = ka2.x where kb2.y = ? and ka2.x = ?
+? = 500
+? = 5
+----
+50
+500
+51
+500
+
+query II rowsort
+select count(*), kb2.y from ka2 join kb2 on kb2.x = ka2.x where kb2.y = ? and ka2.x = ? group by kb2.y
+? = 500
+? = 5
+----
+2
+500

@@ -454,12 +454,38 @@ impl From<TinyText> for DfValue {
     }
 }
 
+/// Reads a uuid the way Postgres does: 32 hex digits, optionally in braces, with one hyphen
+/// allowed after any group of four digits but the last.
+pub fn parse_uuid(text: &str) -> Option<uuid::Uuid> {
+    let mut rest = match text.strip_prefix('{') {
+        Some(braced) => braced.strip_suffix('}')?,
+        None => text,
+    }
+    .as_bytes();
+    let digit = |c: u8| char::from(c).to_digit(16);
+    let mut bytes = [0; 16];
+    for (i, byte) in bytes.iter_mut().enumerate() {
+        let [high, low, tail @ ..] = rest else {
+            return None;
+        };
+        *byte = (digit(*high)? * 16 + digit(*low)?) as u8;
+        rest = tail;
+        if i % 2 == 1 && i < 15 {
+            rest = rest.strip_prefix(b"-").unwrap_or(rest);
+        }
+    }
+    rest.is_empty().then(|| uuid::Uuid::from_bytes(bytes))
+}
+
 /// This trait implements text to DfValue coercion for any DfValue
 /// that can be converted to an str. Currently this is just Text and TinyText, but should also be
 /// implemented for ByteArray in the future.
 pub(crate) trait TextCoerce: Sized + Clone + Into<DfValue> {
     /// Get the inner str from the DfValue
     fn try_str(&self) -> ReadySetResult<&str>;
+
+    /// The collation of the text
+    fn collation(&self) -> Collation;
 
     /// Print the DfValue name for error reporting
     fn type_name() -> String;
@@ -530,6 +556,26 @@ pub(crate) trait TextCoerce: Sized + Clone + Into<DfValue> {
         }
     }
 
+    /// Parses text as a date or timestamp. Only Postgres has `infinity` and `-infinity`, so MySQL
+    /// rejects them as it does any other text that isn't a date.
+    fn parse_timestamp(
+        str: &str,
+        ty: &DfType,
+        dialect: Option<Dialect>,
+    ) -> ReadySetResult<crate::TimestampTz> {
+        let ts = str
+            .trim()
+            .parse::<crate::TimestampTz>()
+            .map_err(|e| Self::coerce_err(ty, e))?;
+        if ts.is_infinite() && dialect.map(|d| d.engine()) == Some(SqlEngine::MySQL) {
+            return Err(Self::coerce_err(
+                ty,
+                "MySQL has no infinite dates or timestamps",
+            ));
+        }
+        Ok(ts)
+    }
+
     fn check_mediumint_bounds(v: DfValue, ty: &DfType) -> ReadySetResult<DfValue> {
         match v {
             DfValue::Int(i) => {
@@ -554,10 +600,28 @@ pub(crate) trait TextCoerce: Sized + Clone + Into<DfValue> {
     fn coerce_to(
         &self,
         to_ty: &DfType,
-        _from_ty: &DfType,
+        from_ty: &DfType,
         dialect: Option<Dialect>,
     ) -> ReadySetResult<DfValue> {
-        let str = self.try_str()?;
+        let mut str = self.try_str()?;
+        // A char's trailing blanks are padding, which a conversion to a variable-length string
+        // drops. A value with nothing to drop keeps its storage when the target already fits it.
+        if from_ty.is_char() && matches!(to_ty, DfType::Text(_) | DfType::VarChar(..)) {
+            let trimmed = str.trim_end_matches(' ');
+            if trimmed.len() == str.len() {
+                let fits = match *to_ty {
+                    DfType::Text(c) => self.collation() == c,
+                    DfType::VarChar(l, c) => {
+                        self.collation() == c && l as usize >= str.chars().count()
+                    }
+                    _ => false,
+                };
+                if fits {
+                    return Ok(self.clone().into());
+                }
+            }
+            str = trimmed;
+        }
 
         match *to_ty {
             DfType::Unknown => Ok(DfValue::from(str)),
@@ -573,13 +637,11 @@ pub(crate) trait TextCoerce: Sized + Clone + Into<DfValue> {
                 _ => Ok(DfValue::from(!str.is_empty())),
             },
 
-            DfType::Text(collation) => {
-                Ok(DfValue::from_str_and_collation(self.try_str()?, collation))
-            }
+            DfType::Text(collation) => Ok(DfValue::from_str_and_collation(str, collation)),
 
             DfType::VarChar(l, collation) if l as usize >= str.chars().count() => {
                 // VarChar, but length is sufficient to store current string
-                Ok(DfValue::from_str_and_collation(self.try_str()?, collation))
+                Ok(DfValue::from_str_and_collation(str, collation))
             }
 
             DfType::Char(l, collation) if l as usize == str.chars().count() => {
@@ -637,26 +699,22 @@ pub(crate) trait TextCoerce: Sized + Clone + Into<DfValue> {
                 ))
             }
 
-            DfType::Date => str
-                .trim()
-                .parse::<crate::TimestampTz>()
-                .map_err(|e| Self::coerce_err(to_ty, e))
-                .map(|tmz| {
-                    // Make TimestampTz object with date only internals
-                    DfValue::TimestampTz(crate::TimestampTz::from(tmz.to_chrono().date_naive()))
-                }),
+            // The date keeps the calendar day as written and drops any offset, matching Postgres.
+            DfType::Date => Self::parse_timestamp(str, to_ty, dialect).and_then(|ts| {
+                if ts.is_zero() || ts.is_infinite() {
+                    ts.coerce_to(to_ty)
+                } else {
+                    Ok(DfValue::TimestampTz(ts.to_chrono()?.date_naive().into()))
+                }
+            }),
 
-            DfType::Timestamp { .. } | DfType::DateTime { .. } => str
-                .trim()
-                .parse::<crate::TimestampTz>()
-                .map_err(|e| Self::coerce_err(to_ty, e))
-                .and_then(|ts| ts.coerce_to(to_ty)),
+            DfType::Timestamp { .. } | DfType::DateTime { .. } => {
+                Self::parse_timestamp(str, to_ty, dialect).and_then(|ts| ts.coerce_to(to_ty))
+            }
 
-            DfType::TimestampTz { .. } => str
-                .trim()
-                .parse::<crate::TimestampTz>()
-                .map_err(|e| Self::coerce_err(to_ty, e))
-                .map(DfValue::TimestampTz),
+            DfType::TimestampTz { .. } => {
+                Self::parse_timestamp(str, to_ty, dialect).map(DfValue::TimestampTz)
+            }
 
             DfType::TinyInt => Self::parse_int::<i8>(str, to_ty),
             DfType::UnsignedTinyInt => Self::parse_int::<u8>(str, to_ty),
@@ -725,15 +783,10 @@ pub(crate) trait TextCoerce: Sized + Clone + Into<DfValue> {
             }
 
             DfType::Uuid => {
-                // Since UUIDs can be represented in many ways, if we want to store them as a
-                // string, we have to at least normalize to the same representation.
-                // I.e. we want to make sure that
-                //'123e4567-e89b-12d3-a456-426614174000',
-                //'123E4567-E89b-12D3-A456-426614174000',
-                // and '123e4567e89b12d3a456426614174000' are equal.
-                let uuid = str
-                    .parse::<uuid::Uuid>()
-                    .map_err(|e| Self::coerce_err(to_ty, e))?
+                // Store the uuid the way Postgres writes it, lowercase with hyphens, so that two
+                // spellings of the same uuid compare equal.
+                let uuid = parse_uuid(str)
+                    .ok_or_else(|| Self::coerce_err(to_ty, "invalid input syntax for type uuid"))?
                     .to_string();
 
                 if uuid.as_str() == str {
@@ -789,6 +842,10 @@ impl TextCoerce for TinyText {
         Ok(self.as_str())
     }
 
+    fn collation(&self) -> Collation {
+        TinyText::collation(self)
+    }
+
     fn type_name() -> String {
         "TinyText".into()
     }
@@ -797,6 +854,10 @@ impl TextCoerce for TinyText {
 impl TextCoerce for Text {
     fn try_str(&self) -> ReadySetResult<&str> {
         Ok(self.as_str())
+    }
+
+    fn collation(&self) -> Collation {
+        Text::collation(self)
     }
 
     fn type_name() -> String {
@@ -819,6 +880,38 @@ mod tests {
 
     fn coerce_bool(text: &str, dialect: Dialect) -> ReadySetResult<DfValue> {
         DfValue::from(text).coerce_to_with_dialect(&DfType::Bool, &DfType::Unknown, dialect)
+    }
+
+    /// Postgres parses `infinity` as a date or timestamp; MySQL has no such value.
+    #[test]
+    fn text_infinity_to_date_and_timestamp() {
+        let date_types = [
+            DfType::Date,
+            DfType::Timestamp {
+                subsecond_digits: 6,
+            },
+            DfType::DateTime {
+                subsecond_digits: 6,
+            },
+            DfType::TimestampTz {
+                subsecond_digits: 6,
+            },
+        ];
+        for ty in &date_types {
+            for text in ["infinity", "-infinity"] {
+                let pg = DfValue::from(text)
+                    .coerce_to_with_dialect(ty, &DfType::Unknown, Dialect::DEFAULT_POSTGRESQL)
+                    .unwrap();
+                let DfValue::TimestampTz(ts) = pg else {
+                    panic!("{ty:?}: unexpected {pg:?}");
+                };
+                assert!(ts.is_infinite(), "{ty:?}");
+
+                DfValue::from(text)
+                    .coerce_to_with_dialect(ty, &DfType::Unknown, Dialect::DEFAULT_MYSQL)
+                    .unwrap_err();
+            }
+        }
     }
 
     /// Verified against PostgreSQL 15.
@@ -1015,6 +1108,48 @@ mod tests {
     }
 
     #[test]
+    fn char_to_variable_length_text_drops_padding() {
+        let char3 = DfType::Char(3, Collation::Utf8);
+        let padded = DfValue::from("ch ");
+        assert_eq!(
+            padded.coerce_to(&DfType::DEFAULT_TEXT, &char3).unwrap(),
+            DfValue::from("ch")
+        );
+        assert_eq!(
+            padded
+                .coerce_to(&DfType::VarChar(10, Collation::Utf8), &char3)
+                .unwrap(),
+            DfValue::from("ch")
+        );
+        // Blanks a text value holds are data, and a char keeps its padding.
+        assert_eq!(
+            padded
+                .coerce_to(&DfType::DEFAULT_TEXT, &DfType::DEFAULT_TEXT)
+                .unwrap(),
+            DfValue::from("ch ")
+        );
+        assert_eq!(
+            padded.coerce_to(&char3, &char3).unwrap(),
+            DfValue::from("ch ")
+        );
+    }
+
+    #[test]
+    fn char_without_padding_keeps_its_text_storage() {
+        let char20 = DfType::Char(20, Collation::Utf8);
+        let value = DfValue::from("a string over fourteen bytes");
+        let DfValue::Text(before) = &value else {
+            panic!("expected a heap-backed text value");
+        };
+        for to_ty in [DfType::DEFAULT_TEXT, DfType::VarChar(40, Collation::Utf8)] {
+            let DfValue::Text(after) = value.coerce_to(&to_ty, &char20).unwrap() else {
+                panic!("expected a heap-backed text value");
+            };
+            assert!(std::ptr::eq(before.as_bytes(), after.as_bytes()));
+        }
+    }
+
+    #[test]
     fn text_coercion() {
         // TEXT to TEXT coercions
         let text = DfValue::from("abcdefgh");
@@ -1114,19 +1249,45 @@ mod tests {
                 .unwrap(),
             DfValue::from("a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11"),
         );
-        /* TODO: fix the following UUID conversions one day
-        assert_eq!(
-            DfValue::from("a0ee-bc99-9c0b-4ef8-bb6d-6bb9-bd38-0a11")
-                .coerce_to(&DfType::Uuid, &DfType::Unknown)
-                .unwrap(),
-            DfValue::from("a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11"),
-        );
-        assert_eq!(
-            DfValue::from("{a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11}")
-                .coerce_to(&DfType::Uuid, &DfType::Unknown)
-                .unwrap(),
-            DfValue::from("a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11"),
-        );*/
+        // Spellings Postgres reads as a uuid, then spellings it rejects.
+        for s in [
+            "a0ee-bc99-9c0b-4ef8-bb6d-6bb9-bd38-0a11",
+            "a0eebc99-9c0b4ef8-bb6d6bb9-bd380a11",
+            "a0eebc999c0b-4ef8bb6d6bb9bd380a11",
+            "{a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11}",
+            "{a0eebc999c0b4ef8bb6d6bb9bd380a11}",
+            "{a0ee-bc99-9c0b-4ef8-bb6d-6bb9-bd38-0a11}",
+            "A0eEbC99-9C0b-4eF8-Bb6D-6Bb9bD380a11",
+        ] {
+            assert_eq!(
+                DfValue::from(s)
+                    .coerce_to(&DfType::Uuid, &DfType::Unknown)
+                    .unwrap(),
+                DfValue::from("a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11"),
+                "{s}"
+            );
+        }
+        for s in [
+            "urn:uuid:a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11",
+            " a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11",
+            "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11 ",
+            "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a1",
+            "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a111",
+            "{a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11",
+            "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11}",
+            "{{a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11}}",
+            "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11-",
+            "-a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11",
+            "a0eeb-c99-9c0b-4ef8-bb6d-6bb9bd380a11",
+            "a0eebc99--9c0b-4ef8-bb6d-6bb9bd380a11",
+            "a0eebc99_9c0b_4ef8_bb6d_6bb9bd380a11",
+            "g0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11",
+            "",
+            "{}",
+        ] {
+            let result = DfValue::from(s).coerce_to(&DfType::Uuid, &DfType::Unknown);
+            assert!(result.is_err(), "{s}: {result:?}");
+        }
 
         // TEXT to MAC
         assert_eq!(

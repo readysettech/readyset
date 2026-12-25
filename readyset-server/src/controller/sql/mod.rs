@@ -135,12 +135,13 @@ pub(crate) struct SqlIncorporator {
     /// Internally, we just represent custom types as named aliases for a [`DfType`].
     custom_types: HashMap<Relation, DfType>,
 
-    /// Map from postgresql `oid` for custom types to the names of those custom types.
+    /// Map from the catalog and postgresql `oid` of custom types to the names of those custom
+    /// types. An `oid` is unique only within its catalog.
     ///
     /// # Invariants
     ///
     /// All values in this map will also be keys in `self.custom_types`.
-    custom_types_by_oid: HashMap<u32, Relation>,
+    custom_types_by_oid: HashMap<(Option<SqlIdentifier>, u32), Relation>,
 
     pub(crate) config: Config,
 
@@ -205,6 +206,8 @@ impl SqlIncorporator {
     ///
     /// Can optionally provide a mutable reference to a list of names of non-existent tables which,
     /// if created, should invalidate the query
+    ///
+    /// Tables and custom types resolve in `catalog`.
     // TODO(aspen): This should really be happening as part of the `add_<whatever>` methods (it was,
     // before this was made pub(crate)) but since the recipe expression registry stores expressions
     // we need it happening earlier. We should move it back to its rightful place once we can get
@@ -212,6 +215,7 @@ impl SqlIncorporator {
     pub(crate) fn rewrite<S>(
         &self,
         mut stmt: S,
+        catalog: Option<&SqlIdentifier>,
         query_name: Option<&str>,
         search_path: &[SqlIdentifier],
         dialect: Dialect,
@@ -237,12 +241,14 @@ impl SqlIncorporator {
             custom_types: self
                 .custom_types
                 .keys()
+                .filter(|t| t.catalog.as_ref() == catalog)
                 .filter_map(|t| Some((t.schema.as_ref()?, &t.name)))
                 .fold(HashMap::new(), |mut acc, (schema, name)| {
                     acc.entry(schema).or_default().insert(name);
                     acc
                 }),
             search_path,
+            catalog,
             dialect,
             invalidating_tables,
             table_alias_rewrites,
@@ -268,6 +274,7 @@ impl SqlIncorporator {
         let ChangeList {
             changes,
             schema_search_path,
+            catalog,
             dialect,
         } = changelist;
 
@@ -277,7 +284,8 @@ impl SqlIncorporator {
                     statement: mut cts,
                     pg_meta,
                 } => {
-                    cts = self.rewrite(cts, None, &schema_search_path, dialect, None, None)?;
+                    cts =
+                        self.rewrite(cts, None, None, &schema_search_path, dialect, None, None)?;
 
                     if cts.if_not_exists
                         && matches!(
@@ -417,13 +425,14 @@ impl SqlIncorporator {
                         cc.trx_cache_policy,
                         cc.topk_buffer_multiplier,
                         &schema_search_path,
+                        catalog.clone(),
                         mig,
                     )?;
                 }
                 ref change @ Change::AlterTable(ref alter_table_body) => {
                     // for PG we don't replicate create index. Also Foreign key is not retrieved
                     // as part of SHOW CREATE TABLE so we don't need to modify the base schema
-                    if dialect == Dialect::DEFAULT_MYSQL {
+                    if dialect.engine() == SqlEngine::MySQL {
                         let mut table = alter_table_body.table.clone();
                         self.modify_base_schema(&mut table, &schema_search_path, change)?;
                     }
@@ -634,6 +643,7 @@ impl SqlIncorporator {
 
         let rewritten_definition = self.rewrite(
             definition.clone(),
+            name.catalog.as_ref(),
             Some(&name.name),
             &schema_search_path,
             self.dialect,
@@ -684,6 +694,9 @@ impl SqlIncorporator {
     ///
     /// If `name` is provided, will use that as the name for the query to add, otherwise a unique
     /// name will be generated from the query. In either case, returns the name of the added query.
+    ///
+    /// The query's relations resolve in `catalog`.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn add_query(
         &mut self,
         name: Option<Relation>,
@@ -691,6 +704,7 @@ impl SqlIncorporator {
         trx_cache_policy: TrxCachePolicy,
         topk_buffer_multiplier: Option<usize>,
         schema_search_path: &[SqlIdentifier],
+        catalog: Option<SqlIdentifier>,
         mig: &mut Migration<'_>,
     ) -> ReadySetResult<Relation> {
         let name = name.unwrap_or_else(|| format!("q_{}", self.num_queries).into());
@@ -706,7 +720,7 @@ impl SqlIncorporator {
                 unsupported!("TOPK_BUFFER_MULTIPLIER requires a query with LIMIT and no OFFSET");
             }
         }
-        let query_id = QueryId::from_select(&stmt, schema_search_path);
+        let query_id = QueryId::from_select(&stmt, schema_search_path, catalog.as_ref());
 
         // Make a copy of our current state, and first perform modifications on it.  If the cache
         // is successfully created, we update our own state with this working copy.  If instead we
@@ -724,6 +738,7 @@ impl SqlIncorporator {
             .and_then(|_| {
                 next.select_query_to_mir(
                     name.clone(),
+                    catalog.as_ref(),
                     &mut stmt,
                     schema_search_path,
                     Some(invalidating_tables.borrow_mut().deref_mut()),
@@ -741,6 +756,7 @@ impl SqlIncorporator {
                 invalidating_tables.borrow_mut().clear();
                 let rewritten_stmt = next.rewrite(
                     stmt.clone(),
+                    catalog.as_ref(),
                     Some(&name.name),
                     schema_search_path,
                     mig.dialect,
@@ -774,6 +790,7 @@ impl SqlIncorporator {
 
         let expression = RecipeExpr::Cache {
             name: name.clone(),
+            catalog,
             statement: stmt,
             trx_cache_policy,
             cache_type: Some(CacheType::Deep),
@@ -813,7 +830,8 @@ impl SqlIncorporator {
             ..
         } = ty
         {
-            self.custom_types_by_oid.insert(oid, name.clone());
+            self.custom_types_by_oid
+                .insert((name.catalog.clone(), oid), name.clone());
         }
         self.custom_types.insert(name, ty);
     }
@@ -829,12 +847,13 @@ impl SqlIncorporator {
         change: AlterTypeChange,
     ) -> ReadySetResult<(&DfType, Option<Relation>)> {
         let old_name = if !self.custom_types.contains_key(name) {
-            let Some(old_name) = self.custom_types_by_oid.remove(&oid) else {
+            let key = (name.catalog.clone(), oid);
+            let Some(old_name) = self.custom_types_by_oid.remove(&key) else {
                 return Err(invalid_query_err!(
                     "Could not find custom type with oid {oid}"
                 ));
             };
-            self.custom_types_by_oid.insert(oid, name.clone());
+            self.custom_types_by_oid.insert(key, name.clone());
             let ty = self
                 .custom_types
                 .remove(&old_name)
@@ -895,7 +914,16 @@ impl SqlIncorporator {
     }
 
     pub(crate) fn drop_custom_type(&mut self, name: &Relation) -> Option<DfType> {
-        self.custom_types.remove(name)
+        let ty = self.custom_types.remove(name)?;
+        if let DfType::Enum {
+            metadata: Some(PgEnumMetadata { oid, .. }),
+            ..
+        } = ty
+        {
+            self.custom_types_by_oid
+                .remove(&(name.catalog.clone(), oid));
+        }
+        Some(ty)
     }
 
     pub(crate) fn get_custom_type(&self, name: &Relation) -> Option<&DfType> {
@@ -913,6 +941,24 @@ impl SqlIncorporator {
                     .map(|relation| &relation.name),
             )
             .filter(|name| name.schema.as_ref() == Some(schema))
+            .cloned()
+            .collect()
+    }
+
+    /// Return the caches, views, tables, non-replicated relations and custom types recorded in
+    /// `catalog`, with dependents before the relations they depend on.
+    fn relations_in_catalog(&self, catalog: &SqlIdentifier) -> Vec<Relation> {
+        let non_replicated = self.non_replicated_relations().iter();
+        let relations = self
+            .views
+            .keys()
+            .chain(self.registry.table_names())
+            .chain(non_replicated.map(|relation| &relation.name))
+            .chain(self.custom_types.keys())
+            .filter(|name| name.catalog.as_ref() == Some(catalog));
+        self.registry
+            .cache_names_in_catalog(catalog)
+            .chain(relations)
             .cloned()
             .collect()
     }
@@ -1273,6 +1319,7 @@ impl SqlIncorporator {
             let mut tables = invalidating_tables.is_some().then(Vec::new);
             subqueries.push(self.select_query_to_mir(
                 query_name.clone(),
+                query_name.catalog.as_ref(),
                 stmt,
                 search_path,
                 tables.as_mut(),
@@ -1320,10 +1367,13 @@ impl SqlIncorporator {
 
     /// Add a new SelectStatement to the given migration, returning the index of the leaf MIR node
     /// that was added
+    ///
+    /// The statement's relations resolve in `catalog`.
     #[allow(clippy::too_many_arguments)]
     fn select_query_to_mir(
         &mut self,
         query_name: Relation,
+        catalog: Option<&SqlIdentifier>,
         stmt: &mut SelectStatement,
         search_path: &[SqlIdentifier],
         mut invalidating_tables: Option<&mut Vec<Relation>>,
@@ -1346,6 +1396,7 @@ impl SqlIncorporator {
         loop {
             let compile_res = self.select_query_to_mir_inner(
                 &query_name,
+                catalog,
                 stmt,
                 search_path,
                 invalidating_tables.is_some().then_some(&tables),
@@ -1363,9 +1414,9 @@ impl SqlIncorporator {
                 Err(e) => {
                     if let Some(view) = e
                         .table_not_found_cause()
-                        .map(|(name, schema)| Relation {
-                            schema: schema.map(Into::into),
-                            name: name.into(),
+                        .map(|(name, schema)| {
+                            Relation::new(schema.map(Into::into), name.into())
+                                .with_catalog(catalog.cloned())
                         })
                         .and_then(|rel| self.views.get(&rel))
                         .filter(|view| !view.compiled)
@@ -1395,6 +1446,7 @@ impl SqlIncorporator {
     fn select_query_to_mir_inner(
         &mut self,
         query_name: &Relation,
+        catalog: Option<&SqlIdentifier>,
         stmt: &mut SelectStatement,
         search_path: &[SqlIdentifier],
         invalidating_tables: Option<&RefCell<Vec<Relation>>>,
@@ -1406,6 +1458,7 @@ impl SqlIncorporator {
         let table_alias_rewrites = RefCell::new(Vec::new());
         *stmt = self.rewrite(
             stmt.clone(),
+            catalog,
             Some(&query_name.name),
             search_path,
             mig.dialect,
@@ -1431,6 +1484,7 @@ impl SqlIncorporator {
                     };
                     let subquery_leaf = self.select_query_to_mir(
                         query_name.clone(),
+                        catalog,
                         &mut query,
                         &[], /* Don't need a schema search path since we're only resolving
                               * one (already qualified) table */
@@ -1484,6 +1538,7 @@ impl SqlIncorporator {
             )?,
             SelectSpecification::Simple(stmt) => self.select_query_to_mir(
                 name.clone(),
+                name.catalog.as_ref(),
                 stmt,
                 &schema_search_path,
                 None,
@@ -1680,14 +1735,14 @@ impl SqlIncorporator {
             .collect();
 
         // Custom types without a schema are filtered out here because the SchemaCatalog indexes
-        // custom types by schema. Schema-less types shouldn't occur in practice (they always come
-        // from DDL which sets the schema), but we silently skip them rather than failing.
-        let custom_types: HashMap<SqlIdentifier, HashSet<SqlIdentifier>> = self
+        // custom types by catalog and schema. Schema-less types shouldn't occur in practice (they
+        // always come from DDL which sets the schema), but we silently skip them.
+        let custom_types = self
             .custom_types
             .keys()
-            .filter_map(|t| Some((t.schema.as_ref()?, &t.name)))
-            .fold(HashMap::new(), |mut acc, (schema, name)| {
-                acc.entry(schema.clone()).or_default().insert(name.clone());
+            .filter_map(|t| Some(((t.catalog.clone(), t.schema.clone()?), &t.name)))
+            .fold(HashMap::<_, HashSet<_>>::new(), |mut acc, (key, name)| {
+                acc.entry(key).or_default().insert(name.clone());
                 acc
             });
 
@@ -1734,6 +1789,7 @@ impl SqlIncorporator {
                 unparsed_stmt: stmt.display(sql_dialect).to_string(),
                 schema_search_path: Vec::new(),
                 dialect: self.dialect,
+                catalog: relation.catalog.clone(),
             });
         }
 
@@ -1748,6 +1804,7 @@ impl SqlIncorporator {
                 unparsed_stmt: stmt.display(sql_dialect).to_string(),
                 schema_search_path: view.schema_search_path.clone(),
                 dialect: self.dialect,
+                catalog: view.name.catalog.clone(),
             });
         }
 
@@ -1761,6 +1818,7 @@ struct SqlIncorporatorRewriteContext<'a> {
     uncompiled_views: Vec<&'a Relation>,
     custom_types: HashMap<&'a SqlIdentifier, HashSet<&'a SqlIdentifier>>,
     search_path: &'a [SqlIdentifier],
+    catalog: Option<&'a SqlIdentifier>,
     dialect: Dialect,
     invalidating_tables: Option<&'a RefCell<Vec<Relation>>>,
     table_alias_rewrites: Option<&'a RefCell<Vec<TableAliasRewrite>>>,
@@ -1813,10 +1871,8 @@ impl ResolveSchemasContext for SqlIncorporatorRewriteContext<'_> {
     }
 
     fn can_query_table(&self, schema: &SqlIdentifier, table: &SqlIdentifier) -> Option<CanQuery> {
-        let relation = Relation {
-            schema: Some(schema.clone()),
-            name: table.clone(),
-        };
+        let relation =
+            Relation::new(Some(schema.clone()), table.clone()).with_catalog(self.catalog.cloned());
 
         if self.view_schemas().contains_key(&relation)
             || self.base_schema(&relation).is_some()
@@ -1845,6 +1901,10 @@ impl ResolveSchemasContext for SqlIncorporatorRewriteContext<'_> {
         self.custom_types
             .get(schema)
             .is_some_and(|tys| tys.contains(custom_type))
+    }
+
+    fn catalog(&self) -> Option<&SqlIdentifier> {
+        self.catalog
     }
 }
 
@@ -1904,5 +1964,72 @@ impl ImpliedTablesContext for SqlIncorporatorRewriteContext<'_> {
 impl RewriteDialectContext for SqlIncorporatorRewriteContext<'_> {
     fn dialect(&self) -> Dialect {
         self.dialect
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn enum_type(oid: u32, variants: &[&str]) -> DfType {
+        let metadata = PgEnumMetadata {
+            name: "e".into(),
+            schema: "public".into(),
+            oid,
+            array_oid: oid + 1,
+        };
+        DfType::from_enum_variants(variants.iter().map(|v| v.to_string()), Some(metadata))
+    }
+
+    fn enum_variants(ty: &DfType) -> Vec<String> {
+        match ty {
+            DfType::Enum { variants, .. } => variants.iter().cloned().collect(),
+            _ => panic!("not an enum: {ty:?}"),
+        }
+    }
+
+    #[test]
+    fn custom_types_by_oid_per_catalog() {
+        let mut inc = SqlIncorporator::new(Dialect::DEFAULT_POSTGRESQL);
+        let e = Relation::new(Some("public".into()), "e".into());
+        let e2 = Relation::new(Some("public".into()), "e2".into());
+        let mut db2_e = e.clone();
+        db2_e.catalog = Some("db2".into());
+        let mut db2_e2 = e2.clone();
+        db2_e2.catalog = Some("db2".into());
+
+        inc.add_custom_type(e.clone(), enum_type(100, &["a"]));
+        inc.add_custom_type(db2_e.clone(), enum_type(100, &["x"]));
+
+        let change = AlterTypeChange::SetVariants {
+            new_variants: vec!["a".into(), "b".into()],
+            original_variants: None,
+        };
+        let (_, old_name) = inc.alter_custom_type(100, &e2, change).unwrap();
+        assert_eq!(old_name, Some(e.clone()));
+
+        assert!(inc.get_custom_type(&e).is_none());
+        assert_eq!(enum_variants(inc.get_custom_type(&e2).unwrap()), ["a", "b"]);
+        assert_eq!(enum_variants(inc.get_custom_type(&db2_e).unwrap()), ["x"]);
+        assert!(inc.get_custom_type(&db2_e2).is_none());
+    }
+
+    #[test]
+    fn drop_custom_type_forgets_oid() {
+        let mut inc = SqlIncorporator::new(Dialect::DEFAULT_POSTGRESQL);
+        let e = Relation::new(Some("public".into()), "e".into());
+        let e2 = Relation::new(Some("public".into()), "e2".into());
+
+        inc.add_custom_type(e.clone(), enum_type(100, &["a"]));
+        assert!(inc.drop_custom_type(&e).is_some());
+
+        let change = AlterTypeChange::SetVariants {
+            new_variants: vec!["a".into()],
+            original_variants: None,
+        };
+        let err = inc.alter_custom_type(100, &e2, change).unwrap_err();
+        assert!(err
+            .to_string()
+            .contains("Could not find custom type with oid 100"));
     }
 }

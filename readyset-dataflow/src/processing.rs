@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::{iter, mem};
 
 use crate::node::Column;
-use dataflow_state::PointKey;
+use dataflow_state::{PointKey, RangeKey, RangeLookupResult};
 use derive_more::From;
 use readyset_client::{KeyComparison, ReplayKeys};
 use readyset_data::DfType;
@@ -610,7 +610,6 @@ fn coerce_key_if_needed(
     columns: &[usize],
     key: &PointKey,
 ) -> ReadySetResult<Option<PointKey>> {
-    debug_assert!(col_defs.len() >= columns.len());
     debug_assert!(key.len() == columns.len());
 
     let coerced_key: PointKey;
@@ -807,8 +806,7 @@ where
 
     /// Triggered whenever an eviction occurs, to allow the operator to react by evicting from any
     /// auxiliary state other than what is stored in its materialization. Returns the number of
-    /// auxiliary bytes freed, so the domain can subtract them from its memory accounting the same
-    /// way it subtracts the bytes freed from materialized state.
+    /// auxiliary bytes freed.
     fn on_eviction(
         &mut self,
         _from: LocalNodeIndex,
@@ -832,6 +830,43 @@ where
         _mode: LookupMode,
     ) -> ReadySetResult<IngredientLookupResult<'a>> {
         internal!("Node does not support query_through")
+    }
+
+    /// [`Self::query_through`] for a range `key`, read from the strict index on `columns`.
+    fn query_through_range<'a>(
+        &self,
+        _columns: &[usize],
+        _key: &RangeKey,
+        _nodes: &DomainNodes,
+        _states: &'a StateMap,
+    ) -> ReadySetResult<IngredientLookupResult<'a>> {
+        internal!("Node does not support query_through_range")
+    }
+
+    /// Look up the range `key` in the strict index on `columns` of the given parent's state,
+    /// querying through a stateless parent as [`Self::lookup`] does for a point key. A range that
+    /// is not entirely filled is a miss.
+    fn lookup_range<'a>(
+        &self,
+        parent_index: LocalNodeIndex,
+        columns: &[usize],
+        key: &RangeKey,
+        nodes: &DomainNodes,
+        states: &'a StateMap,
+    ) -> ReadySetResult<IngredientLookupResult<'a>> {
+        if let Some(state) = states.get(parent_index) {
+            return Ok(match state.lookup_range(columns, key) {
+                RangeLookupResult::Some(rows) => IngredientLookupResult::records(rows),
+                RangeLookupResult::Missing(_) => IngredientLookupResult::Miss,
+            });
+        }
+        match nodes[parent_index].borrow().as_internal() {
+            Some(n) => n.query_through_range(columns, key, nodes, states),
+            None => Err(ReadySetError::IndexNotFound {
+                node: parent_index.id(),
+                columns: columns.to_vec(),
+            }),
+        }
     }
 
     /// Look up the given key in the given parent's state using the given `mode` to specify which
@@ -910,6 +945,22 @@ mod tests {
     use vec1::vec1;
 
     use super::*;
+
+    /// A join key may bind the same column of one relation twice, so a lookup key can carry more
+    /// entries than the probed parent has columns while every index stays in range.
+    #[test]
+    fn coerce_key_tolerates_a_repeated_key_column() {
+        let col_defs = [Column::new("pn".into(), DfType::Int)];
+        let key = PointKey::from([DfValue::from(1), DfValue::from(1)]);
+
+        let coerced = coerce_key_if_needed(&col_defs, &[0, 0], &key)
+            .expect("a repeated in-range index is a valid lookup key");
+
+        assert!(
+            coerced.is_none(),
+            "an integer key against an int column needs no coercion"
+        );
+    }
 
     /// Regression test for when a partial replay carries only `Equal` keys,
     /// `MissBuilder::build` never enters the range-cover loop. The resulting miss's replay

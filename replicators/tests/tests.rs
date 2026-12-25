@@ -1,4 +1,6 @@
 use std::env;
+use std::future::Future;
+use std::panic::AssertUnwindSafe;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
@@ -7,6 +9,7 @@ use std::time::{Duration, Instant};
 use database_utils::{DatabaseURL, ReplicationServerId, UpstreamConfig as Config};
 #[cfg(feature = "failure_injection")]
 use fail::FailScenario;
+use futures::FutureExt;
 use itertools::Itertools;
 use mysql_async::prelude::Queryable;
 use mysql_time::MySqlTime;
@@ -21,21 +24,31 @@ use readyset_data::{Collation, DfValue, Dialect, TimestampTz, TinyText};
 use readyset_errors::{internal, internal_err, ReadySetError, ReadySetResult};
 use readyset_server::Builder;
 use readyset_server::NodeIndex;
-use readyset_sql::ast::{ColumnConstraint, NonReplicatedRelation, NotReplicatedReason, Relation};
+use readyset_sql::ast::{
+    ColumnConstraint, NonReplicatedRelation, NotReplicatedReason, Relation, SqlIdentifier,
+    TableExprInner,
+};
 use readyset_sql_parsing::{parse_select, ParsingPreset};
 use readyset_telemetry_reporter::{TelemetryEvent, TelemetryInitializer, TelemetrySender};
+use readyset_tls::{get_tls_client_config, ServerCertVerification};
 #[cfg(feature = "failure_injection")]
 use readyset_util::failpoints;
 use readyset_util::shutdown::ShutdownSender;
 use readyset_util::{eventually, retry_with_exponential_backoff};
+use replication_offset::postgres::{Lsn, PostgresPosition, WRITE_MARKER_PREFIX};
+use replication_offset::{WritePosition, WriteWait};
 use replicators::table_filter::TableFilter;
+use replicators::write_watermark::WriteWatermark;
 use replicators::{
-    ControllerMessage, ControllerMessageDiscriminants, NoriaAdapter, ReplicatorMessage,
+    replication_slot_name, ControllerMessage, ControllerMessageDiscriminants, NoriaAdapter,
+    ReplicatorMessage,
 };
 use test_utils::{tags, upstream};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
+use tokio::sync::Semaphore;
 use tokio::time::sleep;
 use tokio_postgres::error::SqlState;
+use tokio_postgres_rustls::MakeRustlsConnect;
 #[cfg(feature = "failure_injection")]
 use tracing::info;
 use tracing::{debug, error, trace};
@@ -202,11 +215,27 @@ struct TestHandle {
     replication_rt: Option<tokio::runtime::Runtime>,
     controller_rx: Option<TestChannel>,
     replicator_tx: Option<UnboundedSender<ReplicatorMessage>>,
+    write_watermark: WriteWatermark,
 }
 
 impl Drop for TestHandle {
     fn drop(&mut self) {
         if let Some(rt) = self.replication_rt.take() {
+            rt.shutdown_background();
+        }
+    }
+}
+
+/// A replicator of a catalog other than the URL's, which stops when dropped.
+struct CatalogReplicator {
+    rt: Option<tokio::runtime::Runtime>,
+    controller_rx: TestChannel,
+    _replicator_tx: UnboundedSender<ReplicatorMessage>,
+}
+
+impl Drop for CatalogReplicator {
+    fn drop(&mut self) {
+        if let Some(rt) = self.rt.take() {
             rt.shutdown_background();
         }
     }
@@ -386,6 +415,7 @@ impl TestHandle {
             replication_rt: None,
             controller_rx: None,
             replicator_tx: None,
+            write_watermark: WriteWatermark::default(),
         };
         handle.replicator_tx = Some(
             handle
@@ -417,6 +447,63 @@ impl TestHandle {
         server_startup: bool,
         parsing_preset: ParsingPreset,
     ) -> ReadySetResult<tokio::sync::mpsc::UnboundedSender<ReplicatorMessage>> {
+        let url = self.url.clone();
+        let (runtime, controller_rx, replicator_tx) = self
+            .spawn_repl(
+                &url,
+                None,
+                config,
+                telemetry_sender,
+                server_startup,
+                parsing_preset,
+            )
+            .await?;
+        self.controller_rx = Some(controller_rx);
+        if let Some(rt) = self.replication_rt.replace(runtime) {
+            rt.shutdown_background();
+        }
+        Ok(replicator_tx)
+    }
+
+    /// Start a replicator from `url` that puts relations in `catalog`.
+    async fn start_catalog_repl(
+        &self,
+        url: &str,
+        catalog: &str,
+        config: Option<Config>,
+        server_startup: bool,
+    ) -> ReadySetResult<CatalogReplicator> {
+        let (runtime, controller_rx, replicator_tx) = self
+            .spawn_repl(
+                url,
+                Some(catalog.into()),
+                config,
+                TelemetrySender::new_no_op(),
+                server_startup,
+                ParsingPreset::for_tests(),
+            )
+            .await?;
+        Ok(CatalogReplicator {
+            rt: Some(runtime),
+            controller_rx,
+            _replicator_tx: replicator_tx,
+        })
+    }
+
+    /// Start a replicator from `url` that puts relations in `catalog`, on a new runtime.
+    async fn spawn_repl(
+        &self,
+        url: &str,
+        catalog: Option<SqlIdentifier>,
+        config: Option<Config>,
+        telemetry_sender: TelemetrySender,
+        server_startup: bool,
+        parsing_preset: ParsingPreset,
+    ) -> ReadySetResult<(
+        tokio::runtime::Runtime,
+        TestChannel,
+        UnboundedSender<ReplicatorMessage>,
+    )> {
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let controller = ReadySetHandle::new(Arc::clone(&self.authority)).await;
 
@@ -425,7 +512,6 @@ impl TestHandle {
             UnboundedSender<ReplicatorMessage>,
             UnboundedReceiver<ReplicatorMessage>,
         ) = tokio::sync::mpsc::unbounded_channel();
-        self.controller_rx = Some(controller_rx);
         let (replication_tables, replication_tables_ignore) = if let Some(config) = &config {
             (
                 config.replication_tables.as_deref(),
@@ -434,7 +520,9 @@ impl TestHandle {
         } else {
             (None, None)
         };
-        let url: DatabaseURL = self.url.parse().unwrap();
+        let upstream_db_url = vec![url.parse().unwrap()];
+        let cdc_db_url = vec![url.parse().unwrap()];
+        let url: DatabaseURL = url.parse().unwrap();
         let mut table_filter = TableFilter::try_new(
             url.dialect(),
             replication_tables,
@@ -444,17 +532,19 @@ impl TestHandle {
                 readyset_sql::Dialect::PostgreSQL => None,
             },
         )?;
-        let upstream_db_url = vec![self.url.parse().unwrap()];
-        let cdc_db_url = vec![self.url.parse().unwrap()];
+        let config = Config {
+            upstream_db_url,
+            cdc_db_url,
+            ..config.unwrap_or_default()
+        };
+        let snapshot_permits = Arc::new(Semaphore::new(config.max_parallel_snapshot_tables()));
+        let write_watermark = self.write_watermark.clone();
         runtime.spawn(async move {
             let Err(error) = NoriaAdapter::start(
                 controller,
-                &Config {
-                    upstream_db_url,
-                    cdc_db_url,
-                    ..config.unwrap_or_default()
-                },
+                &config,
                 &url,
+                catalog,
                 &mut table_filter,
                 controller_tx,
                 &mut replicator_rx,
@@ -464,7 +554,9 @@ impl TestHandle {
                 parsing_preset,
                 tokio::sync::mpsc::unbounded_channel().0, // sink; we don't care
                 Arc::new(RwLock::new(None)),
+                write_watermark,
                 &std::sync::atomic::AtomicBool::new(false),
+                &snapshot_permits,
             )
             .await;
             error!(%error, "Error in replicator");
@@ -482,11 +574,7 @@ impl TestHandle {
             }
         });
 
-        if let Some(rt) = self.replication_rt.replace(runtime) {
-            rt.shutdown_background();
-        }
-
-        Ok(replicator_tx)
+        Ok((runtime, controller_rx, replicator_tx))
     }
 
     async fn get_results(
@@ -494,11 +582,22 @@ impl TestHandle {
         view_name: &str,
         expected_results: &[&[DfValue]],
     ) -> ReadySetResult<Vec<Vec<DfValue>>> {
+        self.get_catalog_results(None, view_name, expected_results)
+            .await
+    }
+
+    /// Wait for the rows of `public.<view_name>` in `catalog` to be `expected_results`.
+    async fn get_catalog_results(
+        &mut self,
+        catalog: Option<&str>,
+        view_name: &str,
+        expected_results: &[&[DfValue]],
+    ) -> ReadySetResult<Vec<Vec<DfValue>>> {
         eventually! {
             attempts: 40,
             sleep: Duration::from_millis(500),
             run_test: {
-                self.get_results_inner(view_name).await
+                self.get_results_inner(catalog, view_name).await
             },
             then_assert: |res| {
                 let res = res.unwrap();
@@ -508,29 +607,34 @@ impl TestHandle {
         }
     }
 
-    async fn get_results_inner(&mut self, view_name: &str) -> ReadySetResult<Vec<Vec<DfValue>>> {
-        let query_name = format!("q_{view_name}");
+    async fn get_results_inner(
+        &mut self,
+        catalog: Option<&str>,
+        view_name: &str,
+    ) -> ReadySetResult<Vec<Vec<DfValue>>> {
+        let query_name = match catalog {
+            Some(catalog) => format!("q_{catalog}_{view_name}"),
+            None => format!("q_{view_name}"),
+        };
         let select_stmt = format!("SELECT * FROM public.{view_name}");
+        let mut statement = parse_select(readyset_sql::Dialect::MySQL, select_stmt).unwrap();
+        if let TableExprInner::Table(table) = &mut statement.tables[0].inner {
+            table.catalog = catalog.map(Into::into);
+        }
         self.controller()
             .await
             .extend_recipe(ChangeList::from_changes(
                 vec![
                     Change::Drop {
-                        name: Relation {
-                            schema: Some("public".into()),
-                            name: query_name.clone().into(),
-                        },
+                        name: Relation::new(Some("public".into()), query_name.clone().into()),
                         if_exists: true,
                     },
                     Change::CreateCache(CreateCache {
-                        name: Some(Relation {
-                            schema: Some("public".into()),
-                            name: query_name.clone().into(),
-                        }),
-                        statement: Box::new(
-                            parse_select(readyset_sql::Dialect::MySQL, select_stmt.clone())
-                                .unwrap(),
-                        ),
+                        name: Some(Relation::new(
+                            Some("public".into()),
+                            query_name.clone().into(),
+                        )),
+                        statement: Box::new(statement),
                         trx_cache_policy: readyset_sql::ast::TrxCachePolicy::Never,
                         schema_generation_used: None,
                         topk_buffer_multiplier: None,
@@ -542,10 +646,7 @@ impl TestHandle {
         let mut getter = self
             .controller()
             .await
-            .view(Relation {
-                schema: Some("public".into()),
-                name: query_name.into(),
-            })
+            .view(Relation::new(Some("public".into()), query_name.into()))
             .await?
             .into_reader_handle()
             .unwrap();
@@ -557,20 +658,14 @@ impl TestHandle {
 
     async fn assert_table_exists(&mut self, schema: &str, name: &str) {
         self.noria
-            .table(Relation {
-                schema: Some(schema.into()),
-                name: name.into(),
-            })
+            .table(Relation::new(Some(schema.into()), name.into()))
             .await
             .unwrap();
     }
 
     async fn assert_table_missing(&mut self, schema: &str, name: &str) {
         self.noria
-            .table(Relation {
-                schema: Some(schema.into()),
-                name: name.into(),
-            })
+            .table(Relation::new(Some(schema.into()), name.into()))
             .await
             .unwrap_err();
     }
@@ -680,8 +775,15 @@ async fn replication_test_inner(url: &str) {
 }
 
 fn pgsql_url() -> String {
+    pgsql_db_url("noria")
+}
+
+/// The catalog that multi-catalog tests replicate in addition to [`pgsql_url`]'s.
+const OTHER_CATALOG: &str = "noria_other";
+
+fn pgsql_db_url(db: &str) -> String {
     format!(
-        "postgresql://postgres:noria@{}:{}/noria",
+        "postgresql://postgres:noria@{}:{}/{db}",
         env::var("PGHOST").unwrap_or_else(|_| "127.0.0.1".into()),
         env::var("PGPORT").unwrap_or_else(|_| "5432".into()),
     )
@@ -700,6 +802,296 @@ fn mysql_url() -> String {
 #[upstream(postgres)]
 async fn pgsql_replication() {
     replication_test_inner(&pgsql_url()).await
+}
+
+/// Connect to the URL's database and to [`OTHER_CATALOG`], recreating both, and run `ddl` in each.
+async fn connect_two_catalogs(ddl: &str) -> (DbConnection, DbConnection) {
+    let mut client = DbConnection::connect(&pgsql_url()).await.unwrap();
+    let mut other_client = DbConnection::connect(&pgsql_db_url(OTHER_CATALOG))
+        .await
+        .unwrap();
+    client.query(ddl).await.unwrap();
+    other_client.query(ddl).await.unwrap();
+    (client, other_client)
+}
+
+/// Start replicating the URL's database and [`OTHER_CATALOG`], and wait for both snapshots.
+async fn start_two_catalogs(
+    config: Option<Config>,
+) -> (TestHandle, ShutdownSender, CatalogReplicator) {
+    let (mut ctx, shutdown_tx) = TestHandle::start_noria(pgsql_url(), config.clone())
+        .await
+        .unwrap();
+    let other = start_other_catalog(&ctx, config, true).await;
+    let controller_rx = ctx.controller_rx.as_mut().unwrap();
+    controller_rx.snapshot_completed().await.unwrap();
+    (ctx, shutdown_tx, other)
+}
+
+/// Start replicating [`OTHER_CATALOG`] and wait for its snapshot.
+async fn start_other_catalog(
+    ctx: &TestHandle,
+    config: Option<Config>,
+    server_startup: bool,
+) -> CatalogReplicator {
+    let url = pgsql_db_url(OTHER_CATALOG);
+    let mut other = ctx
+        .start_catalog_repl(&url, OTHER_CATALOG, config, server_startup)
+        .await
+        .unwrap();
+    other.controller_rx.snapshot_completed().await.unwrap();
+    other
+}
+
+/// Restart the replicator of the URL's database and wait for its snapshot.
+async fn restart_url_catalog(ctx: &mut TestHandle, server_startup: bool) {
+    ctx.stop_repl().await;
+    let telemetry_sender = TelemetrySender::new_no_op();
+    let parsing_preset = ParsingPreset::for_tests();
+    let replicator_tx = ctx
+        .start_repl(None, telemetry_sender, server_startup, parsing_preset)
+        .await
+        .unwrap();
+    ctx.replicator_tx = Some(replicator_tx);
+    let controller_rx = ctx.controller_rx.as_mut().unwrap();
+    controller_rx.snapshot_completed().await.unwrap();
+}
+
+async fn stop_two_catalogs(
+    clients: (DbConnection, DbConnection),
+    ctx: TestHandle,
+    shutdown_tx: ShutdownSender,
+    other: CatalogReplicator,
+) {
+    drop(other);
+    clients.0.stop().await;
+    clients.1.stop().await;
+    ctx.stop().await;
+    shutdown_tx.shutdown().await;
+}
+
+/// Same-named tables in two databases replicate into separate catalogs.
+#[tokio::test(flavor = "multi_thread")]
+#[tags(serial)]
+#[upstream(postgres)]
+async fn pgsql_replication_two_catalogs() {
+    readyset_tracing::init_test_logging();
+    let (mut client, mut other_client) =
+        connect_two_catalogs("CREATE TABLE t (a INT PRIMARY KEY)").await;
+    client.query("INSERT INTO t VALUES (1)").await.unwrap();
+    other_client
+        .query("INSERT INTO t VALUES (2)")
+        .await
+        .unwrap();
+
+    let (mut ctx, shutdown_tx, other) = start_two_catalogs(None).await;
+    ctx.get_results("t", &[&[DfValue::Int(1)]]).await.unwrap();
+    ctx.get_catalog_results(Some(OTHER_CATALOG), "t", &[&[DfValue::Int(2)]])
+        .await
+        .unwrap();
+
+    client.query("INSERT INTO t VALUES (10)").await.unwrap();
+    other_client
+        .query("INSERT INTO t VALUES (20)")
+        .await
+        .unwrap();
+    ctx.get_results("t", &[&[DfValue::Int(1)], &[DfValue::Int(10)]])
+        .await
+        .unwrap();
+    ctx.get_catalog_results(
+        Some(OTHER_CATALOG),
+        "t",
+        &[&[DfValue::Int(2)], &[DfValue::Int(20)]],
+    )
+    .await
+    .unwrap();
+
+    stop_two_catalogs((client, other_client), ctx, shutdown_tx, other).await;
+}
+
+/// DDL at a lower LSN than another catalog's schema replication offset applies.
+#[tokio::test(flavor = "multi_thread")]
+#[tags(serial)]
+#[upstream(postgres)]
+async fn pgsql_replication_two_catalogs_interleaved_ddl() {
+    readyset_tracing::init_test_logging();
+    let (mut client, mut other_client) =
+        connect_two_catalogs("CREATE TABLE t (a INT PRIMARY KEY)").await;
+    let (mut ctx, shutdown_tx, other) = start_two_catalogs(None).await;
+
+    drop(other);
+    let ddl = "CREATE TABLE t2 (a INT PRIMARY KEY); INSERT INTO t2 VALUES";
+    other_client.query(&format!("{ddl} (2)")).await.unwrap();
+    client.query(&format!("{ddl} (1)")).await.unwrap();
+    ctx.get_results("t2", &[&[DfValue::Int(1)]]).await.unwrap();
+
+    let other = start_other_catalog(&ctx, None, false).await;
+    ctx.get_catalog_results(Some(OTHER_CATALOG), "t2", &[&[DfValue::Int(2)]])
+        .await
+        .unwrap();
+
+    stop_two_catalogs((client, other_client), ctx, shutdown_tx, other).await;
+}
+
+/// Restarting without a resnapshot resumes each catalog from its own offsets.
+#[tokio::test(flavor = "multi_thread")]
+#[tags(serial)]
+#[upstream(postgres)]
+async fn pgsql_replication_two_catalogs_restart() {
+    readyset_tracing::init_test_logging();
+    let (mut client, mut other_client) =
+        connect_two_catalogs("CREATE TABLE t (a INT PRIMARY KEY)").await;
+    client.query("INSERT INTO t VALUES (1)").await.unwrap();
+    other_client
+        .query("INSERT INTO t VALUES (2)")
+        .await
+        .unwrap();
+    let (mut ctx, shutdown_tx, other) = start_two_catalogs(None).await;
+    ctx.get_results("t", &[&[DfValue::Int(1)]]).await.unwrap();
+    ctx.get_catalog_results(Some(OTHER_CATALOG), "t", &[&[DfValue::Int(2)]])
+        .await
+        .unwrap();
+
+    ctx.stop_repl().await;
+    drop(other);
+    client.query("INSERT INTO t VALUES (10)").await.unwrap();
+    other_client
+        .query("INSERT INTO t VALUES (20)")
+        .await
+        .unwrap();
+    restart_url_catalog(&mut ctx, false).await;
+    let other = start_other_catalog(&ctx, None, false).await;
+
+    ctx.get_results("t", &[&[DfValue::Int(1)], &[DfValue::Int(10)]])
+        .await
+        .unwrap();
+    ctx.get_catalog_results(
+        Some(OTHER_CATALOG),
+        "t",
+        &[&[DfValue::Int(2)], &[DfValue::Int(20)]],
+    )
+    .await
+    .unwrap();
+
+    stop_two_catalogs((client, other_client), ctx, shutdown_tx, other).await;
+}
+
+/// A snapshot drops leftover tables in its own catalog only.
+#[tokio::test(flavor = "multi_thread")]
+#[tags(serial)]
+#[upstream(postgres)]
+async fn pgsql_replication_two_catalogs_leftover_tables() {
+    readyset_tracing::init_test_logging();
+    let (mut client, mut other_client) = connect_two_catalogs("").await;
+    let ddl = "CREATE TABLE t (a INT PRIMARY KEY); INSERT INTO t VALUES";
+    client.query(&format!("{ddl} (1)")).await.unwrap();
+    let ddl = "CREATE TABLE t2 (a INT PRIMARY KEY); INSERT INTO t2 VALUES";
+    other_client.query(&format!("{ddl} (2)")).await.unwrap();
+    let (mut ctx, shutdown_tx, other) = start_two_catalogs(None).await;
+
+    drop(other);
+    let other = start_other_catalog(&ctx, None, true).await;
+    ctx.get_results("t", &[&[DfValue::Int(1)]]).await.unwrap();
+
+    restart_url_catalog(&mut ctx, true).await;
+    ctx.get_catalog_results(Some(OTHER_CATALOG), "t2", &[&[DfValue::Int(2)]])
+        .await
+        .unwrap();
+
+    stop_two_catalogs((client, other_client), ctx, shutdown_tx, other).await;
+}
+
+/// `ALTER TYPE` changes the type in its own catalog only.
+#[tokio::test(flavor = "multi_thread")]
+#[tags(serial)]
+#[upstream(postgres)]
+async fn pgsql_replication_two_catalogs_alter_type() {
+    readyset_tracing::init_test_logging();
+    let (mut client, mut other_client) = connect_two_catalogs(
+        "CREATE TYPE e AS ENUM ('a', 'b');
+         CREATE TABLE t (k INT PRIMARY KEY, x e);
+         INSERT INTO t VALUES (1, 'b')",
+    )
+    .await;
+    let (mut ctx, shutdown_tx, other) = start_two_catalogs(None).await;
+    let b = &[DfValue::Int(1), DfValue::from(2)];
+    ctx.get_results("t", &[b]).await.unwrap();
+    ctx.get_catalog_results(Some(OTHER_CATALOG), "t", &[b])
+        .await
+        .unwrap();
+
+    // Adding a value before 'b' moves 'b' to the third position.
+    other_client
+        .query("ALTER TYPE e ADD VALUE 'c' BEFORE 'a'")
+        .await
+        .unwrap();
+    other_client
+        .query("INSERT INTO t VALUES (2, 'c')")
+        .await
+        .unwrap();
+    client.query("INSERT INTO t VALUES (2, 'a')").await.unwrap();
+    ctx.get_catalog_results(
+        Some(OTHER_CATALOG),
+        "t",
+        &[
+            &[DfValue::Int(1), DfValue::from(3)],
+            &[DfValue::Int(2), DfValue::from(1)],
+        ],
+    )
+    .await
+    .unwrap();
+    ctx.get_results("t", &[b, &[DfValue::Int(2), DfValue::from(1)]])
+        .await
+        .unwrap();
+
+    stop_two_catalogs((client, other_client), ctx, shutdown_tx, other).await;
+}
+
+/// With heartbeats, the slot of a database without writes advances while another database has
+/// writes.
+#[tokio::test(flavor = "multi_thread")]
+#[tags(serial)]
+#[upstream(postgres)]
+async fn pgsql_replication_two_catalogs_idle_slot_advances() {
+    readyset_tracing::init_test_logging();
+    let (mut client, other_client) =
+        connect_two_catalogs("CREATE TABLE t (a INT PRIMARY KEY)").await;
+    let config = Config {
+        status_update_interval_secs: 1,
+        replication_heartbeat: true,
+        ..Default::default()
+    };
+    let (ctx, shutdown_tx, other) = start_two_catalogs(Some(config.clone())).await;
+
+    let (upstream, connection) = tokio_postgres::connect(&pgsql_url(), tokio_postgres::NoTls)
+        .await
+        .unwrap();
+    tokio::spawn(connection);
+    let slot = replication_slot_name(&config, Some(&OTHER_CATALOG.into()));
+    let flushed_lsn = "SELECT confirmed_flush_lsn::text FROM pg_replication_slots \
+                       WHERE slot_name = $1";
+    let start: String = upstream
+        .query_one(flushed_lsn, &[&slot])
+        .await
+        .unwrap()
+        .get(0);
+    let advanced = "SELECT confirmed_flush_lsn > $2::text::pg_lsn FROM pg_replication_slots \
+                    WHERE slot_name = $1";
+    let mut row = 0;
+    eventually!(attempts: 40, sleep: Duration::from_millis(500), {
+        row += 1;
+        client
+            .query(&format!("INSERT INTO t VALUES ({row})"))
+            .await
+            .unwrap();
+        upstream
+            .query_one(advanced, &[&slot, &start])
+            .await
+            .unwrap()
+            .get::<_, bool>(0)
+    });
+
+    stop_two_catalogs((client, other_client), ctx, shutdown_tx, other).await;
 }
 
 /// Tests multiple readyset instances pointed at the same postgres upstream to verify that multiple
@@ -814,10 +1206,7 @@ async fn pgsql_snapshot_compaction_timeout_inner(label: &str, table_timeout_secs
         .await
         .unwrap();
 
-    let relation = Relation {
-        schema: Some("public".into()),
-        name: "compaction_timeout".into(),
-    };
+    let relation = Relation::new(Some("public".into()), "compaction_timeout".into());
 
     let mut controller = ctx.controller().await;
     let statuses = controller.table_statuses(true).await.unwrap();
@@ -1285,16 +1674,15 @@ async fn mysql_create_table_like_with_ignored() {
         ]
     );
 
-    assert!(!ctx.noria.tables().await.unwrap().contains_key(&Relation {
-        schema: Some("public".into()),
-        name: "like_table".into(),
-    }));
+    assert!(!ctx
+        .noria
+        .tables()
+        .await
+        .unwrap()
+        .contains_key(&Relation::new(Some("public".into()), "like_table".into(),)));
 
     let non_replicated_rels = ctx.noria.non_replicated_relations().await.unwrap();
-    let relation = Relation {
-        schema: Some("public".into()),
-        name: "like_table".into(),
-    };
+    let relation = Relation::new(Some("public".into()), "like_table".into());
     assert!(non_replicated_rels.contains(&NonReplicatedRelation::new(relation.clone()),));
 
     ctx.stop().await;
@@ -1467,10 +1855,7 @@ async fn replication_many_tables_inner(url: &str) -> ReadySetResult<()> {
         // Just check that all of the tables are really there
         ctx.controller()
             .await
-            .table(Relation {
-                schema: Some("public".into()),
-                name: format!("t{t}").into(),
-            })
+            .table(Relation::new(Some("public".into()), format!("t{t}").into()))
             .await
             .unwrap();
     }
@@ -1523,10 +1908,7 @@ async fn replication_big_tables_inner(url: &str) -> ReadySetResult<()> {
         // Just check that all of the tables are really there
         ctx.controller()
             .await
-            .table(Relation {
-                schema: Some("public".into()),
-                name: format!("t{t}").into(),
-            })
+            .table(Relation::new(Some("public".into()), format!("t{t}").into()))
             .await
             .unwrap();
     }
@@ -1705,10 +2087,7 @@ async fn replication_filter_inner(url: &str) -> ReadySetResult<()> {
     ctx.assert_table_exists("noria2", "t4").await;
 
     let non_replicated_rels = ctx.noria.non_replicated_relations().await.unwrap();
-    let relation = Relation {
-        schema: Some("public".into()),
-        name: "t2".into(),
-    };
+    let relation = Relation::new(Some("public".into()), "t2".into());
     assert!(non_replicated_rels.contains(&NonReplicatedRelation::new(relation.clone()),));
 
     client
@@ -1726,7 +2105,7 @@ async fn replication_filter_inner(url: &str) -> ReadySetResult<()> {
 
     eventually! {
         let non_replicated_rels = ctx.noria.non_replicated_relations().await.unwrap();
-        let relation =  Relation{schema: Some("noria2".into()),name: "t5".into()};
+        let relation =  Relation::new(Some("noria2".into()), "t5".into());
         non_replicated_rels.contains(&NonReplicatedRelation::new( relation))
     }
 
@@ -2179,10 +2558,7 @@ async fn postgresql_snapshot_has_column_collation_internal(url: &str) {
 
     let table = ctx
         .noria
-        .table(Relation {
-            schema: Some("public".into()),
-            name: "coll_t".into(),
-        })
+        .table(Relation::new(Some("public".into()), "coll_t".into()))
         .await
         .unwrap();
     let body = table
@@ -2203,10 +2579,20 @@ async fn postgresql_snapshot_has_column_collation_internal(url: &str) {
 
     assert_eq!(collation_for("s_c").as_deref(), Some("C"));
     assert_eq!(collation_for("s_posix").as_deref(), Some("POSIX"));
-    // Plain `text` columns inherit the database default, which the catalog reports as the
-    // `pg_collation` row named "default" (provider 'd'). The resolver substitutes the actual
-    // `lc_collate` later.
-    assert_eq!(collation_for("s_default").as_deref(), Some("default"));
+    // Plain `text` columns inherit the database collation, which comes from the libc provider
+    // in the test databases.
+    let DbConnection::PostgreSQL(pg, _) = &client else {
+        unreachable!("test runs against PostgreSQL")
+    };
+    let datcollate: String = pg
+        .query_one(
+            "SELECT datcollate FROM pg_database WHERE datname = current_database()",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(collation_for("s_default"), Some(datcollate));
     // Non-collatable columns (`attcollation = 0`) have no constraint.
     assert_eq!(collation_for("id"), None);
 
@@ -2231,10 +2617,7 @@ async fn postgresql_ddl_replicate_drop_table_internal(url: &str) {
         .await
         .unwrap();
     ctx.noria
-        .table(Relation {
-            schema: Some("public".into()),
-            name: "t1".into(),
-        })
+        .table(Relation::new(Some("public".into()), "t1".into()))
         .await
         .unwrap();
 
@@ -2244,10 +2627,7 @@ async fn postgresql_ddl_replicate_drop_table_internal(url: &str) {
     eventually! {
         let res = ctx
             .noria
-            .table(Relation {
-                schema: Some("public".into()),
-                name: "t1".into(),
-            })
+            .table(Relation::new(Some("public".into()), "t1".into()))
             .await;
         matches!(
             res.err(),
@@ -2284,10 +2664,7 @@ async fn postgresql_ddl_replicate_create_table_internal(url: &str) {
 
     eventually!(ctx
         .noria
-        .table(Relation {
-            schema: Some("public".into()),
-            name: "t2".into(),
-        })
+        .table(Relation::new(Some("public".into()), "t2".into()))
         .await
         .is_ok());
 
@@ -2314,19 +2691,13 @@ async fn postgresql_ddl_replicate_drop_view_internal(url: &str) {
         .await
         .unwrap();
     ctx.noria
-        .table(Relation {
-            schema: Some("public".into()),
-            name: "t2".into(),
-        })
+        .table(Relation::new(Some("public".into()), "t2".into()))
         .await
         .unwrap();
 
     // Create a cache that reads from the view to test the view exists
     let create_cache_change = Change::CreateCache(CreateCache {
-        name: Some(Relation {
-            schema: Some("public".into()),
-            name: "t2_view_q".into(),
-        }),
+        name: Some(Relation::new(Some("public".into()), "t2_view_q".into())),
         statement: Box::new(
             parse_select(
                 readyset_sql::Dialect::PostgreSQL,
@@ -2390,10 +2761,7 @@ async fn postgresql_ddl_replicate_create_view_internal(url: &str) {
         .await
         .unwrap();
     ctx.noria
-        .table(Relation {
-            schema: Some("public".into()),
-            name: "t2".into(),
-        })
+        .table(Relation::new(Some("public".into()), "t2".into()))
         .await
         .unwrap();
 
@@ -2408,10 +2776,7 @@ async fn postgresql_ddl_replicate_create_view_internal(url: &str) {
         .noria
         .extend_recipe(ChangeList::from_change(
             Change::CreateCache(CreateCache {
-                name: Some(Relation {
-                    schema: Some("public".into()),
-                    name: "t2_view_q".into()
-                }),
+                name: Some(Relation::new(Some("public".into()), "t2_view_q".into())),
                 statement: Box::new(
                     parse_select(
                         readyset_sql::Dialect::PostgreSQL,
@@ -2539,10 +2904,7 @@ async fn applies_replication_table_updates_on_restart(url: &str) {
         .unwrap();
 
     let non_replicated_rels = ctx.noria.non_replicated_relations().await.unwrap();
-    let relation = Relation {
-        schema: Some("public".into()),
-        name: "t2".into(),
-    };
+    let relation = Relation::new(Some("public".into()), "t2".into());
     assert!(
         non_replicated_rels.contains(&NonReplicatedRelation::new(relation)),
         "non_replicated_rels = {non_replicated_rels:?}"
@@ -2569,10 +2931,7 @@ async fn applies_replication_table_updates_on_restart(url: &str) {
         .unwrap();
 
     let non_replicated_rels = ctx.noria.non_replicated_relations().await.unwrap();
-    let relation = Relation {
-        schema: Some("public".into()),
-        name: "t2".into(),
-    };
+    let relation = Relation::new(Some("public".into()), "t2".into());
     assert!(
         !non_replicated_rels.contains(&NonReplicatedRelation::new(relation)),
         "non_replicated_rels = {non_replicated_rels:?}"
@@ -3007,12 +3366,59 @@ async fn postgresql_replicate_truncate() {
 #[tokio::test(flavor = "multi_thread")]
 #[tags(serial, slow)]
 #[upstream(postgres)]
-async fn postgresql_drop_nonexistent_replication_slot() {
-    let connector = native_tls::TlsConnector::builder()
-        .danger_accept_invalid_certs(true)
-        .build()
+async fn postgresql_snapshot_same_view_name_in_two_schemas() {
+    let url = pgsql_url();
+    let mut client = DbConnection::connect(&url).await.unwrap();
+    client
+        .query(
+            "CREATE SCHEMA view_schema_a;
+             CREATE TABLE view_schema_a.t (x int PRIMARY KEY);
+             INSERT INTO view_schema_a.t (x) VALUES (1), (2);
+             CREATE VIEW view_schema_a.v AS SELECT x FROM view_schema_a.t;
+
+             CREATE SCHEMA view_schema_b;
+             CREATE TABLE view_schema_b.t (x int PRIMARY KEY);
+             INSERT INTO view_schema_b.t (x) VALUES (3);
+             CREATE VIEW view_schema_b.v AS SELECT x + 10 AS x FROM view_schema_b.t;",
+        )
+        .await
         .unwrap();
-    let tls_connector = postgres_native_tls::MakeTlsConnector::new(connector);
+
+    let (mut ctx, shutdown_tx) = TestHandle::start_noria(url.to_string(), None)
+        .await
+        .unwrap();
+    ctx.controller_rx
+        .as_mut()
+        .unwrap()
+        .snapshot_completed()
+        .await
+        .unwrap();
+
+    get_results_for_query(
+        &mut ctx,
+        "q_view_schema_a",
+        "SELECT * FROM view_schema_a.v",
+        &[&[DfValue::from(1)], &[DfValue::from(2)]],
+    )
+    .await;
+    get_results_for_query(
+        &mut ctx,
+        "q_view_schema_b",
+        "SELECT * FROM view_schema_b.v",
+        &[&[DfValue::from(13)]],
+    )
+    .await;
+
+    shutdown_tx.shutdown().await;
+    client.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[tags(serial, slow)]
+#[upstream(postgres)]
+async fn postgresql_drop_nonexistent_replication_slot() {
+    let tls_connector =
+        MakeRustlsConnect::new(get_tls_client_config(&ServerCertVerification::None).unwrap());
     let (client, conn) = tokio_postgres::Config::from_str(&pgsql_url())
         .unwrap()
         .set_replication_database()
@@ -3052,6 +3458,167 @@ async fn postgresql_drop_nonexistent_replication_slot() {
     );
 }
 
+async fn postgresql_publication_exists(client: &tokio_postgres::Client, name: &str) -> bool {
+    client
+        .query_one(
+            "SELECT EXISTS (SELECT 1 FROM pg_publication WHERE pubname = $1)",
+            &[&name],
+        )
+        .await
+        .unwrap()
+        .get(0)
+}
+
+/// Return whether the slot exists, and whether it is active.
+async fn postgresql_slot_state(client: &tokio_postgres::Client, name: &str) -> Option<bool> {
+    client
+        .query_opt(
+            "SELECT active FROM pg_replication_slots WHERE slot_name = $1",
+            &[&name],
+        )
+        .await
+        .unwrap()
+        .map(|row| row.get(0))
+}
+
+/// Tests that `cleanup` with a replication server id keeps the publication while another Readyset
+/// replication slot exists, and drops it once none remain.
+#[tokio::test(flavor = "multi_thread")]
+#[tags(serial)]
+#[upstream(postgres)]
+async fn postgresql_cleanup_publication_with_server_id() {
+    let url = pgsql_url();
+    let mut db = DbConnection::connect(&url).await.unwrap();
+    db.query(CREATE_SCHEMA).await.unwrap();
+    db.query(POPULATE_SCHEMA).await.unwrap();
+    let (client, conn) = tokio_postgres::connect(&url, tokio_postgres::NoTls)
+        .await
+        .unwrap();
+    let _conn = tokio::spawn(conn);
+
+    let config = Config {
+        replication_server_id: Some(ReplicationServerId("cleanup".into())),
+        ..Default::default()
+    };
+    let (mut ctx, shutdown_tx) = TestHandle::start_noria(url.clone(), Some(config.clone()))
+        .await
+        .unwrap();
+    ctx.controller_rx
+        .as_mut()
+        .unwrap()
+        .snapshot_completed()
+        .await
+        .unwrap();
+
+    assert!(postgresql_publication_exists(&client, "readyset").await);
+    assert!(postgresql_slot_state(&client, "readyset_cleanup")
+        .await
+        .is_some());
+
+    ctx.stop().await;
+    shutdown_tx.shutdown().await;
+    eventually! {
+        postgresql_slot_state(&client, "readyset_cleanup").await == Some(false)
+    }
+
+    client
+        .simple_query("SELECT pg_create_logical_replication_slot('readyset_other', 'pgoutput')")
+        .await
+        .unwrap();
+    let cleanup_config = Config {
+        upstream_db_url: vec![url.parse().unwrap()],
+        cdc_db_url: vec![url.parse().unwrap()],
+        ..config
+    };
+    replicators::cleanup(cleanup_config.clone()).await.unwrap();
+
+    assert!(postgresql_publication_exists(&client, "readyset").await);
+    assert_eq!(
+        postgresql_slot_state(&client, "readyset_cleanup").await,
+        None
+    );
+
+    client
+        .simple_query("SELECT pg_drop_replication_slot('readyset_other')")
+        .await
+        .unwrap();
+    replicators::cleanup(cleanup_config).await.unwrap();
+
+    assert!(!postgresql_publication_exists(&client, "readyset").await);
+
+    db.stop().await;
+}
+
+/// Return whether the `readyset` schema exists.
+async fn postgresql_readyset_schema_exists(client: &tokio_postgres::Client) -> bool {
+    client
+        .query_one(
+            "SELECT EXISTS (SELECT 1 FROM pg_namespace WHERE nspname = 'readyset')",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0)
+}
+
+/// Tests that `cleanup` drops the slots, publication and `readyset` schema of each replicated
+/// database.
+#[tokio::test(flavor = "multi_thread")]
+#[tags(serial)]
+#[upstream(postgres)]
+async fn pgsql_cleanup_two_catalogs() {
+    readyset_tracing::init_test_logging();
+    let clients = connect_two_catalogs("CREATE TABLE t (a INT PRIMARY KEY)").await;
+    let config = Config {
+        replication_server_id: Some(ReplicationServerId("cleanup".into())),
+        ..Default::default()
+    };
+    let (ctx, shutdown_tx, other) = start_two_catalogs(Some(config.clone())).await;
+
+    let mut upstreams = Vec::new();
+    for url in [pgsql_url(), pgsql_db_url(OTHER_CATALOG)] {
+        let (client, conn) = tokio_postgres::connect(&url, tokio_postgres::NoTls)
+            .await
+            .unwrap();
+        tokio::spawn(conn);
+        upstreams.push(client);
+    }
+    let slots = [
+        replication_slot_name(&config, None),
+        replication_slot_name(&config, Some(&OTHER_CATALOG.into())),
+    ];
+    for (client, slot) in upstreams.iter().zip(&slots) {
+        assert!(postgresql_slot_state(client, slot).await.is_some());
+        assert!(postgresql_publication_exists(client, "readyset").await);
+        assert!(postgresql_readyset_schema_exists(client).await);
+    }
+
+    stop_two_catalogs(clients, ctx, shutdown_tx, other).await;
+    for slot in &slots {
+        eventually! {
+            postgresql_slot_state(&upstreams[0], slot).await == Some(false)
+        }
+    }
+
+    let url = pgsql_url();
+    replicators::cleanup(Config {
+        upstream_db_url: vec![url.parse().unwrap()],
+        cdc_db_url: vec![url.parse().unwrap()],
+        replication_catalogs: vec![OTHER_CATALOG.into()],
+        ..config
+    })
+    .await
+    .unwrap();
+
+    for (client, slot) in upstreams.iter().zip(&slots) {
+        assert_eq!(postgresql_slot_state(client, slot).await, None);
+        let resnapshot_slot = format!("resnapshot_{slot}");
+        assert_eq!(postgresql_slot_state(client, &resnapshot_slot).await, None);
+        assert!(!postgresql_publication_exists(client, "readyset").await);
+        assert!(!postgresql_readyset_schema_exists(client).await);
+    }
+}
+
 /// Given a table, check that it has an associated TOAST table
 async fn postgresql_is_toasty(client: &tokio_postgres::client::Client, table: &str) -> bool {
     let res = client
@@ -3075,11 +3642,8 @@ async fn postgresql_is_toasty(client: &tokio_postgres::client::Client, table: &s
 async fn postgresql_toast_update_unkeyed() {
     readyset_tracing::init_test_logging();
 
-    let connector = native_tls::TlsConnector::builder()
-        .danger_accept_invalid_certs(true)
-        .build()
-        .unwrap();
-    let tls_connector = postgres_native_tls::MakeTlsConnector::new(connector);
+    let tls_connector =
+        MakeRustlsConnect::new(get_tls_client_config(&ServerCertVerification::None).unwrap());
     let url = pgsql_url();
     let (client, conn) = tokio_postgres::Config::from_str(&url)
         .unwrap()
@@ -3151,11 +3715,8 @@ async fn postgresql_toast_update_unkeyed() {
 async fn postgresql_toast_update_key() {
     readyset_tracing::init_test_logging();
 
-    let connector = native_tls::TlsConnector::builder()
-        .danger_accept_invalid_certs(true)
-        .build()
-        .unwrap();
-    let tls_connector = postgres_native_tls::MakeTlsConnector::new(connector);
+    let tls_connector =
+        MakeRustlsConnect::new(get_tls_client_config(&ServerCertVerification::None).unwrap());
     let url = pgsql_url();
     let (client, conn) = tokio_postgres::Config::from_str(&url)
         .unwrap()
@@ -3219,11 +3780,8 @@ async fn postgresql_toast_update_key() {
 async fn postgresql_toast_update_not_key() {
     readyset_tracing::init_test_logging();
 
-    let connector = native_tls::TlsConnector::builder()
-        .danger_accept_invalid_certs(true)
-        .build()
-        .unwrap();
-    let tls_connector = postgres_native_tls::MakeTlsConnector::new(connector);
+    let tls_connector =
+        MakeRustlsConnect::new(get_tls_client_config(&ServerCertVerification::None).unwrap());
     let url = pgsql_url();
     let (client, conn) = tokio_postgres::Config::from_str(&url)
         .unwrap()
@@ -3313,10 +3871,7 @@ async fn pgsql_unsupported() {
         .unwrap();
 
     let non_replicated_rels = ctx.noria.non_replicated_relations().await.unwrap();
-    let relation = Relation {
-        schema: Some("public".into()),
-        name: "t".into(),
-    };
+    let relation = Relation::new(Some("public".into()), "t".into());
     assert!(non_replicated_rels.contains(&NonReplicatedRelation::new(relation)));
 
     // Replicate a new unsupported table
@@ -3324,8 +3879,7 @@ async fn pgsql_unsupported() {
 
     eventually! {
         let non_replicated_rels = ctx.noria.non_replicated_relations().await.unwrap();
-        let relation = Relation{schema: Some("public".into()),
-            name: "t2".into() };
+        let relation = Relation::new(Some("public".into()), "t2".into());
         non_replicated_rels.contains(&NonReplicatedRelation::new(relation)
 
         )
@@ -3444,10 +3998,7 @@ async fn pgsql_dont_replicate_partitioned_table() {
         .unwrap();
 
     ctx.noria.table("t").await.unwrap_err();
-    let relation = Relation {
-        schema: Some("public".into()),
-        name: "t".into(),
-    };
+    let relation = Relation::new(Some("public".into()), "t".into());
 
     assert!(ctx
         .noria
@@ -3457,17 +4008,11 @@ async fn pgsql_dont_replicate_partitioned_table() {
         .contains(&NonReplicatedRelation::new(relation.clone())));
 
     ctx.noria
-        .table(Relation {
-            schema: Some("public".into()),
-            name: "t_true".into(),
-        })
+        .table(Relation::new(Some("public".into()), "t_true".into()))
         .await
         .unwrap();
     ctx.noria
-        .table(Relation {
-            schema: Some("public".into()),
-            name: "t_false".into(),
-        })
+        .table(Relation::new(Some("public".into()), "t_false".into()))
         .await
         .unwrap();
 
@@ -3494,10 +4039,7 @@ async fn pgsql_dont_replicate_partitioned_table() {
         .query("CREATE TABLE t2 (key int, val int) PARTITION BY RANGE (key)")
         .await
         .unwrap();
-    let relation = Relation {
-        schema: Some("public".into()),
-        name: "t2".into(),
-    };
+    let relation = Relation::new(Some("public".into()), "t2".into());
     eventually! {
         ctx
             .noria
@@ -3546,10 +4088,7 @@ async fn pgsql_dont_replicate_generated_columns() {
         .await
         .unwrap();
 
-    let snapshot_rel = Relation {
-        schema: Some("public".into()),
-        name: "t_snapshot".into(),
-    };
+    let snapshot_rel = Relation::new(Some("public".into()), "t_snapshot".into());
     ctx.noria.table(snapshot_rel.clone()).await.unwrap_err();
     assert_eq!(
         ctx.noria
@@ -3571,10 +4110,7 @@ async fn pgsql_dont_replicate_generated_columns() {
         .await
         .unwrap();
 
-    let streaming_rel = Relation {
-        schema: Some("public".into()),
-        name: "t_streaming".into(),
-    };
+    let streaming_rel = Relation::new(Some("public".into()), "t_streaming".into());
     eventually! {
         ctx.noria
             .non_replicated_relations()
@@ -3639,10 +4175,7 @@ async fn mysql_dont_replicate_unsupported_storage_engine() {
         .unwrap();
 
     ctx.noria.table("t").await.unwrap_err();
-    let relation = Relation {
-        schema: Some("public".into()),
-        name: "t".into(),
-    };
+    let relation = Relation::new(Some("public".into()), "t".into());
 
     assert!(ctx
         .noria
@@ -3658,10 +4191,7 @@ async fn mysql_dont_replicate_unsupported_storage_engine() {
         )
         .await
         .unwrap();
-    let relation = Relation {
-        schema: Some("public".into()),
-        name: "t2".into(),
-    };
+    let relation = Relation::new(Some("public".into()), "t2".into());
     eventually! {
         let nrr = ctx
             .noria
@@ -3709,15 +4239,9 @@ async fn mysql_dont_enforce_fk_replication() {
         .await
         .unwrap();
 
-    let t_parent = Relation {
-        schema: Some("public".into()),
-        name: "t_parent".into(),
-    };
+    let t_parent = Relation::new(Some("public".into()), "t_parent".into());
 
-    let t_child = Relation {
-        schema: Some("public".into()),
-        name: "t_child".into(),
-    };
+    let t_child = Relation::new(Some("public".into()), "t_child".into());
     assert!(ctx
         .noria
         .non_replicated_relations()
@@ -3731,10 +4255,7 @@ async fn mysql_dont_enforce_fk_replication() {
         .query("CREATE TABLE t_child2 (y INT, FOREIGN KEY (y) REFERENCES t_parent(x));")
         .await
         .unwrap();
-    let t_child2 = Relation {
-        schema: Some("public".into()),
-        name: "t_child2".into(),
-    };
+    let t_child2 = Relation::new(Some("public".into()), "t_child2".into());
     eventually! {
         ctx.noria.tables().await.unwrap().contains_key(&t_child2)
     }
@@ -3855,10 +4376,7 @@ async fn fk_resnapshot_inner(url: &str) -> ReadySetResult<()> {
         "Snapshot1",
         &[&[DfValue::Int(1), DfValue::Int(1)]],
     );
-    let fk_relation = Relation {
-        schema: Some("public".into()),
-        name: "fk_table1".into(),
-    };
+    let fk_relation = Relation::new(Some("public".into()), "fk_table1".into());
     let tables = ctx.noria.tables().await.unwrap();
     let table_index_first_snapshot = tables.get(&fk_relation).unwrap();
 
@@ -3939,10 +4457,7 @@ async fn mysql_handle_dml_in_statement_events() {
     // 2. There is a cache created on previous step
     let tables = ctx.noria.tables().await.unwrap();
     let caches = ctx.noria.views().await.unwrap();
-    let relation = Relation {
-        schema: Some("public".into()),
-        name: "stmt_table".into(),
-    };
+    let relation = Relation::new(Some("public".into()), "stmt_table".into());
     assert!(tables.contains_key(&relation));
     assert_eq!(caches.len(), 1);
 
@@ -3984,9 +4499,23 @@ async fn mysql_replicate_json_field() {
             INSERT INTO j_table (id, data, c) VALUES (1, '{\"age\": 30, \"car\": [\"Ford\", \"BMW\", \"Fiat\"], \"name\": \"John\"}', 'A');
             INSERT INTO j_table (id, data, c) VALUES (2, '{\"car\": [\"Ford\", \"BMW\", \"Fiat\"], \"name\": \"John\", \"age\":30}', 'A');
             INSERT INTO j_table (id, data, c) VALUES (3, '{\"amount\": {\"amount\": \"0.0\", \"currency\": \"USD\"}, \"is_custom\": false, \"description\": \"My Description\", \"amount_formatted\": \"$0.00\"}', 'A');
-            INSERT INTO j_table (id, data, c) VALUES (4, NULL, 'A');",
+            INSERT INTO j_table (id, data, c) VALUES (4, NULL, 'A');
+            INSERT INTO j_table (id, data, c) VALUES (5, '{\"zeta\":1,\"alpha\":2,\"middle\":{\"z\":1,\"a\":2,\"m\":3}}', 'A');
+            INSERT INTO j_table (id, data, c) VALUES (6, '{\"10\":\"ten\",\"2\":\"two\",\"1\":\"one\",\"20\":\"twenty\"}', 'A');
+            INSERT INTO j_table (id, data, c) VALUES (7, JSON_ARRAY(CAST('2024-01-01' AS DATE), CAST('2024-01-01 00:00:00' AS DATETIME)), 'A');
+            INSERT INTO j_table (id, data, c) VALUES (9, JSON_ARRAY(1e15, 1e-7, 1e30, 1.5e0, 100e0, CAST(1.50 AS DECIMAL(4,2))), 'A');",
         )
         .await
+        .unwrap();
+
+    // How doubles print inside JSON depends on the MySQL version, so expect what the server prints.
+    let DbConnection::MySQL(conn) = &mut client else {
+        unreachable!("mysql_replicate_json_field runs against MySQL")
+    };
+    let doubles: String = conn
+        .query_first("SELECT data FROM j_table WHERE id = 9")
+        .await
+        .unwrap()
         .unwrap();
 
     let (mut ctx, shutdown_tx) = TestHandle::start_noria(url.to_string(), None)
@@ -4006,7 +4535,7 @@ async fn mysql_replicate_json_field() {
         &[
             DfValue::Int(1),
             DfValue::Text(
-                "{\"age\":30,\"car\":[\"Ford\",\"BMW\",\"Fiat\"],\"name\":\"John\"}"
+                "{\"age\": 30, \"car\": [\"Ford\", \"BMW\", \"Fiat\"], \"name\": \"John\"}"
                     .into(),
             ),
             DfValue::Text("A".into()),
@@ -4014,7 +4543,7 @@ async fn mysql_replicate_json_field() {
         &[
             DfValue::Int(2),
             DfValue::Text(
-                "{\"age\":30,\"car\":[\"Ford\",\"BMW\",\"Fiat\"],\"name\":\"John\"}"
+                "{\"age\": 30, \"car\": [\"Ford\", \"BMW\", \"Fiat\"], \"name\": \"John\"}"
                     .into(),
             ),
             DfValue::Text("A".into()),
@@ -4022,17 +4551,43 @@ async fn mysql_replicate_json_field() {
         &[
             DfValue::Int(3),
             DfValue::Text(
-                "{\"amount\":{\"amount\":\"0.0\",\"currency\":\"USD\"},\"amount_formatted\":\"$0.00\",\"description\":\"My Description\",\"is_custom\":false}"
+                "{\"amount\": {\"amount\": \"0.0\", \"currency\": \"USD\"}, \"is_custom\": false, \"description\": \"My Description\", \"amount_formatted\": \"$0.00\"}"
                     .into(),
             ),
             DfValue::Text("A".into()),
         ],
         &[DfValue::Int(4), DfValue::None, DfValue::Text("A".into())],
+        &[
+            DfValue::Int(5),
+            DfValue::Text(
+                "{\"zeta\": 1, \"alpha\": 2, \"middle\": {\"a\": 2, \"m\": 3, \"z\": 1}}"
+                    .into(),
+            ),
+            DfValue::Text("A".into()),
+        ],
+        &[
+            DfValue::Int(6),
+            DfValue::Text(
+                "{\"1\": \"one\", \"2\": \"two\", \"10\": \"ten\", \"20\": \"twenty\"}"
+                    .into(),
+            ),
+            DfValue::Text("A".into()),
+        ],
+        &[
+            DfValue::Int(7),
+            DfValue::Text("[\"2024-01-01\", \"2024-01-01 00:00:00.000000\"]".into()),
+            DfValue::Text("A".into()),
+        ],
+        &[
+            DfValue::Int(9),
+            DfValue::Text(doubles.as_str().into()),
+            DfValue::Text("A".into()),
+        ],
     ],);
 
     // Update the JSON data
     client
-        .query("UPDATE j_table SET c = 'B' WHERE id IN (1, 2, 3, 4);")
+        .query("UPDATE j_table SET c = 'B' WHERE id IN (1, 2, 3, 4, 5, 6, 7, 9); INSERT INTO j_table (id, data, c) VALUES (8, JSON_ARRAY(CAST('2024-01-01' AS DATE), CAST('2024-01-01 00:00:00' AS DATETIME)), 'B');")
         .await
         .unwrap();
 
@@ -4043,7 +4598,7 @@ async fn mysql_replicate_json_field() {
         &[
             DfValue::Int(1),
             DfValue::Text(
-                "{\"age\":30,\"car\":[\"Ford\",\"BMW\",\"Fiat\"],\"name\":\"John\"}"
+                "{\"age\": 30, \"car\": [\"Ford\", \"BMW\", \"Fiat\"], \"name\": \"John\"}"
                     .into(),
             ),
             DfValue::Text("B".into()),
@@ -4051,7 +4606,7 @@ async fn mysql_replicate_json_field() {
         &[
             DfValue::Int(2),
             DfValue::Text(
-                "{\"age\":30,\"car\":[\"Ford\",\"BMW\",\"Fiat\"],\"name\":\"John\"}"
+                "{\"age\": 30, \"car\": [\"Ford\", \"BMW\", \"Fiat\"], \"name\": \"John\"}"
                     .into(),
             ),
             DfValue::Text("B".into()),
@@ -4059,12 +4614,43 @@ async fn mysql_replicate_json_field() {
         &[
             DfValue::Int(3),
             DfValue::Text(
-                "{\"amount\":{\"amount\":\"0.0\",\"currency\":\"USD\"},\"amount_formatted\":\"$0.00\",\"description\":\"My Description\",\"is_custom\":false}"
+                "{\"amount\": {\"amount\": \"0.0\", \"currency\": \"USD\"}, \"is_custom\": false, \"description\": \"My Description\", \"amount_formatted\": \"$0.00\"}"
                     .into(),
             ),
             DfValue::Text("B".into()),
         ],
         &[DfValue::Int(4), DfValue::None, DfValue::Text("B".into())],
+        &[
+            DfValue::Int(5),
+            DfValue::Text(
+                "{\"zeta\": 1, \"alpha\": 2, \"middle\": {\"a\": 2, \"m\": 3, \"z\": 1}}"
+                    .into(),
+            ),
+            DfValue::Text("B".into()),
+        ],
+        &[
+            DfValue::Int(6),
+            DfValue::Text(
+                "{\"1\": \"one\", \"2\": \"two\", \"10\": \"ten\", \"20\": \"twenty\"}"
+                    .into(),
+            ),
+            DfValue::Text("B".into()),
+        ],
+        &[
+            DfValue::Int(7),
+            DfValue::Text("[\"2024-01-01\", \"2024-01-01 00:00:00.000000\"]".into()),
+            DfValue::Text("B".into()),
+        ],
+        &[
+            DfValue::Int(8),
+            DfValue::Text("[\"2024-01-01\", \"2024-01-01 00:00:00.000000\"]".into()),
+            DfValue::Text("B".into()),
+        ],
+        &[
+            DfValue::Int(9),
+            DfValue::Text(doubles.as_str().into()),
+            DfValue::Text("B".into()),
+        ],
     ],);
 
     shutdown_tx.shutdown().await;
@@ -4109,14 +4695,8 @@ async fn alter_readyset_add_table_replication_tables() {
     ctx.assert_table_missing("public", "filter_t2").await;
     ctx.assert_table_missing("noria2", "filter_t4").await;
 
-    let table_2 = Relation {
-        schema: Some("public".into()),
-        name: "filter_t2".into(),
-    };
-    let table_4 = Relation {
-        schema: Some("noria2".into()),
-        name: "filter_t4".into(),
-    };
+    let table_2 = Relation::new(Some("public".into()), "filter_t2".into());
+    let table_4 = Relation::new(Some("noria2".into()), "filter_t4".into());
     ctx.replicator_tx
         .as_ref()
         .unwrap()
@@ -4185,18 +4765,9 @@ async fn alter_readyset_add_table_replication_tables_ignore() {
     ctx.assert_table_missing("noria2", "filter_t3").await;
     ctx.assert_table_exists("noria2", "filter_t4").await;
 
-    let table_1 = Relation {
-        schema: Some("public".into()),
-        name: "filter_t1".into(),
-    };
-    let table_2 = Relation {
-        schema: Some("public".into()),
-        name: "filter_t2".into(),
-    };
-    let table_3 = Relation {
-        schema: Some("noria2".into()),
-        name: "filter_t3".into(),
-    };
+    let table_1 = Relation::new(Some("public".into()), "filter_t1".into());
+    let table_2 = Relation::new(Some("public".into()), "filter_t2".into());
+    let table_3 = Relation::new(Some("noria2".into()), "filter_t3".into());
     ctx.replicator_tx
         .as_ref()
         .unwrap()
@@ -4323,6 +4894,87 @@ async fn mysql_minimal_row_based_replication() {
     check_results!(ctx, "pk", "pk_delete", &[]);
 
     shutdown_tx.shutdown().await;
+}
+
+/// Replicated updates and deletes must find rows by key when the primary key lists its columns in a
+/// different order than the table, including when the key read in table order matches another row.
+async fn key_order_replication_inner(url: &str, session_setup: &str, text: fn(&str) -> DfValue) {
+    readyset_tracing::init_test_logging();
+    let mut client = DbConnection::connect(url).await.unwrap();
+    client
+        .query(
+            "DROP TABLE IF EXISTS key_order_ba;
+            CREATE TABLE key_order_ba (a int, b int, c int, PRIMARY KEY (b, a));
+            INSERT INTO key_order_ba VALUES (1, 2, 0), (2, 1, 0), (3, 4, 0), (4, 3, 0), (5, 6, 0);
+            DROP TABLE IF EXISTS key_order_ca;
+            CREATE TABLE key_order_ca (a int, b int, c varchar(10), PRIMARY KEY (c, a));
+            INSERT INTO key_order_ca VALUES (1, 0, 'x'), (2, 0, 'y'), (3, 0, 'z');",
+        )
+        .await
+        .unwrap();
+    if !session_setup.is_empty() {
+        client.query(session_setup).await.unwrap();
+    }
+
+    let (mut ctx, shutdown_tx) = TestHandle::start_noria(url.to_string(), None)
+        .await
+        .unwrap();
+    ctx.controller_rx
+        .as_mut()
+        .unwrap()
+        .snapshot_completed()
+        .await
+        .unwrap();
+
+    client
+        .query(
+            "UPDATE key_order_ba SET c = 1 WHERE a = 3 AND b = 4;
+            DELETE FROM key_order_ba WHERE a = 1 AND b = 2;
+            DELETE FROM key_order_ba WHERE a = 5 AND b = 6;
+            UPDATE key_order_ca SET b = 1 WHERE a = 1;
+            DELETE FROM key_order_ca WHERE a = 2;",
+        )
+        .await
+        .unwrap();
+
+    let int = DfValue::from;
+    check_results!(
+        ctx,
+        "key_order_ba",
+        "key_order_ba",
+        &[
+            &[int(2), int(1), int(0)],
+            &[int(3), int(4), int(1)],
+            &[int(4), int(3), int(0)],
+        ],
+    );
+    check_results!(
+        ctx,
+        "key_order_ca",
+        "key_order_ca",
+        &[&[int(1), int(1), text("x")], &[int(3), int(0), text("z")]],
+    );
+
+    client.stop().await;
+    ctx.stop().await;
+    shutdown_tx.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[tags(serial, slow)]
+#[upstream(postgres)]
+async fn pgsql_key_order_replication() {
+    key_order_replication_inner(&pgsql_url(), "", |s| DfValue::from(s)).await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[tags(serial, slow)]
+#[upstream(mysql)]
+async fn mysql_minimal_row_key_order_replication() {
+    key_order_replication_inner(&mysql_url(), "SET binlog_row_image = minimal;", |s| {
+        DfValue::from_str_and_collation(s, Collation::Utf8AiCi)
+    })
+    .await
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -4582,6 +5234,163 @@ async fn mysql_minimal_row_based_blob() {
     shutdown_tx.shutdown().await;
 }
 
+/// Row events replicate into the right columns under `binlog_row_metadata = FULL`, which names
+/// row columns after the table's columns. `brm_names` has column names that look like the
+/// positional names `MINIMAL` metadata yields, in the opposite order.
+async fn mysql_binlog_row_metadata_full_inner(row_image: &str) {
+    readyset_tracing::init_test_logging();
+    let url = mysql_url();
+    let mut client = DbConnection::connect(&url).await.unwrap();
+    client
+        .query(&format!("SET binlog_row_image = {row_image}"))
+        .await
+        .unwrap();
+    client
+        .query(
+            "CREATE TABLE brm (
+                id INT PRIMARY KEY, name VARCHAR(10), qty INT UNSIGNED,
+                kind ENUM('x', 'y') DEFAULT 'x'
+            );
+            CREATE TABLE brm_names (`@1` INT, `@0` VARCHAR(10), b INT);
+            INSERT INTO brm VALUES (1, 'one', 10, 'y');
+            INSERT INTO brm_names VALUES (1, 'a', NULL);",
+        )
+        .await
+        .unwrap();
+
+    let (mut ctx, shutdown_tx) = TestHandle::start_noria(url.to_string(), None)
+        .await
+        .unwrap();
+    ctx.controller_rx
+        .as_mut()
+        .unwrap()
+        .snapshot_completed()
+        .await
+        .unwrap();
+
+    let text = |s: &str| DfValue::from_str_and_collation(s, Collation::Utf8AiCi);
+    let int = DfValue::Int;
+    let uint = DfValue::UnsignedInt;
+    let null = DfValue::None;
+
+    client
+        .query(
+            "INSERT INTO brm (id, name, qty) VALUES (2, NULL, 20), (3, 'three', NULL);
+            INSERT INTO brm_names (`@1`, b) VALUES (2, 5);",
+        )
+        .await
+        .unwrap();
+    check_results!(
+        ctx,
+        "brm",
+        "brm insert",
+        &[
+            &[int(1), text("one"), uint(10), int(2)],
+            &[int(2), null.clone(), uint(20), int(1)],
+            &[int(3), text("three"), null.clone(), int(1)],
+        ]
+    );
+    check_results!(
+        ctx,
+        "brm_names",
+        "brm_names insert",
+        &[
+            &[int(1), text("a"), null.clone()],
+            &[int(2), null.clone(), int(5)],
+        ]
+    );
+
+    client
+        .query(
+            "UPDATE brm SET qty = 11 WHERE id = 1;
+            UPDATE brm SET name = NULL, kind = 'y' WHERE id = 3;
+            UPDATE brm SET name = 'two' WHERE id = 2;
+            UPDATE brm_names SET b = 7 WHERE `@1` = 1;
+            UPDATE brm_names SET `@0` = 'c' WHERE `@1` = 2;",
+        )
+        .await
+        .unwrap();
+    check_results!(
+        ctx,
+        "brm",
+        "brm update",
+        &[
+            &[int(1), text("one"), uint(11), int(2)],
+            &[int(2), text("two"), uint(20), int(1)],
+            &[int(3), null.clone(), null.clone(), int(2)],
+        ]
+    );
+    check_results!(
+        ctx,
+        "brm_names",
+        "brm_names update",
+        &[&[int(1), text("a"), int(7)], &[int(2), text("c"), int(5)]]
+    );
+
+    client
+        .query("DELETE FROM brm WHERE id = 2; DELETE FROM brm_names WHERE `@1` = 1;")
+        .await
+        .unwrap();
+    check_results!(
+        ctx,
+        "brm",
+        "brm delete",
+        &[
+            &[int(1), text("one"), uint(11), int(2)],
+            &[int(3), null.clone(), null.clone(), int(2)],
+        ]
+    );
+    check_results!(
+        ctx,
+        "brm_names",
+        "brm_names delete",
+        &[&[int(2), text("c"), int(5)]]
+    );
+
+    client.stop().await;
+    ctx.stop().await;
+    shutdown_tx.shutdown().await;
+}
+
+/// Runs `test` with the upstream's `binlog_row_metadata` set to `FULL`, then restores the original
+/// value, even if `test` panics.
+async fn with_full_binlog_row_metadata(test: impl Future<Output = ()>) {
+    let opts = mysql_async::Opts::from_url(&mysql_url()).unwrap();
+    let opts = mysql_async::OptsBuilder::from_opts(opts).db_name(None::<String>);
+    let mut upstream = mysql_async::Conn::new(opts).await.unwrap();
+    let original: String = upstream
+        .query_first("SELECT @@GLOBAL.binlog_row_metadata")
+        .await
+        .unwrap()
+        .unwrap();
+    upstream
+        .query_drop("SET GLOBAL binlog_row_metadata = FULL")
+        .await
+        .unwrap();
+    let result = AssertUnwindSafe(test).catch_unwind().await;
+    upstream
+        .exec_drop("SET GLOBAL binlog_row_metadata = ?", (original,))
+        .await
+        .unwrap();
+    if let Err(panic) = result {
+        std::panic::resume_unwind(panic);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[tags(serial, slow)]
+#[upstream(mysql, modern)]
+async fn mysql_binlog_row_metadata_full() {
+    with_full_binlog_row_metadata(mysql_binlog_row_metadata_full_inner("FULL")).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[tags(serial, slow)]
+#[upstream(mysql, modern)]
+async fn mysql_binlog_row_metadata_full_with_minimal_row_image() {
+    with_full_binlog_row_metadata(mysql_binlog_row_metadata_full_inner("MINIMAL")).await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 #[tags(serial, slow)]
 #[upstream(mysql)]
@@ -4631,17 +5440,14 @@ async fn alter_table_add_key_mysql() {
     // 2. There is a cache created on previous step
     let tables = ctx.noria.tables().await.unwrap();
     let caches = ctx.noria.views().await.unwrap();
-    let relation = Relation {
-        schema: Some("public".into()),
-        name: "test_alter_table_add_key".into(),
-    };
+    let relation = Relation::new(Some("public".into()), "test_alter_table_add_key".into());
     assert!(tables.contains_key(&relation));
     assert_eq!(caches.len(), 1);
     let table_id = tables.get(&relation).unwrap();
-    let bogus_table = Relation {
-        schema: Some("public".into()),
-        name: "test_alter_table_add_key_bogus".into(),
-    };
+    let bogus_table = Relation::new(
+        Some("public".into()),
+        "test_alter_table_add_key_bogus".into(),
+    );
     let bogus_table_id = tables.get(&bogus_table).unwrap();
 
     let verify_tables_and_caches =
@@ -4901,20 +5707,15 @@ async fn mysql_batch_replication_then_crash_recovery() {
         .unwrap();
 
     // Verify snapshot
-    ctx.get_results(
-        "batch_then_crash",
-        &[&[DfValue::Int(0), DfValue::Int(100)]],
-    )
-    .await
-    .unwrap();
+    ctx.get_results("batch_then_crash", &[&[DfValue::Int(0), DfValue::Int(100)]])
+        .await
+        .unwrap();
 
     // Transaction A: 5 rows, committed normally (no failpoint yet)
     client.query("START TRANSACTION;").await.unwrap();
     for i in 1..=5 {
         client
-            .query(&format!(
-                "INSERT INTO batch_then_crash VALUES ({i}, {i});"
-            ))
+            .query(&format!("INSERT INTO batch_then_crash VALUES ({i}, {i});"))
             .await
             .unwrap();
     }
@@ -4943,10 +5744,7 @@ async fn mysql_batch_replication_then_crash_recovery() {
 
     fail::cfg_callback(failpoints::MYSQL_GTID_ROW_EVENT, move || {
         let count = BATCH_ROW_EVENT_COUNT.fetch_add(1, Ordering::SeqCst);
-        info!(
-            "FAILPOINT: batch-then-crash row event, count={}",
-            count + 1
-        );
+        info!("FAILPOINT: batch-then-crash row event, count={}", count + 1);
         if count >= 3 {
             panic!("Injected crash after {} row events", count + 1);
         }
@@ -4959,9 +5757,7 @@ async fn mysql_batch_replication_then_crash_recovery() {
     client.query("START TRANSACTION;").await.unwrap();
     for i in 6..=10 {
         client
-            .query(&format!(
-                "INSERT INTO batch_then_crash VALUES ({i}, {i});"
-            ))
+            .query(&format!("INSERT INTO batch_then_crash VALUES ({i}, {i});"))
             .await
             .unwrap();
     }
@@ -5080,12 +5876,9 @@ async fn mysql_group_commit_crash_recovery() {
         ..Default::default()
     };
 
-    let (mut ctx, shutdown_tx) = TestHandle::start_noria(
-        url.to_string(),
-        Some(config),
-    )
-    .await
-    .unwrap();
+    let (mut ctx, shutdown_tx) = TestHandle::start_noria(url.to_string(), Some(config))
+        .await
+        .unwrap();
     ctx.controller_rx
         .as_mut()
         .unwrap()
@@ -5142,10 +5935,7 @@ async fn mysql_group_commit_crash_recovery() {
 
     fail::cfg_callback(failpoints::MYSQL_GTID_ROW_EVENT, move || {
         let count = GC_ROW_EVENT_COUNT.fetch_add(1, Ordering::SeqCst);
-        info!(
-            "FAILPOINT: gc-crash row event, count={}",
-            count + 1
-        );
+        info!("FAILPOINT: gc-crash row event, count={}", count + 1);
         if count >= 3 {
             panic!("Injected crash after {} row events", count + 1);
         }
@@ -5285,17 +6075,14 @@ async fn alter_table_add_key_postgres() {
     // 2. There is a cache created on previous step
     let tables = ctx.noria.tables().await.unwrap();
     let caches = ctx.noria.views().await.unwrap();
-    let relation = Relation {
-        schema: Some("public".into()),
-        name: "test_alter_table_add_key".into(),
-    };
+    let relation = Relation::new(Some("public".into()), "test_alter_table_add_key".into());
     assert!(tables.contains_key(&relation));
     assert_eq!(caches.len(), 1);
     let table_id = tables.get(&relation).unwrap();
-    let bogus_table = Relation {
-        schema: Some("public".into()),
-        name: "test_alter_table_add_key_bogus".into(),
-    };
+    let bogus_table = Relation::new(
+        Some("public".into()),
+        "test_alter_table_add_key_bogus".into(),
+    );
     let bogus_table_id = tables.get(&bogus_table).unwrap();
 
     let verify_tables_and_caches =
@@ -5507,7 +6294,7 @@ async fn mysql_compressed_transaction_flushes_group_commit() {
     // Data should NOT be visible yet — the group has 2 transactions,
     // below the max_trx threshold of 3.
     sleep(Duration::from_secs(2)).await;
-    let result = ctx.get_results_inner("gc_compress_test").await;
+    let result = ctx.get_results_inner(None, "gc_compress_test").await;
     assert!(
         result.is_err() || result.unwrap().is_empty(),
         "expected no rows before group commit flush"
@@ -5653,17 +6440,11 @@ async fn get_results_for_query_inner(
         .extend_recipe(ChangeList::from_changes(
             vec![
                 Change::Drop {
-                    name: Relation {
-                        schema: Some("public".into()),
-                        name: cache_name.into(),
-                    },
+                    name: Relation::new(Some("public".into()), cache_name.into()),
                     if_exists: true,
                 },
                 Change::CreateCache(CreateCache {
-                    name: Some(Relation {
-                        schema: Some("public".into()),
-                        name: cache_name.into(),
-                    }),
+                    name: Some(Relation::new(Some("public".into()), cache_name.into())),
                     statement: Box::new(
                         parse_select(readyset_sql::Dialect::MySQL, select_stmt).unwrap(),
                     ),
@@ -5678,10 +6459,7 @@ async fn get_results_for_query_inner(
     let mut getter = ctx
         .controller()
         .await
-        .view(Relation {
-            schema: Some("public".into()),
-            name: cache_name.into(),
-        })
+        .view(Relation::new(Some("public".into()), cache_name.into()))
         .await?
         .into_reader_handle()
         .unwrap();
@@ -5769,9 +6547,7 @@ async fn mysql_invisible_column_inner() {
 
     // 3) Replication: insert a new row via binlog and verify both caches update
     client
-        .query(
-            "INSERT INTO `invisible_col` (id, visible_col, hidden_col) VALUES (3, 30, 300);",
-        )
+        .query("INSERT INTO `invisible_col` (id, visible_col, hidden_col) VALUES (3, 30, 300);")
         .await
         .unwrap();
 
@@ -5908,7 +6684,7 @@ async fn pgsql_group_commit_coalesces_transactions() {
     // timeout cannot fire and confound the test.
     let poll_deadline = Instant::now() + Duration::from_secs(3);
     while Instant::now() < poll_deadline {
-        if let Ok(rows) = ctx.get_results_inner("gc_coal_test").await {
+        if let Ok(rows) = ctx.get_results_inner(None, "gc_coal_test").await {
             assert_eq!(
                 rows.len(),
                 1,
@@ -5937,6 +6713,180 @@ async fn pgsql_group_commit_coalesces_transactions() {
         ]
     );
 
+    shutdown_tx.shutdown().await;
+}
+
+/// A write to one table also advances the replication offset recorded for the tables it leaves
+/// alone, so that every table restarts from a recent position.
+#[tokio::test(flavor = "multi_thread")]
+#[tags(serial, slow)]
+#[upstream(postgres)]
+async fn pgsql_write_advances_offset_of_idle_tables() {
+    async fn offset_of(
+        ctx: &TestHandle,
+        table: &Relation,
+    ) -> replication_offset::ReplicationOffset {
+        let offsets = ctx
+            .controller()
+            .await
+            .replication_offsets(None)
+            .await
+            .unwrap();
+        offsets.tables.get(table).unwrap().clone().unwrap()
+    }
+
+    readyset_tracing::init_test_logging();
+    let url = pgsql_url();
+    let mut client = DbConnection::connect(&url).await.unwrap();
+    client
+        .query(
+            "DROP TABLE IF EXISTS offset_hot CASCADE;
+             DROP TABLE IF EXISTS offset_idle CASCADE;
+             CREATE TABLE offset_hot (id INT PRIMARY KEY);
+             CREATE TABLE offset_idle (id INT PRIMARY KEY);",
+        )
+        .await
+        .unwrap();
+    let (mut ctx, shutdown_tx) = TestHandle::start_noria(url.to_string(), None)
+        .await
+        .unwrap();
+    ctx.controller_rx
+        .as_mut()
+        .unwrap()
+        .snapshot_completed()
+        .await
+        .unwrap();
+
+    let idle = Relation::new(Some("public".into()), "offset_idle".into());
+    let before = offset_of(&ctx, &idle).await;
+    client
+        .query("INSERT INTO offset_hot VALUES (1)")
+        .await
+        .unwrap();
+    eventually!(attempts: 40, sleep: Duration::from_millis(250), {
+        offset_of(&ctx, &idle).await > before
+    });
+
+    client.stop().await;
+    ctx.stop().await;
+    shutdown_tx.shutdown().await;
+}
+
+async fn table_offset(ctx: &TestHandle, table: &str) -> replication_offset::ReplicationOffset {
+    let offsets = ctx
+        .controller()
+        .await
+        .replication_offsets(None)
+        .await
+        .unwrap();
+    let table = Relation::new(Some("public".into()), table.into());
+    offsets.tables.get(&table).unwrap().clone().unwrap()
+}
+
+/// Replicates the tables `offset_hot` and `offset_idle`, flushing each commit on its own, with a
+/// log position due every `status_update_interval_secs`.
+async fn replicate_hot_and_idle_tables(
+    status_update_interval_secs: u16,
+) -> (TestHandle, ShutdownSender, DbConnection) {
+    readyset_tracing::init_test_logging();
+    let url = pgsql_url();
+    let mut client = DbConnection::connect(&url).await.unwrap();
+    client
+        .query(
+            "DROP TABLE IF EXISTS offset_hot CASCADE;
+             DROP TABLE IF EXISTS offset_idle CASCADE;
+             CREATE TABLE offset_hot (id INT PRIMARY KEY);
+             CREATE TABLE offset_idle (id INT PRIMARY KEY);",
+        )
+        .await
+        .unwrap();
+    let config = Config {
+        status_update_interval_secs,
+        group_commit_max_trx: 1,
+        ..Default::default()
+    };
+    let (mut ctx, shutdown_tx) = TestHandle::start_noria(url, Some(config)).await.unwrap();
+    ctx.controller_rx
+        .as_mut()
+        .unwrap()
+        .snapshot_completed()
+        .await
+        .unwrap();
+    (ctx, shutdown_tx, client)
+}
+
+/// Inserts `id` into `offset_hot` and waits for Readyset to apply it.
+async fn write_to_hot_table(ctx: &TestHandle, client: &mut DbConnection, id: i32) {
+    use replication_offset::postgres::{Lsn, PostgresPosition};
+
+    let DbConnection::PostgreSQL(pg, _) = &*client else {
+        unreachable!("connected to Postgres")
+    };
+    let wal_before: Lsn = pg
+        .query_one("SELECT pg_current_wal_lsn()::text", &[])
+        .await
+        .unwrap()
+        .get::<_, String>(0)
+        .parse()
+        .unwrap();
+    client
+        .query(&format!("INSERT INTO offset_hot VALUES ({id})"))
+        .await
+        .unwrap();
+    // The table is past the INSERT once its offset is of a commit logged after `wal_before`.
+    eventually!(attempts: 40, sleep: Duration::from_millis(250), {
+        let hot = table_offset(ctx, "offset_hot").await;
+        PostgresPosition::try_from(&hot).unwrap().commit_lsn.as_i64() > wal_before.as_i64()
+    });
+}
+
+/// Waits for `offset_idle` to be recorded at the replication offset of `offset_hot`, which is
+/// where a log position that came with the last write puts it.
+async fn idle_table_catches_up(ctx: &TestHandle) {
+    eventually!(attempts: 40, sleep: Duration::from_millis(250), {
+        table_offset(ctx, "offset_idle").await == table_offset(ctx, "offset_hot").await
+    });
+}
+
+/// A commit only carries a log position once per status update interval, so within the interval
+/// a write leaves the replication offset of an idle table alone.
+#[tokio::test(flavor = "multi_thread")]
+#[tags(serial, slow)]
+#[upstream(postgres)]
+async fn pgsql_idle_table_offset_waits_for_the_interval() {
+    let (ctx, shutdown_tx, mut client) = replicate_hot_and_idle_tables(60).await;
+
+    // The first commit carries a log position.
+    write_to_hot_table(&ctx, &mut client, 1).await;
+    idle_table_catches_up(&ctx).await;
+
+    let recorded = table_offset(&ctx, "offset_idle").await;
+    write_to_hot_table(&ctx, &mut client, 2).await;
+    // Long enough for a log position that came with the write to have been recorded.
+    sleep(Duration::from_millis(500)).await;
+    assert_eq!(table_offset(&ctx, "offset_idle").await, recorded);
+
+    client.stop().await;
+    ctx.stop().await;
+    shutdown_tx.shutdown().await;
+}
+
+/// A log position that a commit did not carry is reported once the stream goes idle, so an idle
+/// table does not stay behind.
+#[tokio::test(flavor = "multi_thread")]
+#[tags(serial, slow)]
+#[upstream(postgres)]
+async fn pgsql_idle_table_offset_follows_once_the_stream_is_idle() {
+    let (ctx, shutdown_tx, mut client) = replicate_hot_and_idle_tables(1).await;
+
+    write_to_hot_table(&ctx, &mut client, 1).await;
+    idle_table_catches_up(&ctx).await;
+
+    write_to_hot_table(&ctx, &mut client, 2).await;
+    idle_table_catches_up(&ctx).await;
+
+    client.stop().await;
+    ctx.stop().await;
     shutdown_tx.shutdown().await;
 }
 
@@ -6064,10 +7014,7 @@ async fn pgsql_truncate_during_group_commit() {
         .query("INSERT INTO gc_trunc_a VALUES (2, 20)")
         .await
         .unwrap();
-    client
-        .query("TRUNCATE TABLE gc_trunc_b")
-        .await
-        .unwrap();
+    client.query("TRUNCATE TABLE gc_trunc_b").await.unwrap();
 
     // Table A should have both rows (original + new insert).
     check_results!(
@@ -6252,15 +7199,12 @@ async fn pgsql_group_commit_truncate_preserves_pending_position() {
     // Capture the snapshot offset for gc_pos_a so we can verify later
     // that the test actually exercised the post-INSERT flush path (i.e.
     // that the offset advanced beyond the snapshot state).
-    let table_a = Relation {
-        schema: Some("public".into()),
-        name: "gc_pos_a".into(),
-    };
+    let table_a = Relation::new(Some("public".into()), "gc_pos_a".into());
     let snapshot_a_pos = {
         let offsets = ctx
             .controller()
             .await
-            .replication_offsets()
+            .replication_offsets(None)
             .await
             .expect("replication_offsets RPC");
         let a_offset = offsets
@@ -6321,10 +7265,7 @@ async fn pgsql_group_commit_truncate_preserves_pending_position() {
     // TRUNCATE. The flush is the critical code path exercised by this
     // test: BEGIN of this transaction clobbers `cur_pos` to
     // `(T2.final_lsn, 0)` before the Truncate arm is reached.
-    client
-        .query("TRUNCATE TABLE gc_pos_b")
-        .await
-        .unwrap();
+    client.query("TRUNCATE TABLE gc_pos_b").await.unwrap();
 
     // Wait for the replicator to hit the failpoint and panic, then stop
     // the replicator task so we can inspect the controller state without
@@ -6345,7 +7286,7 @@ async fn pgsql_group_commit_truncate_preserves_pending_position() {
     let offsets = ctx
         .controller()
         .await
-        .replication_offsets()
+        .replication_offsets(None)
         .await
         .expect("replication_offsets RPC");
     let a_offset = offsets
@@ -6371,5 +7312,204 @@ async fn pgsql_group_commit_truncate_preserves_pending_position() {
          non-zero lsn from the last fully-processed COMMIT, got {a_pos:?}",
     );
 
+    shutdown_tx.shutdown().await;
+}
+
+async fn query_lsn(pg: &tokio_postgres::Client, expr: &str) -> Lsn {
+    let row = pg
+        .query_one(&format!("SELECT ({expr})::text"), &[])
+        .await
+        .unwrap();
+    row.get::<_, String>(0).parse().unwrap()
+}
+
+async fn emit_write_marker(pg: &tokio_postgres::Client, transactional: bool) -> Lsn {
+    let emit = format!("pg_logical_emit_message({transactional}, '{WRITE_MARKER_PREFIX}', '')");
+    query_lsn(pg, &emit).await
+}
+
+/// A write marker's LSN is published only once the commits logged before it are applied, even
+/// when those commits are still waiting in the group commit window.
+#[tokio::test(flavor = "multi_thread")]
+#[tags(serial, slow)]
+#[upstream(postgres, 15)]
+async fn pgsql_write_marker_follows_pending_commits() {
+    write_marker_follows_pending_commits(false).await;
+}
+
+/// A transactional write marker is published once its own transaction commits.
+#[tokio::test(flavor = "multi_thread")]
+#[tags(serial, slow)]
+#[upstream(postgres, 15)]
+async fn pgsql_transactional_write_marker_follows_pending_commits() {
+    write_marker_follows_pending_commits(true).await;
+}
+
+/// The transaction of a transactional write marker carries a log position once per status update
+/// interval, so within the interval a marker leaves the replication offset of an idle table alone.
+#[tokio::test(flavor = "multi_thread")]
+#[tags(serial, slow)]
+#[upstream(postgres, 15)]
+async fn pgsql_transactional_write_marker_waits_for_the_interval() {
+    let (ctx, shutdown_tx, mut client) = replicate_hot_and_idle_tables(60).await;
+
+    // The first commit carries a log position.
+    write_to_hot_table(&ctx, &mut client, 1).await;
+    idle_table_catches_up(&ctx).await;
+
+    let recorded = table_offset(&ctx, "offset_idle").await;
+    let DbConnection::PostgreSQL(pg, _) = &client else {
+        unreachable!("connected to Postgres")
+    };
+    let marker_lsn = emit_write_marker(pg, true).await;
+    assert_eq!(
+        ctx.write_watermark
+            .wait_for(&WritePosition::Lsn(marker_lsn), Duration::from_secs(30))
+            .await,
+        WriteWait::Applied
+    );
+    assert_eq!(table_offset(&ctx, "offset_idle").await, recorded);
+
+    client.stop().await;
+    ctx.stop().await;
+    shutdown_tx.shutdown().await;
+}
+
+async fn write_marker_follows_pending_commits(transactional: bool) {
+    readyset_tracing::init_test_logging();
+    let url = pgsql_url();
+    let mut client = DbConnection::connect(&url).await.unwrap();
+    client
+        .query(
+            "DROP TABLE IF EXISTS write_marker_t CASCADE;
+             CREATE TABLE write_marker_t (id INT PRIMARY KEY, val INT);
+             INSERT INTO write_marker_t VALUES (1, 10);",
+        )
+        .await
+        .unwrap();
+
+    // A window far longer than the test keeps the INSERT below pending until the marker forces
+    // it out.
+    let config = Config {
+        group_commit_wait_us: 300_000_000,
+        ..Default::default()
+    };
+    let (mut ctx, shutdown_tx) = TestHandle::start_noria(url.to_string(), Some(config))
+        .await
+        .unwrap();
+    ctx.controller_rx
+        .as_mut()
+        .unwrap()
+        .snapshot_completed()
+        .await
+        .unwrap();
+
+    let DbConnection::PostgreSQL(pg, _) = &client else {
+        unreachable!("connected to Postgres")
+    };
+    let before_insert = query_lsn(pg, "pg_current_wal_lsn()").await;
+    pg.simple_query("INSERT INTO write_marker_t VALUES (2, 20)")
+        .await
+        .unwrap();
+    let marker_lsn = emit_write_marker(pg, transactional).await;
+
+    assert_eq!(
+        ctx.write_watermark
+            .wait_for(&WritePosition::Lsn(marker_lsn), Duration::from_secs(30))
+            .await,
+        WriteWait::Applied
+    );
+    // The stream carries the marker at the LSN Postgres returned to the writer.
+    assert_eq!(ctx.write_watermark.current_lsn(), Some(marker_lsn));
+
+    let offsets = ctx
+        .controller()
+        .await
+        .replication_offsets(None)
+        .await
+        .unwrap();
+    let table = Relation::new(Some("public".into()), "write_marker_t".into());
+    let table_pos =
+        PostgresPosition::try_from(offsets.tables.get(&table).unwrap().as_ref().unwrap()).unwrap();
+    assert!(
+        table_pos.commit_lsn.as_i64() > before_insert.as_i64(),
+        "the INSERT must be applied before its marker is published; table is at {table_pos}, \
+         INSERT was logged after {before_insert}"
+    );
+
+    client.stop().await;
+    ctx.stop().await;
+    shutdown_tx.shutdown().await;
+}
+
+/// A write marker is published once the caches over the written table hold the write, even when
+/// the write takes long to reach them.
+#[cfg(feature = "failure_injection")]
+#[tokio::test(flavor = "multi_thread")]
+#[tags(serial, slow)]
+#[upstream(postgres, 15)]
+async fn pgsql_write_marker_waits_for_caches() {
+    readyset_tracing::init_test_logging();
+    let url = pgsql_url();
+    let mut client = DbConnection::connect(&url).await.unwrap();
+    client
+        .query(
+            "DROP TABLE IF EXISTS marker_cache_t CASCADE;
+             CREATE TABLE marker_cache_t (id INT PRIMARY KEY, val INT);
+             INSERT INTO marker_cache_t VALUES (1, 10);",
+        )
+        .await
+        .unwrap();
+
+    let (mut ctx, shutdown_tx) = TestHandle::start_noria(url.to_string(), None)
+        .await
+        .unwrap();
+    ctx.controller_rx
+        .as_mut()
+        .unwrap()
+        .snapshot_completed()
+        .await
+        .unwrap();
+
+    let cache = "CREATE CACHE marker_cache_q FROM SELECT id FROM public.marker_cache_t";
+    let mut controller = ctx.controller().await;
+    controller
+        .extend_recipe(ChangeList::from_strings(vec![cache], Dialect::DEFAULT_POSTGRESQL).unwrap())
+        .await
+        .unwrap();
+    let mut getter = controller
+        .view("marker_cache_q")
+        .await
+        .unwrap()
+        .into_reader_handle()
+        .unwrap();
+
+    let DbConnection::PostgreSQL(pg, _) = &client else {
+        unreachable!("connected to Postgres")
+    };
+    // The delay outlasts the time an idle Postgres takes to flush a marker to the stream.
+    fail::cfg(failpoints::READER_HANDLE_PACKET, "sleep(500)").unwrap();
+    for id in 2..=4 {
+        pg.simple_query(&format!("INSERT INTO marker_cache_t VALUES ({id}, 0)"))
+            .await
+            .unwrap();
+        let marker_lsn = emit_write_marker(pg, false).await;
+        assert_eq!(
+            ctx.write_watermark
+                .wait_for(&WritePosition::Lsn(marker_lsn), Duration::from_secs(30))
+                .await,
+            WriteWait::Applied
+        );
+        let rows = getter
+            .lookup(&[0.into()], Dialect::DEFAULT_POSTGRESQL)
+            .await
+            .unwrap()
+            .into_vec();
+        assert_eq!(rows.len(), id, "the cache is behind its write marker");
+    }
+    fail::cfg(failpoints::READER_HANDLE_PACKET, "off").unwrap();
+
+    client.stop().await;
+    ctx.stop().await;
     shutdown_tx.shutdown().await;
 }

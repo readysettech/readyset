@@ -1,22 +1,25 @@
 use std::collections::{hash_map, HashMap, HashSet};
-use std::mem;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
+use std::{iter, mem};
 
 use async_trait::async_trait;
 use deadpool_postgres::{Manager, ManagerConfig, Pool, RecyclingMethod};
+use futures::stream::{self, StreamExt, TryStreamExt};
 use futures::FutureExt;
 use metrics::{counter, histogram};
 use mysql::prelude::Queryable;
 use mysql::{OptsBuilder, PoolConstraints, PoolOpts};
-use native_tls::Certificate;
-use postgres_native_tls::MakeTlsConnector;
 use postgres_protocol::escape::escape_literal;
+use sha2::{Digest, Sha256};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
+use tokio::sync::Semaphore;
+use tokio_postgres::error::SqlState;
+use tokio_postgres_rustls::MakeRustlsConnect;
 use tracing::{debug, error, info, info_span, trace, warn, Instrument};
 use {mysql_async as mysql, tokio_postgres as pgsql};
 
-use database_utils::tls::{get_mysql_tls_config, get_tls_connector, ServerCertVerification};
 use database_utils::{DatabaseURL, UpstreamConfig};
 use failpoint_macros::set_failpoint;
 use metric::SnapshotStatusTag;
@@ -24,26 +27,30 @@ use readyset_client::recipe::changelist::{Change, ChangeList};
 use readyset_client::{Modification, ReadySetHandle, Table, TableOperation, TableStatus};
 use readyset_data::{DfValue, Dialect, SqlEngine};
 use readyset_errors::{internal_err, set_failpoint_return_err, ReadySetError, ReadySetResult};
-use readyset_sql::ast::{NonReplicatedRelation, NotReplicatedReason, Relation};
+use readyset_sql::ast::{NonReplicatedRelation, NotReplicatedReason, Relation, SqlIdentifier};
 use readyset_sql::DialectDisplay;
 use readyset_sql_parsing::ParsingPreset;
 use readyset_telemetry_reporter::{TelemetryBuilder, TelemetryEvent, TelemetrySender};
+use readyset_tls::{get_mysql_tls_config, get_tls_client_config};
 #[cfg(feature = "failure_injection")]
 use readyset_util::failpoints;
 use readyset_util::{retry_with_exponential_backoff, select};
-use replication_offset::{ReplicationOffset, ReplicationOffsets};
+use replication_offset::postgres::Lsn;
+use replication_offset::{ReplicationOffset, ReplicationOffsets, WritePosition};
 
 use crate::db_util::{CreateSchema, DatabaseSchemas};
 use crate::mysql_connector::{is_gtid_mode_enabled, MySqlBinlogConnector, MySqlReplicator};
 use crate::postgres_connector::{
-    drop_publication, drop_readyset_schema, drop_replication_slot, PostgresReplicator,
-    PostgresWalConnector, PUBLICATION_NAME, REPLICATION_SLOT,
+    drop_publication, drop_readyset_schema, drop_replication_slot,
+    readyset_replication_slot_exists, PostgresReplicator, PostgresWalConnector, PUBLICATION_NAME,
+    REPLICATION_SLOT,
 };
 use crate::replication_lag_reporter::{
     spawn_lag_reporter, SharedLagStatus, SharedReplicatorProgress, UpstreamLagConfig,
     MYSQL_HEARTBEAT_TABLE, PG_HEARTBEAT_SCHEMA, PG_HEARTBEAT_TABLE_NAME,
 };
 use crate::table_filter::TableFilter;
+use crate::write_watermark::{WriteWatermark, WriteWatermarkPublisher};
 use crate::{ControllerMessage, ReplicatorMessage};
 use tokio_util::sync::CancellationToken;
 
@@ -51,7 +58,10 @@ use tokio_util::sync::CancellationToken;
 /// DDL changes from thrashing snapshotting
 const WAIT_BEFORE_RESNAPSHOT: Duration = Duration::from_secs(3);
 
-const RESNAPSHOT_SLOT: &str = "readyset_resnapshot";
+const RESNAPSHOT_SLOT: &str = "resnapshot";
+
+/// How many tables have their replication offset set at the same time.
+const OFFSET_UPDATE_CONCURRENCY: usize = 64;
 
 #[derive(Debug)]
 pub(crate) enum ReplicationAction {
@@ -73,6 +83,10 @@ pub(crate) enum ReplicationAction {
         changes: Vec<Change>,
     },
     LogPosition,
+    /// A write marker was reached; every action before it has been returned.
+    WriteMarker {
+        lsn: Lsn,
+    },
     Empty,
 }
 
@@ -101,37 +115,78 @@ pub(crate) trait Connector {
 }
 
 /// Cleans up replication related assets on the upstream database as supplied by the
-/// UpstreamConfig.
+/// UpstreamConfig, in the URL's database and in each database in `replication_catalogs`.
 pub async fn cleanup(config: UpstreamConfig) -> ReadySetResult<()> {
-    if let DatabaseURL::PostgreSQL(mut options) = config.preferred_cdc_url()? {
-        let repl_slot_name = replication_slot_name(&config);
-        let resnapshot_slot_name = resnapshot_slot_name(&repl_slot_name);
+    let url = config.preferred_cdc_url()?;
+    if let DatabaseURL::PostgreSQL(options) = &url {
+        if options.get_dbname().is_none() {
+            return Err(ReadySetError::ReplicationFailed(
+                "No database specified for replication".to_string(),
+            ));
+        }
 
-        let dbname = options
-            .get_dbname()
-            .ok_or_else(|| {
-                ReadySetError::ReplicationFailed(
-                    "No database specified for replication".to_string(),
-                )
-            })?
-            .to_owned();
-        options.dbname(dbname).set_replication_database();
-
-        let verification = ServerCertVerification::from(&config).await?;
-        let connector = get_tls_connector(&verification)?;
-        let tls = MakeTlsConnector::new(connector);
-
-        let (mut client, connection) = options.connect(tls).await?;
-        let _connection_handle = tokio::spawn(connection);
-
-        drop_publication(&mut client, &repl_slot_name).await?;
-        // Drop primary replication slot
-        drop_replication_slot(&mut client, &repl_slot_name).await?;
-        // Drop resnapshot replication slot (if exists, if does not we output debug message)
-        drop_replication_slot(&mut client, &resnapshot_slot_name).await?;
-        // Drop schema
-        drop_readyset_schema(&mut client).await?;
+        let mut result = Ok(());
+        let catalogs = config.replication_catalogs.iter();
+        for catalog in iter::once(None).chain(catalogs.map(|c| Some(c.as_str().into()))) {
+            if let Err(error) = cleanup_catalog(&config, &url, catalog.clone()).await {
+                error!(%error, ?catalog, "Failed to clean up replication assets");
+                result = result.and(Err(error));
+            }
+        }
+        return result;
     }
+
+    Ok(())
+}
+
+/// Drop the replication slots, publication and `readyset` schema of `catalog` on the server at
+/// `url`. This is a no-op for upstreams without replication slots.
+pub async fn cleanup_catalog(
+    config: &UpstreamConfig,
+    url: &DatabaseURL,
+    catalog: Option<SqlIdentifier>,
+) -> ReadySetResult<()> {
+    let DatabaseURL::PostgreSQL(options) = url else {
+        return Ok(());
+    };
+    let mut options = options.clone();
+    let repl_slot_name = replication_slot_name(config, catalog.as_ref());
+    let resnapshot_slot_name = resnapshot_slot_name(&repl_slot_name);
+
+    if let Some(catalog) = &catalog {
+        options.dbname(catalog.as_str());
+    }
+    options.set_replication_database();
+
+    let verification = config.server_cert_verification().await?;
+    let tls = MakeRustlsConnect::new(get_tls_client_config(&verification)?);
+
+    let (mut client, connection) = match options.connect(tls).await {
+        Ok(connected) => connected,
+        // A database that does not exist upstream has nothing to clean up.
+        Err(error) if error.code() == Some(&SqlState::INVALID_CATALOG_NAME) => {
+            info!(?catalog, "Skipping cleanup of database missing upstream");
+            return Ok(());
+        }
+        Err(error) => return Err(error.into()),
+    };
+    let _connection_handle = tokio::spawn(connection);
+
+    // Drop primary replication slot
+    drop_replication_slot(&mut client, &repl_slot_name).await?;
+    // Drop resnapshot replication slot (if exists, if does not we output debug message)
+    drop_replication_slot(&mut client, &resnapshot_slot_name).await?;
+    // Other Readyset deployments replicating from this database share the publication.
+    if readyset_replication_slot_exists(&client).await? {
+        info!(
+            publication = PUBLICATION_NAME,
+            "Keeping publication used by other Readyset replication slots"
+        );
+    } else {
+        drop_publication(&mut client, PUBLICATION_NAME).await?;
+    }
+    // Drop schema
+    drop_readyset_schema(&mut client).await?;
 
     Ok(())
 }
@@ -143,16 +198,28 @@ pub fn resnapshot_slot_name(repl_slot_name: &String) -> String {
 /// Name of the primary logical replication slot Readyset creates on the upstream Postgres
 /// database. Incorporates the configured replication server id so that multiple Readyset
 /// deployments replicating from the same upstream cluster do not collide on slot names.
-pub fn replication_slot_name(config: &UpstreamConfig) -> String {
-    match &config.replication_server_id {
+///
+/// Slot names are unique across the server, so the slot for `catalog` ends in a hash of its name.
+pub fn replication_slot_name(config: &UpstreamConfig, catalog: Option<&SqlIdentifier>) -> String {
+    let mut name = match &config.replication_server_id {
         Some(server_id) => format!("{REPLICATION_SLOT}_{server_id}"),
         None => REPLICATION_SLOT.to_string(),
+    };
+    if let Some(catalog) = catalog {
+        // Slot names allow only lower case letters, digits and underscores.
+        let hash = hex::encode(Sha256::digest(catalog.as_bytes()));
+        name.push('_');
+        name.push_str(&hash[..8]);
     }
+    name
 }
+
 /// An adapter that converts database events into ReadySet API calls
 pub struct NoriaAdapter<'a> {
     /// The ReadySet API handle
     noria: ReadySetHandle,
+    /// The catalog of the replicated relations
+    catalog: Option<SqlIdentifier>,
     /// The binlog reader
     connector: Box<dyn Connector + Send + Sync>,
     /// The SQL dialect to pass to ReadySet when applying DDL changes
@@ -183,6 +250,10 @@ pub struct NoriaAdapter<'a> {
     heartbeat_instance_id: String,
     /// Cancellation token for the lag reporter background task.
     lag_reporter_cancel: CancellationToken,
+    /// Told of each write position reached with everything before it applied.
+    write_watermark: WriteWatermarkPublisher,
+    /// The tables written since the last write position reached.
+    written_tables: HashSet<Relation>,
 }
 
 impl Drop for NoriaAdapter<'_> {
@@ -192,13 +263,14 @@ impl Drop for NoriaAdapter<'_> {
 }
 
 impl<'a> NoriaAdapter<'a> {
-    /// Replicate from `url` until an error. Sets `stream_started` once the upstream accepts the
-    /// binlog request.
+    /// Replicate from `url` until an error, putting Postgres relations in `catalog`. Sets
+    /// `stream_started` once the upstream accepts the binlog request.
     #[allow(clippy::too_many_arguments)]
     pub async fn start(
         noria: ReadySetHandle,
         config: &UpstreamConfig,
         url: &DatabaseURL,
+        catalog: Option<SqlIdentifier>,
         table_filter: &mut TableFilter,
         controller_tx: &UnboundedSender<ControllerMessage>,
         replicator_rx: &mut UnboundedReceiver<ReplicatorMessage>,
@@ -208,8 +280,10 @@ impl<'a> NoriaAdapter<'a> {
         parsing_preset: ParsingPreset,
         table_status_tx: UnboundedSender<(Relation, TableStatus)>,
         lag_status: SharedLagStatus,
+        write_watermark: WriteWatermark,
         stream_started: &AtomicBool,
-    ) -> ReadySetResult<std::convert::Infallible> {
+        snapshot_permits: &Arc<Semaphore>,
+    ) -> ReadySetResult<!> {
         // Resnapshot when restarting the server to apply changes that may have been made to the
         // replication-tables config parameter.
         let mut resnapshot = server_startup;
@@ -221,7 +295,9 @@ impl<'a> NoriaAdapter<'a> {
                     // Notify controller that we are about to start a snapshot if we are
                     // restarting to resnapshot.
                     if resnapshot {
-                        let _ = controller_tx.send(ControllerMessage::SnapshotStarting);
+                        let _ = controller_tx.send(ControllerMessage::SnapshotStarting {
+                            catalog: catalog.clone(),
+                        });
                     }
                     NoriaAdapter::start_inner_mysql(
                         options,
@@ -237,26 +313,16 @@ impl<'a> NoriaAdapter<'a> {
                         parsing_preset,
                         table_status_tx.clone(),
                         lag_status.clone(),
+                        write_watermark.clone(),
                         stream_started,
                     )
                     .await
                 }
                 DatabaseURL::PostgreSQL(options) => {
                     let noria = noria.clone();
-                    let connector = {
-                        let mut builder = native_tls::TlsConnector::builder();
-                        if config.disable_upstream_ssl_verification {
-                            builder.danger_accept_invalid_certs(true);
-                        }
-                        if let Some(certs) = config.get_root_certs().await? {
-                            for cert in &certs {
-                                builder
-                                    .add_root_certificate(Certificate::from_der(cert.contents())?);
-                            }
-                        }
-                        builder.build().unwrap() // Never returns an error
-                    };
-                    let tls_connector = postgres_native_tls::MakeTlsConnector::new(connector);
+                    let verification = config.server_cert_verification().await?;
+                    let tls_connector =
+                        MakeRustlsConnect::new(get_tls_client_config(&verification)?);
                     let pool = pg_pool(
                         options.clone(),
                         config.replication_pool_size,
@@ -264,15 +330,18 @@ impl<'a> NoriaAdapter<'a> {
                     )
                     .await?;
 
-                    let repl_slot_name = replication_slot_name(config);
+                    let repl_slot_name = replication_slot_name(config, catalog.as_ref());
 
                     // Notify controller that we are about to start a snapshot if we are
                     // restarting to resnapshot.
                     if resnapshot || full_snapshot {
-                        let _ = controller_tx.send(ControllerMessage::SnapshotStarting);
+                        let _ = controller_tx.send(ControllerMessage::SnapshotStarting {
+                            catalog: catalog.clone(),
+                        });
                     }
                     NoriaAdapter::start_inner_postgres(
                         options,
+                        catalog.clone(),
                         noria,
                         config,
                         controller_tx,
@@ -288,11 +357,27 @@ impl<'a> NoriaAdapter<'a> {
                         parsing_preset,
                         table_status_tx.clone(),
                         lag_status.clone(),
+                        snapshot_permits,
+                        write_watermark.clone(),
                     )
                     .await
                 }
             };
 
+            if matches!(
+                err,
+                ReadySetError::ResnapshotNeeded | ReadySetError::FullResnapshotNeeded
+            ) {
+                // The resnapshot re-creates changed tables, which removes the caches over them, so
+                // tell the leader at the decision, before the wait; it then refuses new caches
+                // until the resnapshot ends.
+                let _ = controller_tx.send(ControllerMessage::SnapshotStarting {
+                    catalog: catalog.clone(),
+                });
+                antithesis_sdk::assert_reachable!(
+                    "replicator marks the leader not ready before the wait for a resnapshot"
+                );
+            }
             match err {
                 ReadySetError::ResnapshotNeeded => {
                     set_failpoint!(failpoints::POSTGRES_PARTIAL_RESNAPSHOT);
@@ -346,19 +431,19 @@ impl<'a> NoriaAdapter<'a> {
         parsing_preset: ParsingPreset,
         table_status_tx: UnboundedSender<(Relation, TableStatus)>,
         lag_status: SharedLagStatus,
+        write_watermark: WriteWatermark,
         stream_started: &AtomicBool,
-    ) -> ReadySetResult<std::convert::Infallible> {
+    ) -> ReadySetResult<!> {
         let server = format!(
             "{}:{}",
             mysql_options.ip_or_hostname(),
             mysql_options.tcp_port()
         );
-        let mut mysql_opts_builder = OptsBuilder::from_opts(mysql_options).prefer_socket(false);
-
-        let ssl_opts = get_mysql_tls_config(&ServerCertVerification::from(config).await?);
-        if let Some(ssl_opts) = ssl_opts {
-            mysql_opts_builder = mysql_opts_builder.ssl_opts(ssl_opts);
-        }
+        let verification = config.server_cert_verification().await?;
+        let ssl_opts = get_mysql_tls_config(mysql_options.ssl_opts(), &verification)?;
+        let mysql_opts_builder = OptsBuilder::from_opts(mysql_options)
+            .prefer_socket(false)
+            .ssl_opts(ssl_opts);
 
         // Load the replication offset for all tables and the schema from ReadySet
         // Retry a few times to give domains a chance to spin up--if we fail at all attempts, we
@@ -366,7 +451,7 @@ impl<'a> NoriaAdapter<'a> {
         let mut replication_offsets = retry_with_exponential_backoff!(
             {
                 let mut noria = noria.clone();
-                noria.replication_offsets().await
+                noria.replication_offsets(None).await
             },
             retries: 5,
             delay: 250,
@@ -518,7 +603,7 @@ impl<'a> NoriaAdapter<'a> {
                 snapshot_result?;
 
                 // Get updated offsets, after potential replication happened
-                replication_offsets = noria.replication_offsets().await?;
+                replication_offsets = noria.replication_offsets(None).await?;
 
                 // If we have some offsets in `replication_offsets`, that means some tables were
                 // already snapshot before we started up. But if we're in this block
@@ -596,10 +681,18 @@ impl<'a> NoriaAdapter<'a> {
             lag_status,
             poll_interval,
             config.replication_server_uuid,
+            None,
         );
+
+        // A watermark left by an earlier stream may come from a different upstream.
+        write_watermark.reset();
+        if gtid_mode {
+            write_watermark.track_gtids();
+        }
 
         let mut adapter = NoriaAdapter {
             noria: noria.clone(),
+            catalog: None,
             connector,
             replication_offsets,
             mutator_map: HashMap::new(),
@@ -612,6 +705,8 @@ impl<'a> NoriaAdapter<'a> {
             heartbeat_enabled: heartbeat,
             heartbeat_instance_id: instance_id,
             lag_reporter_cancel: cancel,
+            write_watermark: WriteWatermarkPublisher::new(noria.clone(), write_watermark),
+            written_tables: HashSet::new(),
         };
 
         let mut current_pos: ReplicationOffset = pos;
@@ -644,7 +739,7 @@ impl<'a> NoriaAdapter<'a> {
 
         // Let Controller know that the initial snapshotting is complete. Ignores the error, which
         // will not occur unless the Controller dropped the rx half of this channel.
-        let _ = controller_tx.send(ControllerMessage::SnapshotDone);
+        let _ = controller_tx.send(ControllerMessage::SnapshotDone { catalog: None });
 
         info!(position = %current_pos, "Streaming replication started");
         if let Err(err) = adapter
@@ -661,6 +756,7 @@ impl<'a> NoriaAdapter<'a> {
     #[allow(clippy::too_many_arguments)]
     async fn start_inner_postgres(
         pgsql_opts: pgsql::Config,
+        catalog: Option<SqlIdentifier>,
         mut noria: ReadySetHandle,
         config: &UpstreamConfig,
         controller_tx: &UnboundedSender<ControllerMessage>,
@@ -668,7 +764,7 @@ impl<'a> NoriaAdapter<'a> {
         resnapshot: bool,
         mut full_resnapshot: bool,
         telemetry_sender: &TelemetrySender,
-        tls_connector: MakeTlsConnector,
+        tls_connector: MakeRustlsConnect,
         pool: deadpool_postgres::Pool,
         repl_slot_name: String,
         enable_statement_logging: bool,
@@ -676,7 +772,9 @@ impl<'a> NoriaAdapter<'a> {
         parsing_preset: ParsingPreset,
         table_status_tx: UnboundedSender<(Relation, TableStatus)>,
         lag_status: SharedLagStatus,
-    ) -> ReadySetResult<std::convert::Infallible> {
+        snapshot_permits: &Arc<Semaphore>,
+        write_watermark: WriteWatermark,
+    ) -> ReadySetResult<!> {
         set_failpoint_return_err!(failpoints::START_INNER_POSTGRES);
 
         let dbname = pgsql_opts.get_dbname().ok_or_else(|| {
@@ -690,7 +788,7 @@ impl<'a> NoriaAdapter<'a> {
         let replication_offsets = retry_with_exponential_backoff!(
             {
                 let mut noria = noria.clone();
-                noria.replication_offsets().await
+                noria.replication_offsets(catalog.clone()).await
             },
             retries: 5,
             delay: 250,
@@ -720,8 +818,6 @@ impl<'a> NoriaAdapter<'a> {
                 ReadySetError::Internal(format!("Unable to parse postgres version: {e}"))
             })?;
 
-        let max_parallel_snapshot_tables = config.max_parallel_snapshot_tables();
-
         // Allow the heartbeat table through the table filter so the WAL reader
         // doesn't drop heartbeat events before they reach handle_action.
         // This must happen before the connector is created, because the connector
@@ -734,6 +830,7 @@ impl<'a> NoriaAdapter<'a> {
             PostgresWalConnector::connect(
                 pgsql_opts.clone(),
                 dbname,
+                catalog.clone(),
                 config,
                 pos,
                 tls_connector.clone(),
@@ -826,6 +923,7 @@ impl<'a> NoriaAdapter<'a> {
                 &mut client,
                 pool,
                 &mut noria,
+                catalog.clone(),
                 table_filter,
                 parsing_preset,
                 table_status_tx.clone(),
@@ -844,7 +942,7 @@ impl<'a> NoriaAdapter<'a> {
                     //  tables we do have a replication offset for that happened while we weren't
                     //  running.
                     pos.is_none() || full_resnapshot,
-                    max_parallel_snapshot_tables,
+                    snapshot_permits,
                 )
                 .await;
 
@@ -886,7 +984,7 @@ impl<'a> NoriaAdapter<'a> {
             .start_replication(&repl_slot_name, PUBLICATION_NAME, version_num)
             .await?;
 
-        let replication_offsets = noria.replication_offsets().await?;
+        let replication_offsets = noria.replication_offsets(catalog.clone()).await?;
         trace!(?replication_offsets, "Loaded replication offsets");
         let (mut min_pos, max_pos) = match (
             replication_offsets.min_present_offset()?,
@@ -915,10 +1013,16 @@ impl<'a> NoriaAdapter<'a> {
             lag_status,
             poll_interval,
             config.replication_server_uuid,
+            pgsql_opts.get_dbname().map(String::from),
         );
+
+        // A watermark left by an earlier stream may come from a different upstream.
+        write_watermark.reset();
+        let write_watermark = WriteWatermarkPublisher::new(noria.clone(), write_watermark);
 
         let mut adapter = NoriaAdapter {
             noria,
+            catalog,
             connector,
             replication_offsets,
             mutator_map: HashMap::new(),
@@ -931,6 +1035,8 @@ impl<'a> NoriaAdapter<'a> {
             heartbeat_enabled: config.replication_heartbeat,
             heartbeat_instance_id: instance_id,
             lag_reporter_cancel: cancel,
+            write_watermark,
+            written_tables: HashSet::new(),
         };
 
         // Seed the shared progress snapshot so the lag reporter can start reporting
@@ -950,7 +1056,9 @@ impl<'a> NoriaAdapter<'a> {
 
         // Let Controller know that the initial snapshotting is complete. Ignores the error, which
         // will not occur unless the Controller dropped the rx half of this channel.
-        let _ = controller_tx.send(ControllerMessage::SnapshotDone);
+        let _ = controller_tx.send(ControllerMessage::SnapshotDone {
+            catalog: adapter.catalog.clone(),
+        });
 
         info!(position = %min_pos, "Streaming replication started");
         if let Err(err) = adapter
@@ -983,10 +1091,10 @@ impl<'a> NoriaAdapter<'a> {
                     && statement.body.is_ok()
                     && statement.like.is_none();
                 if !keep {
-                    non_replicated_tables.push(Relation {
-                        schema: Some(schema.clone().into()),
-                        name: statement.table.name.clone(),
-                    });
+                    non_replicated_tables.push(
+                        Relation::new(Some(schema.clone().into()), statement.table.name.clone())
+                            .with_catalog(statement.table.catalog.clone()),
+                    );
                 }
                 keep
             }
@@ -1088,11 +1196,11 @@ impl<'a> NoriaAdapter<'a> {
 
         match self
             .noria
-            .extend_recipe_with_offset(changelist.clone(), pos, false)
+            .extend_recipe_with_offset(changelist.clone(), self.catalog.clone(), pos, false)
             .await
         {
             // ReadySet likely entered an invalid state, fail the replicator.
-            Err(e @ ReadySetError::RecipeInvariantViolated(_)) => return Err(e),
+            Err(e) if e.caused_by_recipe_invariant_violation() => return Err(e),
             Err(error) => {
                 warn!(%error, "Error extending recipe, DDL statement will not be used");
                 counter!(metric::REPLICATOR_FAILURE).increment(1u64);
@@ -1125,7 +1233,11 @@ impl<'a> NoriaAdapter<'a> {
                 }
                 self.noria.extend_recipe(changelist).await?;
             }
-            Ok(_) => {}
+            Ok(_) => forget_dropped_tables(
+                &mut self.replication_offsets.tables,
+                changelist.changes(),
+                &schema,
+            ),
         }
 
         self.replication_offsets.schema = Some(pos.clone());
@@ -1182,7 +1294,9 @@ impl<'a> NoriaAdapter<'a> {
     async fn handle_log_position(&mut self, pos: &ReplicationOffset) -> ReadySetResult<()> {
         // Update the log position for the schema
         debug!(%pos, "Setting schema replication offset");
-        self.noria.set_schema_replication_offset(Some(pos)).await?;
+        self.noria
+            .set_schema_replication_offset(self.catalog.clone(), Some(pos))
+            .await?;
 
         // Update the log position for the tables that are behind this offset
         let tables = self
@@ -1197,11 +1311,21 @@ impl<'a> NoriaAdapter<'a> {
             .cloned()
             .collect::<Vec<_>>();
 
-        for table in tables {
-            if let Some(table) = self.mutator_for_table(&table).await? {
-                table.set_replication_offset(pos.clone()).await?;
-            }
+        // Open a mutator for each of them first, so that all can be borrowed at once.
+        for table in &tables {
+            self.mutator_for_table(table).await?;
         }
+        let tables: HashSet<&Relation> = tables.iter().collect();
+        let updates = self
+            .mutator_map
+            .iter_mut()
+            .filter(|(table, _)| tables.contains(table))
+            .filter_map(|(_, mutator)| mutator.as_mut())
+            .map(|mutator| mutator.set_replication_offset(pos.clone()));
+        stream::iter(updates)
+            .map(Ok)
+            .try_for_each_concurrent(OFFSET_UPDATE_CONCURRENCY, |update| update)
+            .await?;
 
         self.replication_offsets.advance_offset(pos.clone())?;
 
@@ -1276,6 +1400,12 @@ impl<'a> NoriaAdapter<'a> {
                 .tables
                 .insert(table, Some(pos.clone()));
             return Ok(());
+        }
+
+        for op in &mut kept {
+            if let TableOperation::Update { key, .. } | TableOperation::DeleteByKey { key } = op {
+                *key = table_mutator.key_from_column_order(std::mem::take(key))?;
+            }
         }
 
         let batch_size = kept.len();
@@ -1376,6 +1506,7 @@ impl<'a> NoriaAdapter<'a> {
                         had_real_table_action = true;
                     }
                 }
+                ReplicationAction::WriteMarker { .. } => actionables.push(action),
                 ReplicationAction::Empty => {}
             }
         }
@@ -1393,6 +1524,9 @@ impl<'a> NoriaAdapter<'a> {
                     self.handle_ddl_change(schema, changes, &pos).await?
                 }
                 ReplicationAction::TableAction { table, actions } => {
+                    if !self.written_tables.contains(&table) {
+                        self.written_tables.insert(table.clone());
+                    }
                     self.handle_table_actions(table, actions, &pos).await?
                 }
                 ReplicationAction::LogPosition => {
@@ -1400,8 +1534,16 @@ impl<'a> NoriaAdapter<'a> {
                         self.handle_log_position(&pos).await?;
                     }
                 }
+                ReplicationAction::WriteMarker { lsn } => (self.write_watermark)
+                    .reached(WritePosition::Lsn(lsn), self.written_tables.drain()),
                 ReplicationAction::Empty => unreachable!("Should not have an empty action"),
             }
+        }
+        // A MySQL stream that tracks GTIDs has applied every transaction in its offset.
+        if let ReplicationOffset::Gtid(gtids) = &pos {
+            let applied = WritePosition::Gtids(gtids.clone());
+            self.write_watermark
+                .reached(applied, self.written_tables.drain());
         }
         Ok(())
     }
@@ -1419,7 +1561,9 @@ impl<'a> NoriaAdapter<'a> {
         // catchup) replication loop.
         if until.is_none() {
             // Will not error unless the Controller has dropped the rx half of the channel
-            let _ = controller_tx.send(ControllerMessage::ReplicationStarted);
+            let _ = controller_tx.send(ControllerMessage::ReplicationStarted {
+                catalog: self.catalog.clone(),
+            });
         }
 
         loop {
@@ -1528,7 +1672,8 @@ impl<'a> NoriaAdapter<'a> {
     fn is_heartbeat_table(&self, table: &Relation) -> bool {
         match self.dialect.engine() {
             SqlEngine::PostgreSQL => {
-                table.schema.as_deref() == Some(PG_HEARTBEAT_SCHEMA)
+                table.catalog == self.catalog
+                    && table.schema.as_deref() == Some(PG_HEARTBEAT_SCHEMA)
                     && table.name == PG_HEARTBEAT_TABLE_NAME
             }
             // MySQL doesn't use a separate schema for the heartbeat table — it lives
@@ -1576,7 +1721,13 @@ impl<'a> NoriaAdapter<'a> {
             };
 
             let system_time: Option<SystemTime> = match ts_value {
-                DfValue::TimestampTz(ts) => Some(ts.to_chrono().into()),
+                DfValue::TimestampTz(ts) => match ts.to_chrono() {
+                    Ok(dt) => Some(dt.into()),
+                    Err(error) => {
+                        warn!(?ts_value, %error, "Invalid heartbeat timestamp");
+                        None
+                    }
+                },
                 _ => {
                     warn!(?ts_value, "Unexpected heartbeat timestamp type");
                     None
@@ -1641,7 +1792,7 @@ impl<'a> NoriaAdapter<'a> {
         retry_with_exponential_backoff!(
             || async {
                 let mut noria = self.noria.clone();
-                noria.replication_offsets().await
+                noria.replication_offsets(self.catalog.clone()).await
             },
             retries: 5,
             delay: 250,
@@ -1733,7 +1884,7 @@ impl<'a> NoriaAdapter<'a> {
 pub async fn pg_pool(
     config: pgsql::Config,
     pool_size: usize,
-    tls: MakeTlsConnector,
+    tls: MakeRustlsConnect,
 ) -> Result<deadpool_postgres::Pool, deadpool_postgres::BuildError> {
     let mgr_config = ManagerConfig {
         recycling_method: RecyclingMethod::Verified,
@@ -1766,11 +1917,66 @@ fn filter_already_applied_ops(
     Ok((kept, skipped))
 }
 
+fn forget_dropped_tables<'a>(
+    offsets: &mut HashMap<Relation, Option<ReplicationOffset>>,
+    changes: impl IntoIterator<Item = &'a Change>,
+    schema: &str,
+) {
+    let before = offsets.len();
+    for change in changes {
+        match change {
+            Change::Drop { name, .. } => {
+                let mut name = name.clone();
+                name.schema.get_or_insert_with(|| schema.into());
+                offsets.remove(&name);
+            }
+            Change::DropSchema(dropped) => {
+                offsets.retain(|table, _| table.schema.as_ref() != Some(dropped))
+            }
+            _ => {}
+        }
+    }
+    antithesis_sdk::assert_sometimes!(
+        offsets.len() < before,
+        "Replicator forgot offsets of dropped tables",
+        &serde_json::json!({})
+    );
+}
+
 #[cfg(test)]
 mod tests {
+    use database_utils::ReplicationServerId;
     use replication_offset::mysql::MySqlPosition;
 
     use super::*;
+
+    fn slot_name(server_id: Option<&str>, catalog: Option<&str>) -> String {
+        let config = UpstreamConfig {
+            replication_server_id: server_id.map(|id| ReplicationServerId(id.to_owned())),
+            ..UpstreamConfig::default()
+        };
+        replication_slot_name(&config, catalog.map(SqlIdentifier::from).as_ref())
+    }
+
+    #[test]
+    fn slot_names_fit_postgres_identifier_limit() {
+        // The longest replication server id that the configuration accepts.
+        let repl_slot_name = slot_name(Some(&"a".repeat(43)), None);
+        assert!(repl_slot_name.len() <= 63);
+        assert!(resnapshot_slot_name(&repl_slot_name).len() <= 63);
+
+        // The longest replication server id that leaves room for a catalog's hash.
+        let repl_slot_name = slot_name(Some(&"a".repeat(34)), Some(&"a".repeat(63)));
+        assert_eq!(resnapshot_slot_name(&repl_slot_name).len(), 63);
+    }
+
+    #[test]
+    fn slot_names_are_stable() {
+        assert_eq!(slot_name(None, None), "readyset");
+        assert_eq!(slot_name(Some("x"), None), "readyset_x");
+        assert_eq!(slot_name(None, Some("db2")), "readyset_00213a71");
+        assert_eq!(slot_name(Some("x"), Some("db2")), "readyset_x_00213a71");
+    }
 
     fn pos(p: u64) -> ReplicationOffset {
         ReplicationOffset::MySql(
@@ -1838,5 +2044,22 @@ mod tests {
         let (kept, skipped) = filter_already_applied_ops(vec![], None).unwrap();
         assert!(kept.is_empty());
         assert_eq!(skipped, 0);
+    }
+
+    #[test]
+    fn forgets_only_dropped_tables() {
+        let t = |schema: &str| Relation::new(Some(schema.into()), "t".into());
+        let drop_table = |name| Change::Drop {
+            name,
+            if_exists: false,
+        };
+        let mut offsets = HashMap::from(["db", "a", "b", "c"].map(|s| (t(s), None)));
+        let changes = [
+            drop_table("t".into()),
+            drop_table(t("a")),
+            Change::DropSchema("b".into()),
+        ];
+        forget_dropped_tables(&mut offsets, &changes, "db");
+        assert_eq!(offsets.into_keys().collect::<Vec<_>>(), [t("c")]);
     }
 }

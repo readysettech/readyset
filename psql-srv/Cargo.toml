@@ -10,7 +10,7 @@ readme = "README.md"
 
 [[test]]
 name = "tests"
-path = "tests.rs"
+path = "tests/main.rs"
 
 [build-dependencies]
 test-discovery = { path = "../test-discovery" }
@@ -27,6 +27,7 @@ geo-types = { workspace = true }
 hex = { workspace = true }
 hmac = { workspace = true }
 nom = { workspace = true }
+pg_interval = { workspace = true }
 postgres = { workspace = true }
 postgres-protocol = { workspace = true }
 postgres-types = { workspace = true, features = [
@@ -41,7 +42,6 @@ smallvec = { workspace = true }
 stringprep = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["full"] }
-tokio-native-tls = { workspace = true }
 tokio-postgres = { workspace = true, features = [
     "with-chrono-0_4",
     "with-eui48-1",
@@ -54,6 +54,7 @@ tracing = { workspace = true }
 uuid = { workspace = true }
 
 database-utils = { path = "../database-utils" }
+readyset-tls = { path = "../readyset-tls" }
 readyset-adapter-types = { path = "../readyset-adapter-types" }
 readyset-data = { path = "../readyset-data" }
 readyset-decimal = { path = "../readyset-decimal" }
@@ -65,7 +66,8 @@ tokio = { workspace = true, features = ["full"] }
 tokio-test = { workspace = true }
 database-utils = { path = "../database-utils" }
 readyset-tracing = { path = "../readyset-tracing" }
-postgres-native-tls = { workspace = true }
+tokio-postgres-rustls = { workspace = true }
+tokio-rustls = { workspace = true }
 criterion = { workspace = true, features = ["html_reports"] }
 proptest = { workspace = true }
 test-strategy = { workspace = true }

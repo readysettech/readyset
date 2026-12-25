@@ -53,6 +53,8 @@ const SHALLOW_CACHE_VARIABLES_ALLOWLIST_PATH: &str = "shallow_cache_variables_al
 const SHALLOW_CACHE_SCHEMAS_ALLOWLIST_PATH: &str = "shallow_cache_schemas_allowlist";
 const PERSISTENT_STATS_PATH: &str = "persistent_stats";
 const SCHEMA_REPLICATION_OFFSET_PATH: &str = "schema_replication_offset";
+const CATALOG_SCHEMA_REPLICATION_OFFSETS_PATH: &str = "catalog_schema_replication_offsets";
+const REPLICATION_CATALOGS_PATH: &str = "replication_catalogs";
 const SCHEMA_CATALOG_PATH: &str = "schema_catalog";
 const CUSTOM_TYPES_PATH: &str = "custom_types";
 const NON_REPLICATED_RELATIONS_PATH: &str = "non_replicated_relations";
@@ -61,6 +63,10 @@ const NON_REPLICATED_RELATIONS_PATH: &str = "non_replicated_relations";
 pub struct CacheDDLRequest {
     pub unparsed_stmt: String,
     pub schema_search_path: Vec<SqlIdentifier>,
+    /// The catalog the cache uses, if different from that of the upstream URL. Earlier versions
+    /// stored this key as `database`.
+    #[serde(alias = "database")]
+    pub catalog: Option<SqlIdentifier>,
     pub dialect: Dialect,
     #[serde(default)]
     pub cache_name: Option<Relation>,
@@ -79,6 +85,9 @@ pub struct SchemaCatalogEntry {
     pub schema_search_path: Vec<SqlIdentifier>,
     /// Dialect under which `unparsed_stmt` should be re-parsed on replay.
     pub dialect: Dialect,
+    /// The catalog of the table or view, which `unparsed_stmt` omits.
+    #[serde(default)]
+    pub catalog: Option<SqlIdentifier>,
 }
 
 /// A user-defined custom type persisted for replay at controller startup.  (`CREATE TYPE` is
@@ -105,30 +114,6 @@ pub enum GetLeaderResult {
     NoLeader,
 }
 
-/// Restriction for how domains containing a particular kind of node can be scheduled onto a
-/// particular worker.
-#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
-pub enum NodeTypeSchedulingRestriction {
-    /// No restrictions: all domains with or without this node type may be scheduled onto this
-    /// worker
-    #[default]
-    None,
-    /// Only domains containing this node type may be scheduled onto this worker
-    OnlyWithNodeType,
-    /// Domains containing this node type may never be scheduled onto this worker
-    NeverWithNodeType,
-}
-
-/// Configuration for how domains should be scheduled onto a particular worker.
-///
-/// The [`Default`] value for this struct allows any domain to be scheduled onto any worker.
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq, Default)]
-pub struct WorkerSchedulingConfig {
-    /// Configuration for how domains containing or not containing reader nodes may be scheduled
-    /// onto this worker
-    pub reader_nodes: NodeTypeSchedulingRestriction,
-}
-
 /// Initial registration request body, sent from workers to controllers.
 /// ///
 /// (used for the `/worker_rx/register` route)
@@ -140,8 +125,6 @@ pub struct WorkerDescriptor {
     pub reader_addr: SocketAddr,
     /// True if this worker may become a leader
     pub leader_eligible: bool,
-    /// Configuration for how domains should be scheduled onto this worker
-    pub domain_scheduling_config: WorkerSchedulingConfig,
 }
 
 pub trait UpdateInPlace<E, F, P>: Send + Sync
@@ -321,9 +304,8 @@ pub trait AuthorityControl: Send + Sync {
 
     /// Removes the provided statement from the store.
     async fn remove_cache_ddl_request(&self, cache_ddl_req: CacheDDLRequest) -> ReadySetResult<()> {
-        let cache_ddl_req = serde_json::ser::to_string(&cache_ddl_req)?;
         modify_cache_ddl_requests(self, move |stmts| {
-            stmts.retain(|stmt| *stmt != cache_ddl_req);
+            stmts.retain(|stmt| !cache_ddl_request_matches(stmt, &cache_ddl_req));
         })
         .await
     }
@@ -332,9 +314,8 @@ pub trait AuthorityControl: Send + Sync {
         &self,
         cache_ddl_req: CacheDDLRequest,
     ) -> ReadySetResult<()> {
-        let cache_ddl_req = serde_json::ser::to_string(&cache_ddl_req)?;
         modify_shallow_cache_ddl_requests(self, move |stmts| {
-            stmts.retain(|stmt| *stmt != cache_ddl_req);
+            stmts.retain(|stmt| !cache_ddl_request_matches(stmt, &cache_ddl_req));
         })
         .await
     }
@@ -368,6 +349,21 @@ pub trait AuthorityControl: Send + Sync {
         })
         .await?;
         Ok(removed.load(Ordering::Relaxed))
+    }
+
+    /// Remove the stored cache ddl requests in `catalog`.
+    async fn remove_cache_ddl_requests_for_catalog(
+        &self,
+        catalog: &SqlIdentifier,
+    ) -> ReadySetResult<()> {
+        let catalog = Some(catalog.clone());
+        modify_cache_ddl_requests(self, move |stmts| {
+            stmts.retain(|stmt| {
+                !serde_json::from_str::<CacheDDLRequest>(stmt)
+                    .is_ok_and(|req| req.catalog == catalog)
+            });
+        })
+        .await
     }
 
     /// Removes all stored cache ddl requests
@@ -488,6 +484,98 @@ pub trait AuthorityControl: Send + Sync {
         Ok(())
     }
 
+    /// Return the stored schema [`ReplicationOffset`] for each `Some` catalog.
+    async fn catalog_schema_replication_offsets(
+        &self,
+    ) -> ReadySetResult<HashMap<SqlIdentifier, ReplicationOffset>> {
+        Ok(self
+            .try_read::<Vec<(SqlIdentifier, ReplicationOffset)>>(
+                CATALOG_SCHEMA_REPLICATION_OFFSETS_PATH,
+            )
+            .await?
+            .unwrap_or_default()
+            .into_iter()
+            .collect())
+    }
+
+    /// Persist the schema [`ReplicationOffset`] for each `Some` catalog. The offsets are stored
+    /// as a list of pairs because JSON map keys must be strings, and [`SqlIdentifier`] serializes
+    /// as bytes.
+    async fn overwrite_catalog_schema_replication_offsets(
+        &self,
+        offsets: HashMap<SqlIdentifier, ReplicationOffset>,
+    ) -> ReadySetResult<()> {
+        let offsets: Vec<_> = offsets.into_iter().collect();
+        self.read_modify_write::<_, Vec<(SqlIdentifier, ReplicationOffset)>, ReadySetError>(
+            CATALOG_SCHEMA_REPLICATION_OFFSETS_PATH,
+            move |_| Ok(offsets.clone()),
+        )
+        .await??;
+        Ok(())
+    }
+
+    /// Return the catalogs replicated in addition to the URL's catalog, or `None` if the key has
+    /// never been written.
+    async fn load_replication_catalogs(&self) -> ReadySetResult<Option<Vec<String>>> {
+        self.try_read(REPLICATION_CATALOGS_PATH).await
+    }
+
+    /// Return the catalogs replicated in addition to the URL's catalog, initializing them from
+    /// `bootstrap` if the key does not exist yet. Atomic: the first writer wins.
+    async fn load_or_init_replication_catalogs(
+        &self,
+        bootstrap: Vec<String>,
+    ) -> ReadySetResult<Vec<String>> {
+        self.read_modify_write::<_, Vec<String>, ReadySetError>(
+            REPLICATION_CATALOGS_PATH,
+            move |stored| Ok(stored.unwrap_or_else(|| bootstrap.clone())),
+        )
+        .await?
+    }
+
+    /// Add `catalogs` to the catalogs replicated in addition to the URL's catalog, returning the
+    /// new list. The stored list must still match `expected`, which also seeds the key when it is
+    /// absent.
+    async fn add_replication_catalogs(
+        &self,
+        expected: Vec<String>,
+        catalogs: Vec<String>,
+    ) -> ReadySetResult<Vec<String>> {
+        self.read_modify_write::<_, Vec<String>, ReadySetError>(
+            REPLICATION_CATALOGS_PATH,
+            move |stored| {
+                let mut list = stored.unwrap_or_else(|| expected.clone());
+                if list != expected {
+                    return Err(ReadySetError::BadRequest(
+                        "replicated database list changed while this statement was validating; \
+                         retry the statement"
+                            .into(),
+                    ));
+                }
+                list.extend(catalogs.iter().cloned());
+                Ok(list)
+            },
+        )
+        .await?
+    }
+
+    /// Remove `catalogs` from the catalogs replicated in addition to the URL's catalog, returning
+    /// the new list.
+    async fn remove_replication_catalogs(
+        &self,
+        catalogs: Vec<String>,
+    ) -> ReadySetResult<Vec<String>> {
+        self.read_modify_write::<_, Vec<String>, ReadySetError>(
+            REPLICATION_CATALOGS_PATH,
+            move |stored| {
+                let mut list = stored.unwrap_or_default();
+                list.retain(|catalog| !catalogs.contains(catalog));
+                Ok(list)
+            },
+        )
+        .await?
+    }
+
     /// Returns the persisted schema catalog: one entry per relation or type Readyset has
     /// accepted from upstream. At controller startup, these are re-parsed and replayed to
     /// rebuild the in-memory schema registry.
@@ -604,6 +692,11 @@ fn cache_ddl_request_name(raw: &str) -> Option<Relation> {
     serde_json::from_str::<CacheDDLRequest>(raw)
         .ok()
         .and_then(|req| req.cache_name)
+}
+
+/// Return whether the stored entry `stored` holds `req`.
+fn cache_ddl_request_matches(stored: &str, req: &CacheDDLRequest) -> bool {
+    serde_json::from_str::<CacheDDLRequest>(stored).is_ok_and(|stored| stored == *req)
 }
 
 async fn modify_ddl_requests<A, F>(authority: &A, path: &str, mut f: F) -> ReadySetResult<()>
@@ -726,9 +819,81 @@ mod cache_ddl_tests {
         CacheDDLRequest {
             unparsed_stmt: stmt.to_string(),
             schema_search_path: vec![],
+            catalog: None,
             dialect: Dialect::DEFAULT_POSTGRESQL,
             cache_name: name.map(Relation::from),
         }
+    }
+
+    /// Serialize `req` without some of the newer keys.
+    fn legacy_entry(req: &CacheDDLRequest) -> String {
+        let mut value = serde_json::to_value(req).unwrap();
+        let map = value.as_object_mut().unwrap();
+        map.remove("catalog");
+        map.remove("cache_name");
+        value.to_string()
+    }
+
+    #[tokio::test]
+    async fn remove_cache_ddl_request_removes_legacy_entry() {
+        let authority = LocalAuthority::new();
+        let entry = legacy_entry(&req("CREATE CACHE FROM SELECT 1", None));
+        modify_cache_ddl_requests(&authority, move |stmts| stmts.push(entry.clone()))
+            .await
+            .unwrap();
+        let recovered = authority.cache_ddl_requests().await.unwrap();
+        assert_eq!(recovered.len(), 1);
+        authority
+            .remove_cache_ddl_request(recovered[0].clone())
+            .await
+            .unwrap();
+        assert!(authority.cache_ddl_requests().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn remove_shallow_cache_ddl_request_removes_legacy_entry() {
+        let authority = LocalAuthority::new();
+        let entry = legacy_entry(&req("CREATE SHALLOW CACHE FROM SELECT 1", None));
+        modify_shallow_cache_ddl_requests(&authority, move |stmts| stmts.push(entry.clone()))
+            .await
+            .unwrap();
+        let recovered = authority.shallow_cache_ddl_requests().await.unwrap();
+        assert_eq!(recovered.len(), 1);
+        authority
+            .remove_shallow_cache_ddl_request(recovered[0].clone())
+            .await
+            .unwrap();
+        assert!(authority
+            .shallow_cache_ddl_requests()
+            .await
+            .unwrap()
+            .is_empty());
+    }
+
+    #[tokio::test]
+    async fn remove_shallow_cache_ddl_request_keeps_other_catalog() {
+        let authority = LocalAuthority::new();
+        let url_catalog = req("CREATE SHALLOW CACHE FROM SELECT 1", None);
+        let other_catalog = CacheDDLRequest {
+            catalog: Some("db2".into()),
+            ..url_catalog.clone()
+        };
+        authority
+            .add_shallow_cache_ddl_request(url_catalog.clone())
+            .await
+            .unwrap();
+        authority
+            .add_shallow_cache_ddl_request(other_catalog.clone())
+            .await
+            .unwrap();
+        authority
+            .remove_shallow_cache_ddl_request(url_catalog)
+            .await
+            .unwrap();
+        assert_eq!(
+            authority.shallow_cache_ddl_requests().await.unwrap(),
+            vec![other_catalog]
+        );
     }
 
     #[tokio::test]
@@ -758,6 +923,30 @@ mod cache_ddl_tests {
             .unwrap();
         assert!(removed);
         assert!(authority.cache_ddl_requests().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn remove_cache_ddl_requests_for_catalog_keeps_other_catalogs() {
+        let authority = LocalAuthority::new();
+        let url_catalog = req("CREATE CACHE foo FROM SELECT 1", Some("foo"));
+        let mut kept = req("CREATE CACHE bar FROM SELECT 1", Some("bar"));
+        kept.catalog = Some("db2".into());
+        let mut dropped = req("CREATE CACHE baz FROM SELECT 1", Some("baz"));
+        dropped.catalog = Some("db3".into());
+        for request in [&url_catalog, &kept, &dropped] {
+            authority
+                .add_cache_ddl_request(request.clone())
+                .await
+                .unwrap();
+        }
+        authority
+            .remove_cache_ddl_requests_for_catalog(&"db3".into())
+            .await
+            .unwrap();
+        assert_eq!(
+            authority.cache_ddl_requests().await.unwrap(),
+            vec![url_catalog, kept]
+        );
     }
 
     #[tokio::test]

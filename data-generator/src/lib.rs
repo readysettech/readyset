@@ -587,7 +587,7 @@ pub fn value_of_type(typ: &SqlType) -> DfValue {
                 true,
             )))
         }
-        SqlType::Tsvector => DfValue::None,
+        SqlType::Tsvector => "'a':1".into(),
     }
 }
 
@@ -771,7 +771,11 @@ where
                 true,
             )))
         }
-        SqlType::Tsvector => DfValue::None,
+        SqlType::Tsvector => {
+            let weight = ["", "A", "B", "C"][rng.random_range(0..4)];
+            let lexeme = "a".repeat(rng.random_range(1..8));
+            format!("'{lexeme}':{}{weight}", rng.random_range(1..=16_383u16)).into()
+        }
     }
 }
 
@@ -997,12 +1001,7 @@ pub fn nth_value_of_type(typ: &SqlType, idx: u32) -> Option<DfValue> {
                 true,
             )))
         }
-        SqlType::Tsvector => {
-            if idx > 0 {
-                return None;
-            }
-            DfValue::None
-        }
+        SqlType::Tsvector => format!("'{idx}'").into(),
     })
 }
 
@@ -1186,7 +1185,6 @@ mod tests {
         last(&SqlType::Decimal(1, 0), 9);
         last(&SqlType::Numeric(Some((2, None))), 99);
         last(&SqlType::Time, 24 * 60 * 60 - 1);
-        last(&SqlType::Tsvector, 0);
         last(&SqlType::Array(Box::new(SqlType::Bool)), 1);
 
         let date_days = u32::try_from(

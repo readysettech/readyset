@@ -10,7 +10,6 @@ use async_trait::async_trait;
 use fallible_iterator::FallibleIterator;
 use futures::{StreamExt, TryStreamExt};
 use metrics::gauge;
-use postgres_native_tls::MakeTlsConnector;
 use postgres_types::Kind;
 use tokio::task::JoinHandle;
 use tokio_postgres::error::SqlState;
@@ -20,10 +19,11 @@ use tokio_postgres::{
     SimpleQueryStream, Statement,
 };
 use tokio_postgres::{OwnedField, SimpleColumn};
+use tokio_postgres_rustls::MakeRustlsConnect;
 use tracing::{debug, info_span};
 use tracing_futures::Instrument;
 
-use database_utils::tls::{ServerCertVerification, get_tls_connector};
+use database_utils::DEFAULT_POSTGRES_DB_NAME;
 use psql_srv::{Column, TransferFormat};
 use readyset_adapter::upstream_database::{
     AclProbeOutcome, PendingFill, Refresh, UpstreamDestination, UpstreamStatementId,
@@ -33,19 +33,48 @@ use readyset_adapter::{UpstreamConfig, UpstreamDatabase, UpstreamPrepare};
 use readyset_adapter_types::{DeallocateId, PreparedStatementType};
 use readyset_data::DfValue;
 use readyset_errors::{ReadySetError, ReadySetResult, internal_err, invariant_eq, unsupported};
-use readyset_shallow::{CacheInsertGuard, ContentHash, QueryMetadata};
-use readyset_sql::ast::{Literal, Relation, SqlIdentifier};
+use readyset_shallow::{CacheInsertGuard, ContentHash, PostgreSqlMetadata, QueryMetadata};
+use readyset_sql::ast::{
+    CommitStatement, Literal, PostgresParameterValue, PostgresParameterValueInner, Relation,
+    RollbackStatement, SessionAuthorizationValue, SetPostgresParameter, SetPostgresParameterValue,
+    SetSessionAuthorization, SetStatement, SqlIdentifier,
+};
 use readyset_sql::{Dialect, DialectDisplay};
+use readyset_tls::get_tls_client_config;
 use readyset_util::SizeOf;
 use readyset_util::hash::hash;
+use replication_offset::postgres::{Lsn, WRITE_MARKER_PREFIX};
 
 use crate::Error;
-use crate::resultset::{Resultset, copy_simple_query_message};
+use crate::resultset::{Resultset, copy_simple_query_message, postgres_metadata};
 
 /// Indicates the minimum upstream server version that we currently support. Used to error out
 /// during connection phase if the version for the upstream server is too low.
 const MIN_UPSTREAM_MAJOR_VERSION: u16 = 13;
 const MIN_UPSTREAM_MINOR_VERSION: u16 = 0;
+
+/// The first major version whose logical replication stream carries logical decoding messages.
+const MIN_WRITE_MARKER_MAJOR_VERSION: u16 = 14;
+/// The first major version that can flush a logical decoding message as it emits it.
+const MIN_FLUSHED_MESSAGE_MAJOR_VERSION: u16 = 17;
+
+/// The statement that emits a write marker on an upstream of major version `major`, or `None`
+/// when that version's replication stream does not carry such markers.
+fn write_marker_query(major: u16) -> Option<String> {
+    if major < MIN_WRITE_MARKER_MAJOR_VERSION {
+        return None;
+    }
+    // An unflushed marker stays out of the replication stream until the next WAL flush. Before
+    // the flush argument exists, a transactional marker gets its flush from a local commit.
+    Some(if major >= MIN_FLUSHED_MESSAGE_MAJOR_VERSION {
+        format!("SELECT pg_logical_emit_message(false, '{WRITE_MARKER_PREFIX}', '', true)")
+    } else {
+        format!(
+            "SET synchronous_commit = local; \
+             SELECT pg_logical_emit_message(true, '{WRITE_MARKER_PREFIX}', '')"
+        )
+    })
+}
 
 /// Session variables whose starting values the upstream reports when a connection opens, and
 /// that change cached results.
@@ -98,8 +127,21 @@ enum PreparedStatementWrapper {
     // Wraps an actual, live statement that's been prepared on the upstream postgres.
     Named(Statement),
     // Contains the metadata required for executing an unnamed prepared statement
-    // aginst the upstream postgres.
-    Unnamed((String, Vec<Type>)),
+    // against the upstream postgres.
+    Unnamed {
+        query: String,
+        param_types: Vec<Type>,
+        metadata: PostgreSqlMetadata,
+    },
+}
+
+fn statement_metadata(statement: &Statement) -> PostgreSqlMetadata {
+    postgres_metadata(
+        statement
+            .columns()
+            .iter()
+            .map(|c| (c.name(), c.type_(), c.type_modifier())),
+    )
 }
 
 /// A connector to an underlying PostgreSQL database
@@ -117,13 +159,16 @@ pub struct PostgreSqlUpstream {
 
     /// ReadySet-wrapped Postgresql version string, to return to clients
     version: String,
+    /// The statement that emits a write marker, on an upstream that supports them
+    write_marker_query: Option<String>,
     /// The starting values of session variables that the upstream reported when the connection
     /// opened, by lowercased name.
     reported_session_variables: BTreeMap<String, String>,
 }
 
 pub enum QueryResult {
-    EmptyRead,
+    /// A response to an empty query, i.e., a query with no statement.
+    EmptyQueryResponse,
     /// A stream of rows from the upstream database; this is the type returned when executing a
     /// prepared statement.
     Stream {
@@ -136,6 +181,11 @@ pub enum QueryResult {
     },
     Command {
         tag: String,
+    },
+    /// A query that returned no rows.  `metadata` is set for prepared statements.
+    EmptyResultset {
+        tag: String,
+        metadata: Option<PostgreSqlMetadata>,
     },
     SimpleQuery(Vec<SimpleQueryMessage>),
     /// A stream of rows from the upstream database; this is the type returned when executing a
@@ -207,7 +257,7 @@ impl ContentHash for CacheEntry {
 impl Debug for QueryResult {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::EmptyRead => write!(f, "EmptyRead"),
+            Self::EmptyQueryResponse => write!(f, "EmptyQueryResponse"),
             Self::Stream {
                 first_row,
                 stream: _,
@@ -220,6 +270,11 @@ impl Debug for QueryResult {
                 .field("num_rows_affected", num_rows_affected)
                 .finish(),
             Self::Command { tag } => f.debug_struct("Command").field("tag", tag).finish(),
+            Self::EmptyResultset { tag, metadata } => f
+                .debug_struct("EmptyResultset")
+                .field("tag", tag)
+                .field("metadata", metadata)
+                .finish(),
             Self::SimpleQuery(ms) => f.debug_tuple("SimpleQuery").field(ms).finish(),
             Self::SimpleQueryStream {
                 first_message,
@@ -298,6 +353,12 @@ impl Refresh for QueryResult {
                 drop(cache.filled());
                 Ok(None)
             }
+            QueryResult::EmptyResultset { .. } => {
+                if cache.has_metadata() {
+                    drop(cache.filled());
+                }
+                Ok(None)
+            }
             x => Err(std::io::Error::new(
                 std::io::ErrorKind::Unsupported,
                 format!("This QueryResult ({x:?}) does not support shallow cache refresh"),
@@ -372,6 +433,22 @@ fn convert_params_for_upstream(params: &[DfValue], types: &[Type]) -> ReadySetRe
         .collect()
 }
 
+/// Parse a `search_path` value as the upstream reports it, replacing `$user` with `user`.
+fn parse_search_path(raw_search_path: &str, user: Option<&str>) -> Vec<SqlIdentifier> {
+    // FIXME This parser is clearly quite primitive.
+    raw_search_path
+        .split(", ")
+        .map(|schema| schema.trim_matches('"'))
+        .filter_map(|schema| {
+            if schema == "$user" {
+                user.map(Into::into)
+            } else {
+                Some(schema.into())
+            }
+        })
+        .collect()
+}
+
 #[async_trait]
 impl UpstreamDatabase for PostgreSqlUpstream {
     type StatementMeta = StatementMeta;
@@ -386,6 +463,7 @@ impl UpstreamDatabase for PostgreSqlUpstream {
 
     async fn connect(
         upstream_config: UpstreamConfig,
+        database: Option<&str>,
         username: Option<String>,
         password: Option<String>,
         _interactive: bool,
@@ -395,6 +473,22 @@ impl UpstreamDatabase for PostgreSqlUpstream {
             .ok_or(ReadySetError::InvalidUpstreamDatabase)?;
 
         let mut pg_config = Config::from_str(server.raw_url())?;
+        match database {
+            Some(database) => {
+                pg_config.dbname(database);
+            }
+            // If the client provided no database name, the protocol layer already set the
+            // database name to a default value (the username).
+            //
+            // Internal connections and sessions using the URL's database also come through
+            // here.  They do not provide a database name and so use "postgres" as the default
+            // database.  Otherwise tokio-postgres would use the username, which database might
+            // not exist.
+            None if pg_config.get_dbname().is_none() => {
+                pg_config.dbname(DEFAULT_POSTGRES_DB_NAME);
+            }
+            None => {}
+        }
         if let Some(username) = username {
             pg_config.user(username);
         }
@@ -406,9 +500,8 @@ impl UpstreamDatabase for PostgreSqlUpstream {
         }
         let user = pg_config.get_user().map(|s| s.to_owned());
 
-        let verification = ServerCertVerification::from(&upstream_config).await?;
-        let connector = get_tls_connector(&verification)?;
-        let tls = MakeTlsConnector::new(connector);
+        let verification = upstream_config.server_cert_verification().await?;
+        let tls = MakeRustlsConnect::new(get_tls_client_config(&verification)?);
 
         let span = info_span!(
             "Connecting to PostgreSQL upstream",
@@ -463,6 +556,7 @@ impl UpstreamDatabase for PostgreSqlUpstream {
             }));
         }
         let version = format!("{version} Readyset");
+        let write_marker_query = write_marker_query(major);
         let reported_session_variables = REPORTED_SESSION_VARIABLES
             .iter()
             .filter_map(|&name| {
@@ -481,6 +575,7 @@ impl UpstreamDatabase for PostgreSqlUpstream {
             statement_id_counter: 0,
             user,
             version,
+            write_marker_query,
             reported_session_variables,
         })
     }
@@ -660,10 +755,11 @@ impl UpstreamDatabase for PostgreSqlUpstream {
         };
 
         let pstmt = match statement_type {
-            PreparedStatementType::Unnamed => {
-                let params = statement.params().to_vec();
-                PreparedStatementWrapper::Unnamed((query.to_string(), params))
-            }
+            PreparedStatementType::Unnamed => PreparedStatementWrapper::Unnamed {
+                query: query.to_string(),
+                param_types: statement.params().to_vec(),
+                metadata: statement_metadata(&statement),
+            },
             PreparedStatementType::Named => PreparedStatementWrapper::Named(statement),
         };
 
@@ -690,7 +786,7 @@ impl UpstreamDatabase for PostgreSqlUpstream {
         let mut stream = Box::pin(self.client.simple_query_raw(query).await?);
 
         match stream.next().await {
-            None => Ok(QueryResult::EmptyRead),
+            None => Ok(QueryResult::EmptyQueryResponse),
             Some(Err(e)) => Err(e.into()),
             Some(Ok(first_message)) => Ok(QueryResult::SimpleQueryStream {
                 first_message,
@@ -712,8 +808,17 @@ impl UpstreamDatabase for PostgreSqlUpstream {
         );
 
         match stream.next().await {
-            None => Ok(QueryResult::EmptyRead),
+            None => Ok(QueryResult::EmptyQueryResponse),
             Some(Err(e)) => Err(e.into()),
+            // For SELECT queries returning 0 rows, the extended query protocol RowStream we get
+            // from tokio_postgres only gives us a GenericResult::Command(..) with a tag starting
+            // with "SELECT".
+            Some(Ok(GenericResult::Command(_, tag))) if tag.starts_with("SELECT") => {
+                Ok(QueryResult::EmptyResultset {
+                    tag,
+                    metadata: None,
+                })
+            }
             Some(Ok(GenericResult::Command(_, tag))) => Ok(QueryResult::Command { tag }),
             Some(Ok(GenericResult::Row(first_row))) => {
                 Ok(QueryResult::RowStream { first_row, stream })
@@ -745,7 +850,11 @@ impl UpstreamDatabase for PostgreSqlUpstream {
         }
 
         match &pstmt.unwrap() {
-            Some(PreparedStatementWrapper::Unnamed((query, param_types))) => {
+            Some(PreparedStatementWrapper::Unnamed {
+                query,
+                param_types,
+                metadata,
+            }) => {
                 if params.len() != param_types.len() {
                     // this should have been caught way earlier in the stack.
                     return Err(internal_err!(
@@ -769,8 +878,12 @@ impl UpstreamDatabase for PostgreSqlUpstream {
                         .await?,
                 );
                 match stream.next().await {
-                    None => Ok(QueryResult::EmptyRead),
+                    None => Ok(QueryResult::EmptyQueryResponse),
                     Some(Err(e)) => Err(e.into()),
+                    Some(Ok(GenericResult::Command(_, tag))) if !metadata.schema.is_empty() => {
+                        let metadata = Some(metadata.clone());
+                        Ok(QueryResult::EmptyResultset { tag, metadata })
+                    }
                     Some(Ok(GenericResult::Command(_, tag))) => Ok(QueryResult::Command { tag }),
                     Some(Ok(GenericResult::Row(first_row))) => {
                         Ok(QueryResult::RowStream { first_row, stream })
@@ -789,8 +902,12 @@ impl UpstreamDatabase for PostgreSqlUpstream {
                 );
 
                 match stream.next().await {
-                    None => Ok(QueryResult::EmptyRead),
+                    None => Ok(QueryResult::EmptyQueryResponse),
                     Some(Err(e)) => Err(e.into()),
+                    Some(Ok(GenericResult::Command(_, tag))) if !statement.columns().is_empty() => {
+                        let metadata = Some(statement_metadata(statement));
+                        Ok(QueryResult::EmptyResultset { tag, metadata })
+                    }
                     Some(Ok(GenericResult::Command(_, tag))) => Ok(QueryResult::Command { tag }),
                     Some(Ok(GenericResult::Row(first_row))) => {
                         Ok(QueryResult::Stream { first_row, stream })
@@ -854,17 +971,53 @@ impl UpstreamDatabase for PostgreSqlUpstream {
     }
 
     /// Handle committing a transaction to the upstream database.
-    async fn commit<'a>(&'a mut self) -> Result<Self::QueryResult<'a>, Error> {
+    async fn commit<'a>(
+        &'a mut self,
+        stmt: &CommitStatement,
+    ) -> Result<Self::QueryResult<'a>, Error> {
         Ok(QueryResult::SimpleQuery(
-            self.client.simple_query("COMMIT").await?,
+            self.client.simple_query(&stmt.to_string()).await?,
         ))
     }
 
+    async fn emit_write_marker(&mut self) -> Result<Option<Lsn>, Error> {
+        let Some(query) = &self.write_marker_query else {
+            return Ok(None);
+        };
+        let lsn = self
+            .client
+            .simple_query(query)
+            .await?
+            .iter()
+            .find_map(|message| match message {
+                SimpleQueryMessage::Row(row) => row.get(0).map(Lsn::from_str),
+                _ => None,
+            })
+            .ok_or_else(|| internal_err!("Upstream returned no LSN for a write marker"))??;
+        Ok(Some(lsn))
+    }
+
     /// Handle rolling back the ongoing transaction for this connection to the upstream db.
-    async fn rollback<'a>(&'a mut self) -> Result<Self::QueryResult<'a>, Error> {
+    async fn rollback<'a>(
+        &'a mut self,
+        stmt: &RollbackStatement,
+    ) -> Result<Self::QueryResult<'a>, Error> {
+        let query = stmt.display(Dialect::PostgreSQL).to_string();
         Ok(QueryResult::SimpleQuery(
-            self.client.simple_query("ROLLBACK").await?,
+            self.client.simple_query(&query).await?,
         ))
+    }
+
+    fn commit_rolled_back(result: &Self::QueryResult<'_>) -> bool {
+        // Postgres answers a COMMIT of a failed transaction with the tag `ROLLBACK`.
+        match result {
+            QueryResult::Command { tag } => tag == "ROLLBACK",
+            QueryResult::SimpleQuery(messages) => messages.iter().any(|message| {
+                matches!(message, SimpleQueryMessage::CommandComplete(complete)
+                    if complete.tag.starts_with(b"ROLLBACK"))
+            }),
+            _ => false,
+        }
     }
 
     async fn schema_search_path(&mut self) -> Result<Vec<SqlIdentifier>, Self::Error> {
@@ -874,18 +1027,89 @@ impl UpstreamDatabase for PostgreSqlUpstream {
             .await?
             .get::<_, String>("search_path");
         debug!(%raw_search_path, "Loaded search path from upstream");
+        Ok(parse_search_path(&raw_search_path, self.user.as_deref()))
+    }
 
-        // FIXME This parser is clearly quite primitive.
-        Ok(raw_search_path
-            .split(", ")
-            .map(|schema| schema.trim_matches('"'))
-            .filter_map(|schema| {
-                if schema == "$user" {
-                    self.user.clone().map(Into::into)
-                } else {
-                    Some(schema.into())
-                }
+    async fn current_settings<I>(&mut self, names: I) -> Result<Vec<SetStatement>, Self::Error>
+    where
+        I: IntoIterator<Item = String> + Send,
+    {
+        let mut names: Vec<String> = names.into_iter().collect();
+        // The effective role is determined by both the session authorization and the role.
+        for (name, other) in [
+            ("role", "session_authorization"),
+            ("session_authorization", "role"),
+        ] {
+            if names.iter().any(|n| n == name) && !names.iter().any(|n| n == other) {
+                names.push(other.to_owned());
+            }
+        }
+        let rows = self
+            .client
+            .query(
+                "SELECT name, current_setting(name, true) FROM unnest($1::text[]) AS name",
+                &[&names],
+            )
+            .await?;
+
+        let parameter = |name: &str, value| {
+            SetStatement::PostgresParameter(SetPostgresParameter {
+                scope: None,
+                name: name.into(),
+                value,
             })
+        };
+        let mut session_authorization = None;
+        let mut role = None;
+        let mut sets = Vec::with_capacity(rows.len());
+        for row in rows {
+            let name: String = row.get(0);
+            let value: Option<String> = row.get(1);
+            match (name.as_str(), value) {
+                ("session_authorization", Some(user)) => {
+                    session_authorization = Some(SetStatement::SessionAuthorization(
+                        SetSessionAuthorization {
+                            local: false,
+                            value: SessionAuthorizationValue::User(user.into()),
+                        },
+                    ))
+                }
+                ("role", value) => role = value,
+                ("search_path", Some(path)) => {
+                    let schemas = parse_search_path(&path, self.user.as_deref())
+                        .into_iter()
+                        .map(PostgresParameterValueInner::Identifier)
+                        .collect();
+                    sets.push(parameter(
+                        &name,
+                        SetPostgresParameterValue::Value(PostgresParameterValue::List(schemas)),
+                    ));
+                }
+                (_, Some(value)) => sets.push(parameter(
+                    &name,
+                    SetPostgresParameterValue::Value(PostgresParameterValue::Single(
+                        PostgresParameterValueInner::Literal(Literal::String(value)),
+                    )),
+                )),
+                (_, None) => sets.push(parameter(&name, SetPostgresParameterValue::Default)),
+            }
+        }
+        // A role of `none` leaves the effective role at the session authorization.
+        let role = role.filter(|role| role != "none").map(|role| {
+            parameter(
+                "role",
+                SetPostgresParameterValue::Value(PostgresParameterValue::Single(
+                    PostgresParameterValueInner::Identifier(role.into()),
+                )),
+            )
+        });
+        // The effective role is the role if one is set, and the session user otherwise. `SET SESSION
+        // AUTHORIZATION` makes the session user the effective role, so it must come before `SET
+        // ROLE`.
+        Ok(session_authorization
+            .into_iter()
+            .chain(role)
+            .chain(sets)
             .collect())
     }
 
@@ -961,6 +1185,22 @@ impl Drop for PostgreSqlUpstream {
 mod tests {
     use super::*;
     use tokio_postgres::CommandCompleteContents;
+
+    #[test]
+    fn write_marker_query_follows_the_upstream_version() {
+        assert_eq!(write_marker_query(13), None);
+        assert_eq!(
+            write_marker_query(14).as_deref(),
+            Some(
+                "SET synchronous_commit = local; \
+                 SELECT pg_logical_emit_message(true, 'readyset_rw', '')"
+            )
+        );
+        assert_eq!(
+            write_marker_query(17).as_deref(),
+            Some("SELECT pg_logical_emit_message(false, 'readyset_rw', '', true)")
+        );
+    }
 
     #[test]
     fn cache_entry_content_hash() {

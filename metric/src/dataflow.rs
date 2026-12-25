@@ -134,6 +134,15 @@ pub const EVICTION_WORKER_EVICTIONS_REQUESTED: &str =
 pub const EVICTION_WORKER_HEAP_ALLOCATED_BYTES: &str =
     "readyset_eviction_worker.heap_allocated_bytes";
 
+/// Gauge: The estimated bytes of partially materialized state across the worker's domains, which
+/// eviction can free.
+pub const EVICTION_WORKER_PARTIAL_STATE_BYTES: &str =
+    "readyset_eviction_worker.partial_state_bytes";
+
+/// Gauge: The estimated bytes of fully materialized state across the worker's domains, which
+/// eviction can't free.
+pub const EVICTION_WORKER_FULL_STATE_BYTES: &str = "readyset_eviction_worker.full_state_bytes";
+
 /// Histogram: The amount of time im microseconds that the eviction worker spends making an eviction
 /// decision and sending packets.
 pub const EVICTION_WORKER_EVICTION_TIME: &str = "readyset_eviction_worker.eviction_time_us";
@@ -163,6 +172,15 @@ pub const ESTIMATED_BASE_TABLE_SIZE_BYTES: &str = "readyset_base_tables_estimate
 /// | table_name | The name of the base table. |
 /// | cache_name | The name of the cache associated with this replay.
 pub const BASE_TABLE_LOOKUP_REQUESTS: &str = "readyset_base_table.lookup_requests";
+
+/// Counter: The number of index lookups a base table's replays make with a filter node's constants
+/// in front of the requested keys.
+///
+/// | Tag | Description |
+/// | --- | ----------- |
+/// | table_name | The name of the base table. |
+/// | cache_name | The name of the cache associated with this replay.
+pub const BASE_TABLE_CONSTANT_LOOKUPS: &str = "readyset_base_table.constant_lookups";
 
 /// Counter: The number of packets dropped by an egress node.
 pub const EGRESS_NODE_DROPPED_PACKETS: &str = "readyset_egress.dropped_packets";

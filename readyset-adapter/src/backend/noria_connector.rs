@@ -21,6 +21,7 @@ use readyset_errors::{
     ReadySetError, ReadySetResult, internal_err, invariant_eq, table_err, unsupported,
     unsupported_err,
 };
+use readyset_server::NodeIndex;
 use readyset_server::worker::readers::ReadRequestHandler;
 use readyset_sql::ast::{
     self, ColumnConstraint, CreateViewStatement, DeleteStatement, Expr, InsertStatement, Literal,
@@ -28,7 +29,8 @@ use readyset_sql::ast::{
     TrxCachePolicy, UnaryOperator, UpdateStatement,
 };
 use readyset_sql::{DialectDisplay, TryFromDialect as _, TryIntoDialect as _};
-use readyset_sql_passes::adapter_rewrites::{self, AdapterRewriteParams, DfQueryParameters};
+use readyset_sql_passes::ResolveSchemasContext;
+use readyset_sql_passes::adapter_rewrites::{AdapterRewriteParams, DfQueryParameters};
 use readyset_util::redacted::Sensitive;
 use readyset_util::shared_cache::{self, LocalCache};
 use schema_catalog::{RewriteContext, SchemaGeneration};
@@ -41,6 +43,9 @@ use crate::utils;
 #[derive(Clone, Debug)]
 pub struct PreparedSelectStatement {
     name: Relation,
+    /// The reader `name` resolved to at prepare. The name may later be given to another query's
+    /// cache, which is a different reader.
+    reader: Option<NodeIndex>,
     processed_query_params: DfQueryParameters,
 }
 
@@ -287,6 +292,9 @@ pub struct NoriaConnector {
     /// in MySQL can be thought of as a schema search path that only has one element.
     schema_search_path: Vec<SqlIdentifier>,
 
+    /// The upstream database for this session, if different from that of the upstream URL.
+    upstream_database: Option<SqlIdentifier>,
+
     /// The collation id to report in result set metadata for text columns. The MySQL handshake
     /// sets it, and Postgres never uses it.
     results_collation: Option<u16>,
@@ -420,6 +428,7 @@ impl NoriaConnector {
             dialect,
             parse_dialect,
             schema_search_path,
+            upstream_database: None,
             results_collation: None,
             session_vars: Arc::default(),
             results_encoding: Encoding::Utf8,
@@ -901,6 +910,7 @@ impl NoriaConnector {
         };
         let data = statuses
             .into_iter()
+            .filter(|(table, _)| table.catalog.as_ref() == self.upstream_database.as_ref())
             .map(|(table, status)| {
                 vec![
                     table.display(self.parse_dialect).to_string().into(),
@@ -929,6 +939,22 @@ impl NoriaConnector {
         self.schema_search_path.as_ref()
     }
 
+    /// Set the upstream database for this session.
+    pub fn set_upstream_database(&mut self, database: SqlIdentifier) {
+        self.upstream_database = Some(database);
+    }
+
+    /// Return the upstream database for this session, if different from that of the upstream URL.
+    pub fn upstream_database(&self) -> Option<&SqlIdentifier> {
+        self.upstream_database.as_ref()
+    }
+
+    /// Return whether the controller replicates `database`.
+    pub async fn replicates_database(&mut self, database: &str) -> ReadySetResult<bool> {
+        let catalogs = self.inner.noria.replication_catalogs().await?;
+        Ok(catalogs.iter().any(|catalog| catalog == database))
+    }
+
     /// Set the collation id to report in result set metadata for text columns.
     pub fn set_results_collation(&mut self, collation: u16) {
         self.results_collation = Some(collation);
@@ -937,6 +963,11 @@ impl NoriaConnector {
     /// Return the collation id to report in result set metadata for text columns.
     pub fn results_collation(&self) -> Option<u16> {
         self.results_collation
+    }
+
+    /// Returns the dialect for evaluating expressions, which has the upstream's version.
+    pub fn dialect(&self) -> Dialect {
+        self.dialect
     }
 
     /// Return the session variables that affect cached results.
@@ -1001,18 +1032,13 @@ impl NoriaConnector {
         &mut self,
         table: &mut Relation,
     ) -> ReadySetResult<QueryResult<'static>> {
+        if table.catalog.is_none() {
+            table.catalog = self.upstream_database.clone();
+        }
         if table.schema.is_none() {
             let schema = self.schema_search_path().to_vec();
             table.schema = schema.first().cloned();
         }
-        // check if table exists in ReadySet
-        if (self.inner.get_noria_table(table).await).is_err() {
-            return Err(ReadySetError::TableNotFound {
-                name: table.name.to_string(),
-                schema: table.schema.clone().map(Into::into),
-            });
-        }
-
         self.inner.noria.resnapshot_table(table).await?;
         Ok(QueryResult::Empty)
     }
@@ -1022,16 +1048,12 @@ impl NoriaConnector {
         tables: &mut [Relation],
     ) -> ReadySetResult<QueryResult<'static>> {
         for table in tables.iter_mut() {
+            if table.catalog.is_none() {
+                table.catalog = self.upstream_database.clone();
+            }
             if table.schema.is_none() {
                 let schema = self.schema_search_path().to_vec();
                 table.schema = schema.first().cloned();
-            }
-            // check if table exists in ReadySet
-            if (self.inner.get_noria_table(table).await).is_ok() {
-                return Err(ReadySetError::TableAlreadyExists {
-                    name: table.name.to_string(),
-                    schema: table.schema.clone().map(Into::into),
-                });
             }
         }
         self.inner
@@ -1060,23 +1082,30 @@ impl NoriaConnector {
         Ok(QueryResult::Empty)
     }
 
-    pub(crate) async fn stop_replication(&mut self) -> ReadySetResult<QueryResult<'static>> {
-        self.inner.noria.stop_replication().await?;
+    pub(crate) async fn stop_replication(
+        &mut self,
+        channel: Option<String>,
+    ) -> ReadySetResult<QueryResult<'static>> {
+        self.inner.noria.stop_replication(channel).await?;
         Ok(QueryResult::Empty)
     }
 
-    pub(crate) async fn start_replication(&mut self) -> ReadySetResult<QueryResult<'static>> {
-        self.inner.noria.start_replication().await?;
+    pub(crate) async fn start_replication(
+        &mut self,
+        channel: Option<String>,
+    ) -> ReadySetResult<QueryResult<'static>> {
+        self.inner.noria.start_replication(channel).await?;
         Ok(QueryResult::Empty)
     }
 
     pub(crate) async fn set_replication_position(
         &mut self,
         position: &str,
+        channel: Option<String>,
     ) -> ReadySetResult<QueryResult<'static>> {
         self.inner
             .noria
-            .set_replication_position(position.to_string())
+            .set_replication_position(position.to_string(), channel)
             .await?;
         Ok(QueryResult::Empty)
     }
@@ -1086,6 +1115,24 @@ impl NoriaConnector {
         url: &str,
     ) -> ReadySetResult<QueryResult<'static>> {
         self.inner.noria.change_cdc_url(url.to_string()).await?;
+        Ok(QueryResult::Empty)
+    }
+
+    pub(crate) async fn add_replication_catalogs(
+        &mut self,
+        catalogs: &[SqlIdentifier],
+    ) -> ReadySetResult<QueryResult<'static>> {
+        let catalogs = catalogs.iter().map(|catalog| catalog.to_string()).collect();
+        self.inner.noria.add_replication_catalogs(catalogs).await?;
+        Ok(QueryResult::Empty)
+    }
+
+    pub(crate) async fn drop_replication_catalogs(
+        &mut self,
+        catalogs: &[SqlIdentifier],
+    ) -> ReadySetResult<QueryResult<'static>> {
+        let catalogs = catalogs.iter().map(|catalog| catalog.to_string()).collect();
+        self.inner.noria.drop_replication_catalogs(catalogs).await?;
         Ok(QueryResult::Empty)
     }
 
@@ -1124,7 +1171,8 @@ impl NoriaConnector {
             ),
             self.dialect,
         )
-        .with_schema_search_path(deep.schema_search_path.clone());
+        .with_schema_search_path(deep.schema_search_path.clone())
+        .with_catalog(deep.catalog.clone());
 
         if concurrently {
             let id = noria_await!(self.inner, self.inner.noria.extend_recipe_async(changelist))?;
@@ -1160,7 +1208,8 @@ impl NoriaConnector {
             ),
             self.dialect,
         )
-        .with_schema_search_path(req.schema_search_path.clone());
+        .with_schema_search_path(req.schema_search_path.clone())
+        .with_catalog(req.catalog.clone());
 
         noria_await!(self.inner, self.inner.noria.dry_run(changelist)).map(|_| ())
     }
@@ -1173,11 +1222,13 @@ impl NoriaConnector {
         is_prepared: bool,
         create_if_not_exist: bool,
         override_schema_search_path: Option<Vec<SqlIdentifier>>,
+        catalog: Option<SqlIdentifier>,
         schema_generation: SchemaGeneration,
     ) -> ReadySetResult<Relation> {
         let search_path =
             override_schema_search_path.unwrap_or_else(|| self.schema_search_path().to_vec());
-        let view_request = ViewCreateRequest::new(q.clone(), search_path.clone());
+        let view_request =
+            ViewCreateRequest::new(q.clone(), search_path.clone()).with_catalog(catalog.clone());
         self.view_name_cache
             .get_mut_or_try_insert_with(&view_request, shared_cache::InsertMode::Shared, async {
                 if create_if_not_exist {
@@ -1185,7 +1236,7 @@ impl NoriaConnector {
                     // the fly. Even if a view already does exist for the given query we still want
                     // to send over a `CreateCache` change to ensure that new invalidating tables
                     // are being created if the schema search path has changed
-                    let qname: Relation = QueryId::from_select(q, search_path.as_slice()).into();
+                    let qname: Relation = QueryId::from(&view_request).into();
                     if is_prepared {
                         info!(
                             query = %Sensitive(&q.display(self.parse_dialect)),
@@ -1214,7 +1265,8 @@ impl NoriaConnector {
                         ),
                         self.dialect,
                     )
-                    .with_schema_search_path(search_path);
+                    .with_schema_search_path(search_path)
+                    .with_catalog(catalog);
 
                     if let Err(error) =
                         noria_await!(self.inner, self.inner.noria.extend_recipe(changelist))
@@ -1541,19 +1593,15 @@ impl NoriaConnector {
         })
     }
 
+    /// Prepare `statement`, already rewritten for Readyset, against its cache.
+    /// `processed_query_params` are the parameters that rewrite produced.
     pub(crate) async fn prepare_select(
         &mut self,
-        mut statement: SelectStatement,
+        statement: SelectStatement,
+        processed_query_params: DfQueryParameters,
         create_if_not_exist: bool,
         rewrite_context: &RewriteContext,
     ) -> ReadySetResult<PrepareResult> {
-        trace!("select::collapse where-in clauses");
-        let processed_query_params = adapter_rewrites::rewrite_query(
-            &mut statement,
-            self.rewrite_params(),
-            rewrite_context,
-        )?;
-
         // check if we already have this query prepared
         trace!("select::access view");
         let qname = self
@@ -1562,6 +1610,7 @@ impl NoriaConnector {
                 true,
                 create_if_not_exist,
                 Some(rewrite_context.search_path().to_vec()),
+                rewrite_context.catalog().cloned(),
                 rewrite_context.schema_generation(),
             )
             .await?;
@@ -1581,6 +1630,7 @@ impl NoriaConnector {
 
         let statement = PreparedSelectStatement {
             name: qname.clone(),
+            reader: reader.map(|r| *r.node()),
             processed_query_params,
         };
 
@@ -1629,16 +1679,18 @@ impl NoriaConnector {
         event: &mut readyset_client_metrics::QueryExecutionEvent,
     ) -> ReadySetResult<QueryResult<'_>> {
         let start = event.recording.then(Instant::now);
-        let (qname, processed_query_params, keys) = match ctx {
+        let (qname, bound_reader, processed_query_params, keys) = match ctx {
             ExecuteSelectContext::Prepared {
                 ps:
                     PreparedSelectStatement {
                         name,
+                        reader,
                         processed_query_params,
                     },
                 params,
             } => (
                 Cow::Borrowed(name),
+                *reader,
                 Cow::Borrowed(processed_query_params),
                 Keys::Client(params),
             ),
@@ -1650,6 +1702,7 @@ impl NoriaConnector {
                 offset,
             } => (
                 Cow::Borrowed(name),
+                None,
                 Cow::Borrowed(params),
                 Keys::Canonical {
                     values,
@@ -1669,11 +1722,13 @@ impl NoriaConnector {
                         false,
                         create_if_missing,
                         None,
+                        self.upstream_database.clone(),
                         schema_generation,
                     )
                     .await?;
                 (
                     Cow::Owned(name),
+                    None,
                     Cow::Owned(processed_query_params),
                     Keys::Client(&[]),
                 )
@@ -1682,6 +1737,15 @@ impl NoriaConnector {
 
         let view_failed = self.failed_views.take(qname.as_ref()).is_some();
         let getter = self.inner.get_noria_view(&qname, view_failed).await?;
+
+        if let (Some(bound), View::Single(handle)) = (bound_reader, &*getter)
+            && *handle.node() != bound
+        {
+            // The name now belongs to another query, so this connection forgets which queries it
+            // resolved to it, and the statement resolves its query again.
+            self.view_name_cache.remove_local_val(qname.as_ref());
+            return Err(ReadySetError::ViewDestroyed);
+        }
 
         let plan = processed_query_params.post_lookup_plan();
         let (limit, offset, raw_keys) = match keys {
@@ -1712,8 +1776,13 @@ impl NoriaConnector {
         )
         .await;
 
-        if res.is_err() {
+        if let Err(error) = &res {
             self.failed_views.insert(qname.clone().into_owned());
+            // The name may now belong to another query, so this connection forgets which queries
+            // it resolved to it and resolves them again.
+            if error.caused_by_view_destroyed() {
+                self.view_name_cache.remove_local_val(qname.as_ref());
+            }
         }
 
         let res = res?;
@@ -1767,6 +1836,7 @@ impl NoriaConnector {
                 is_prepared,
                 create_if_not_exists,
                 override_schema_search_path,
+                self.upstream_database.clone(),
                 schema_generation,
             )
             .await?;

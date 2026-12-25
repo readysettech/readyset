@@ -1,0 +1,63 @@
+# An OR of filters lowers to a bag union of the filtered rows. An update to a value that is equal
+# under the column's case-insensitive collation but spelled differently reaches both branches, and
+# the cache must show the new spelling.
+
+statement ok
+CREATE TABLE ct (id INT PRIMARY KEY, c VARCHAR(20) COLLATE utf8mb4_general_ci, n INT);
+
+statement ok
+INSERT INTO ct VALUES (1, 'aaa', 5), (2, 'bbb', 5);
+
+query IT rowsort
+SELECT id, c FROM ct WHERE n < 10 OR n > 2
+----
+1
+aaa
+2
+bbb
+
+statement ok
+UPDATE ct SET c = 'AAA' WHERE id = 1;
+
+query IT rowsort
+SELECT id, c FROM ct WHERE n < 10 OR n > 2
+----
+1
+AAA
+2
+bbb
+
+# An update that changes only the spelling reaches an OR above a LEFT JOIN, and a later delete must
+# still remove the row. Each column's new value is equal to the old one under its collation.
+statement ok
+CREATE TABLE lt (id INT PRIMARY KEY, k INT, x INT, y INT);
+
+statement ok
+CREATE TABLE lu (id INT PRIMARY KEY, k INT, c1 VARCHAR(20) COLLATE utf8mb4_general_ci, c2 VARCHAR(20) COLLATE utf8mb4_0900_ai_ci, c3 VARCHAR(20) COLLATE utf8mb4_0900_as_ci, c4 VARCHAR(20) CHARACTER SET latin1 COLLATE latin1_swedish_ci, a INT, b INT);
+
+statement ok
+INSERT INTO lt VALUES (1, 1, 1, 0);
+
+statement ok
+INSERT INTO lu VALUES (1, 1, 'bob', 'cafe', 'alice', 'oslo', 1, 2);
+
+query II rowsort
+SELECT lt.id, s.k FROM lt LEFT JOIN (SELECT k, c1, c2, c3, c4 FROM lu WHERE a = 1 OR b = 2) s ON lt.k = s.k WHERE lt.x = 1 OR lt.y = 2
+----
+1
+1
+
+statement ok
+UPDATE lu SET c1 = 'bob ', c2 = 'café', c3 = 'Alice', c4 = 'OSLO' WHERE id = 1;
+
+statement ok
+UPDATE lt SET x = 0, y = 2 WHERE id = 1;
+
+statement ok
+DELETE FROM lu WHERE id = 1;
+
+query II rowsort
+SELECT lt.id, s.k FROM lt LEFT JOIN (SELECT k, c1, c2, c3, c4 FROM lu WHERE a = 1 OR b = 2) s ON lt.k = s.k WHERE lt.x = 1 OR lt.y = 2
+----
+1
+NULL

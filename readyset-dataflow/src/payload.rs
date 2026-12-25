@@ -5,11 +5,12 @@ use dataflow_state::MaterializedNodeState;
 use itertools::Itertools;
 use readyset_client::{self, KeyComparison, PacketData, PacketTrace, ReplayKeys};
 use readyset_data::DfType;
-use readyset_sql::ast::Relation;
+use readyset_sql::ast::{Relation, SqlIdentifier};
 use serde::{Deserialize, Serialize};
 use strum::{EnumCount, EnumDiscriminants, EnumIter, IntoStaticStr};
 use vec1::Vec1;
 
+use crate::domain::ReplayConstants;
 use crate::node::Column;
 use crate::prelude::*;
 
@@ -340,6 +341,9 @@ pub enum DomainRequest {
         path: Vec1<ReplayPathSegment>,
         notify_done: bool,
         trigger: TriggerEndpoint,
+        /// The constants the source puts in front of each key, if it is a base table followed by
+        /// a filter node with constants
+        constants: Option<ReplayConstants>,
     },
 
     /// Instruct domain to replay the state of a particular node along an existing replay path,
@@ -368,18 +372,17 @@ pub enum DomainRequest {
     },
 
     /// Each base table has an offset up to which data has been persisted to disk, and this
-    /// request type requests the minimum of those offsets for the base tables in the domain
-    RequestMinPersistedReplicationOffset,
+    /// request type requests the minimum of those offsets for the base tables in the domain that
+    /// are in `catalog`
+    RequestMinPersistedReplicationOffset {
+        catalog: Option<SqlIdentifier>,
+    },
 
     /// Request a map of all replication offsets of the base table nodes in the domain
     RequestReplicationOffsets,
 
     /// Request a list of base table nodes that are currently involved in snapshotting.
     RequestSnapshottingTables,
-
-    /// Request a map of node indexes to approximate key counts and materialized state size in
-    /// bytes
-    RequestNodeSizes,
 
     /// Request all replay paths known to this domain
     RequestReplayPaths,
@@ -519,6 +522,24 @@ pub mod packets {
         }
     }
 
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct WriteBarrier {
+        /// The node whose updates the barrier follows.
+        pub node: LocalNodeIndex,
+        /// If `Some`, the receiving domain must either propagate this credit further
+        /// downstream or return it to the worker's `BarrierManager`.
+        pub barrier: Option<BarrierCredit>,
+    }
+
+    /// Tell an egress node to stop sending to an ingress node.
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct RemoveEgressTx {
+        /// The local index of the egress node
+        pub egress_node: LocalNodeIndex,
+        /// The global index of the ingress node
+        pub ingress_node: NodeIndex,
+    }
+
     #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
     pub struct Timestamp {
         pub link: Option<Link>,
@@ -611,6 +632,13 @@ pub enum Packet {
     /// Interdomain Upward request that the source of a key start a downward eviction.
     RequestEviction(RequestEviction),
 
+    /// Follows the updates of a node downstream. Once its credit is returned, every domain below
+    /// the node has applied the updates sent before it.
+    WriteBarrier(WriteBarrier),
+
+    /// Tell an egress node to stop sending to an ingress node.
+    RemoveEgressTx(RemoveEgressTx),
+
     /// A packet used solely to drive the event loop forward.
     Spin,
 }
@@ -657,6 +685,17 @@ impl Packet {
             _ => {
                 unreachable!();
             }
+        }
+    }
+
+    /// Return the barrier field of this packet, or `None` if this type of packet has no such field.
+    pub fn barrier_mut(&mut self) -> Option<&mut Option<BarrierCredit>> {
+        match self {
+            Packet::Evict(x) => Some(&mut x.barrier),
+            Packet::RequestEvictionFromReader(x) => Some(&mut x.barrier),
+            Packet::RequestEviction(x) => Some(&mut x.barrier),
+            Packet::WriteBarrier(x) => Some(&mut x.barrier),
+            _ => None,
         }
     }
 
@@ -708,6 +747,8 @@ impl fmt::Display for Packet {
             Packet::Evict(_) => write!(f, "Evict"),
             Packet::RequestEvictionFromReader(_) => write!(f, "RequestEvictionFromReader"),
             Packet::RequestEviction(_) => write!(f, "RequestEviction"),
+            Packet::WriteBarrier(_) => write!(f, "WriteBarrier"),
+            Packet::RemoveEgressTx(_) => write!(f, "RemoveEgressTx"),
         }
     }
 }
@@ -739,6 +780,8 @@ impl fmt::Debug for Packet {
             Packet::Evict(_) => write!(f, "Evict"),
             Packet::RequestEvictionFromReader(_) => write!(f, "RequestEvictionFromReader"),
             Packet::RequestEviction(_) => write!(f, "RequestEviction"),
+            Packet::WriteBarrier(x) => write!(f, "WriteBarrier(node={})", x.node),
+            Packet::RemoveEgressTx(x) => write!(f, "RemoveEgressTx(node={})", x.egress_node),
         }
     }
 }

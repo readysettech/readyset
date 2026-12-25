@@ -3,19 +3,22 @@ use std::{cmp, iter};
 use chrono_tz::Tz;
 use readyset_data::dialect::SqlEngine;
 use readyset_data::upstream_system_props::system_props;
-use readyset_data::{Array, ArrayD, CharsetFamily, Collation, DfType, DfValue, IxDyn};
+use readyset_data::{
+    Array, ArrayD, CharsetFamily, Collation, DfType, DfValue, IxDyn, PgTypeCategory,
+};
 use readyset_errors::{
     internal, internal_err, invalid_query, invalid_query_err, unsupported, unsupported_err,
     ReadySetError, ReadySetResult,
 };
 use readyset_sql::ast::{
     ArrayArguments, BinaryOperator as SqlBinaryOperator, CollationName, Column, Expr as AstExpr,
-    FunctionExpr, InValue, Relation, UnaryOperator,
+    FunctionExpr, InValue, Literal, Relation, SqlType, UnaryOperator,
 };
 use readyset_sql::{DialectDisplay, TryIntoDialect as _};
 use readyset_util::redacted::Sensitive;
 use vec1::Vec1;
 
+use crate::eval::builtins::{convert_tz_zone_wraps, round_digits};
 use crate::{
     BinaryOperator, BuiltinFunction, CaseWhenBranch, Dialect, Expr, NullValueTreatmentArg,
 };
@@ -29,6 +32,37 @@ pub trait LowerContext: Clone {
 
     /// Look up a named custom type in the schema.
     fn resolve_type(&self, ty: Relation) -> Option<DfType>;
+}
+
+/// Read a column as `dialect` reads it. MySQL reads a CHAR value without its trailing blanks, and
+/// types an expression over it as a variable-length string.
+fn read_column(index: usize, ty: DfType, dialect: Dialect) -> Expr {
+    if let (SqlEngine::MySQL, DfType::Char(len, collation)) = (dialect.engine(), &ty) {
+        let unpadded = DfType::VarChar(*len, *collation);
+        return Expr::Cast {
+            expr: Box::new(Expr::Column { index, ty }),
+            ty: unpadded,
+            null_on_failure: false,
+            dialect,
+        };
+    }
+    Expr::Column { index, ty }
+}
+
+/// Whether `expr` is a column read as [`read_column`] reads it.
+fn reads_column(expr: &Expr) -> bool {
+    match expr {
+        Expr::Column { .. } => true,
+        Expr::Cast {
+            expr: inner,
+            dialect,
+            ..
+        } => matches!(
+            &**inner,
+            Expr::Column { index, ty } if read_column(*index, ty.clone(), *dialect) == *expr
+        ),
+        _ => false,
+    }
 }
 
 /// Resolve a single common collation across a set of expressions.
@@ -56,10 +90,7 @@ fn resolve_collation(args: &[&Expr], dialect: Dialect) -> Collation {
             _ => continue,
         };
 
-        let affinity = match arg {
-            Expr::Column { .. } => COLUMN,
-            _ => OTHER,
-        };
+        let affinity = if reads_column(arg) { COLUMN } else { OTHER };
 
         if affinity < best_affinity {
             best_affinity = affinity;
@@ -113,6 +144,40 @@ fn apply_collation_coercion(
         adjust(left_coerce, post_left),
         adjust(right_coerce, post_right),
     )
+}
+
+/// Refuses branches that mix a `tsvector` with anything but a NULL or, for a plain `tsvector`,
+/// `''`, the text of an empty one: the other values would be labeled `tsvector` without being
+/// parsed as one.
+fn check_tsvector_branches<'a>(branches: impl IntoIterator<Item = &'a Expr>) -> ReadySetResult<()> {
+    let branches: Vec<&Expr> = branches.into_iter().collect();
+    let Some(ty) = branches
+        .iter()
+        .map(|b| b.ty())
+        .find(|ty| ty.contains_tsvector())
+    else {
+        return Ok(());
+    };
+    let passes = |b: &Expr| match b {
+        Expr::Literal { val, .. } => {
+            val.is_none()
+                || (*ty == DfType::Tsvector && <&str>::try_from(val).is_ok_and(str::is_empty))
+        }
+        _ => b.ty() == ty,
+    };
+    if !branches.into_iter().all(passes) {
+        unsupported!("tsvector values mix only with NULL or ''");
+    }
+    Ok(())
+}
+
+/// The type of a comparison or a logical operator's result: a boolean in Postgres, and in MySQL a
+/// BIGINT 0 or 1, as MySQL sends it to the client.
+fn truth_type(dialect: Dialect) -> DfType {
+    match dialect.engine() {
+        SqlEngine::MySQL => DfType::BigInt,
+        SqlEngine::PostgreSQL => DfType::Bool,
+    }
 }
 
 /// Unify the given list of types according to PostgreSQL's [type unification rules][pg-docs]
@@ -169,8 +234,222 @@ fn unify_postgres_types(types: Vec<&DfType>) -> ReadySetResult<DfType> {
     //
     // TODO(ENG-1909): This bit is not completely correct, because we haven't yet implemented the
     // notion of "preferred" types, or whether or not types can be implicitly converted. For now, we
-    // just take the first non-unknown type
+    // just take the first non-unknown type, except among numbers: each converts implicitly to the
+    // ones after it in smallint, integer, bigint, numeric, real, double precision.
+    if first_known_type.pg_category() == PgTypeCategory::Numeric {
+        let rank = |ty: &DfType| match ty {
+            DfType::SmallInt => 1,
+            DfType::Int => 2,
+            DfType::BigInt => 3,
+            DfType::Numeric { .. } => 4,
+            DfType::Float => 5,
+            DfType::Double => 6,
+            _ => 0,
+        };
+        let mut widest = *first_known_type;
+        for ty in types.iter().filter(|ty| ty.is_known()) {
+            if rank(ty) > rank(widest) {
+                widest = ty;
+            }
+        }
+        return Ok(widest.clone());
+    }
     Ok((*first_known_type).clone())
+}
+
+/// The type of `lit`, whose value is `val`.
+pub fn literal_type(lit: &Literal, val: &DfValue, dialect: Dialect) -> DfType {
+    // TODO: Infer type from SQL
+    match (val, dialect.engine()) {
+        (_, SqlEngine::PostgreSQL) if lit.is_string() => DfType::Unknown,
+        (_, SqlEngine::MySQL) if matches!(lit, Literal::Boolean(_)) => DfType::BigInt,
+        // PostgreSQL treats unqualified integer literals as `integer` (INT4)
+        // when the value fits in 32 bits, otherwise `bigint`. Without this,
+        // all literals get BigInt (since DfValue::Int is i64), which causes
+        // type promotion mismatches -- e.g. array_agg(int4_col + 5) produces
+        // BigInt elements inside an Int4 array, breaking wire protocol
+        // deserialization (REA-6243).
+        (DfValue::Int(i), SqlEngine::PostgreSQL)
+            if *i >= i64::from(i32::MIN) && *i <= i64::from(i32::MAX) =>
+        {
+            DfType::Int
+        }
+        (DfValue::Numeric(_), SqlEngine::MySQL) => match lit {
+            Literal::Number(digits) => mysql_decimal_literal_type(digits),
+            _ => val.infer_dataflow_type(),
+        },
+        _ => val.infer_dataflow_type(),
+    }
+}
+
+/// The type of a VALUES column holding `values`, whose own types are `types`. Postgres unifies the
+/// types as it does for UNION. MySQL takes a VARBINARY with a binary string, and a VARCHAR with a
+/// string, as long as the longest value, or a BLOB or TEXT past 512; and for numbers, the type it
+/// gives a CASE over them.
+pub fn values_column_type(
+    values: &[&DfValue],
+    types: &[DfType],
+    dialect: Dialect,
+) -> ReadySetResult<DfType> {
+    if dialect.engine() == SqlEngine::PostgreSQL {
+        return unify_postgres_types(types.iter().collect());
+    }
+    let column: Vec<(&DfValue, &DfType)> = values
+        .iter()
+        .copied()
+        .zip(types)
+        .filter(|(_, ty)| ty.is_known())
+        .collect();
+    let any_value = |f: fn(&DfValue) -> bool| column.iter().any(|(val, _)| f(val));
+    let any_type = |f: fn(&DfType) -> bool| column.iter().any(|(_, ty)| f(ty));
+    let past_bigint =
+        |val: &DfValue| matches!(val, DfValue::UnsignedInt(u) if *u > i64::MAX as u64);
+    let digits = |val: &DfValue| val.to_string().trim_start_matches('-').len();
+
+    // MySQL reads a bit literal as a binary string, and Readyset reads it as bits, which it can't
+    // send to a MySQL client.
+    if any_value(|val| matches!(val, DfValue::BitVector(_))) {
+        unsupported!("bit literal in a VALUES list");
+    }
+    let binary = any_value(|val| matches!(val, DfValue::ByteArray(_)));
+    let collation = column.iter().find_map(|(_, ty)| ty.collation());
+    if binary || collation.is_some() {
+        // Beside a string MySQL writes a float in its own form, and beside a binary string as it
+        // was written.
+        if any_type(DfType::is_any_float) {
+            unsupported!("float beside a string in a VALUES list");
+        }
+        let len = column
+            .iter()
+            .map(|(val, ty)| match val {
+                DfValue::ByteArray(bytes) => bytes.len(),
+                // A binary column counts 4 bytes for each character of a string.
+                _ if ty.is_any_text() => {
+                    let chars = <&str>::try_from(*val).map_or(0, |s| s.chars().count());
+                    chars * if binary { 4 } else { 1 }
+                }
+                // A number counts a place for its sign.
+                _ if past_bigint(val) => 20,
+                _ => digits(val) + 1,
+            })
+            .max()
+            .unwrap_or(0);
+        // A binary column has no collation.
+        return Ok(match (collation.filter(|_| !binary), u16::try_from(len)) {
+            (None, Ok(len)) if len <= 512 => DfType::VarBinary(len),
+            (None, _) => DfType::Blob,
+            (Some(collation), Ok(len)) if len <= 512 => DfType::VarChar(len, collation),
+            (Some(collation), _) => DfType::Text(collation),
+        });
+    }
+    let literals: Vec<Expr> = column
+        .iter()
+        .map(|(val, ty)| Expr::Literal {
+            val: (*val).clone(),
+            ty: (*ty).clone(),
+        })
+        .collect();
+    Ok(mysql_arg_choice_type(&literals).unwrap_or(DfType::Unknown))
+}
+
+/// Returns the type MySQL gives a result that can come from any of `types`, as in COALESCE, IFNULL,
+/// CASE, GREATEST, LEAST and a VALUES column, when all of them are numbers, or `None` otherwise.
+fn mysql_number_choice_type<'a>(types: impl IntoIterator<Item = &'a DfType>) -> Option<DfType> {
+    let known: Vec<&DfType> = types.into_iter().filter(|ty| ty.is_known()).collect();
+    let is_number = |ty: &&DfType| ty.is_any_int() || ty.is_numeric() || ty.is_any_float();
+    if !known.iter().all(is_number) {
+        return None;
+    }
+    let (first, rest) = known.split_first()?;
+    Some(
+        rest.iter()
+            .fold((*first).clone(), |ty, next| mysql_merge_numbers(&ty, next)),
+    )
+}
+
+/// As [`mysql_number_choice_type`], for the types of `args`. Beside a DECIMAL, MySQL sizes an
+/// integer literal by its own digits, so `COALESCE(1.5, 2)` is DECIMAL(2,1).
+fn mysql_arg_choice_type<'a>(args: impl IntoIterator<Item = &'a Expr>) -> Option<DfType> {
+    let args: Vec<&Expr> = args.into_iter().collect();
+    let has_decimal = args.iter().any(|arg| arg.ty().is_numeric());
+    let types: Vec<DfType> = args
+        .iter()
+        .map(|arg| match (arg, has_decimal) {
+            (Expr::Literal { val, .. }, true) if val.is_integer() => DfType::Numeric {
+                prec: val.to_string().trim_start_matches('-').len() as u16,
+                scale: 0,
+            },
+            _ => arg.ty().clone(),
+        })
+        .collect();
+    mysql_number_choice_type(&types)
+}
+
+/// The type MySQL gives a result that can be either of two numbers: a DOUBLE with a DOUBLE; a FLOAT
+/// with a FLOAT, except that a FLOAT with an INT or a DECIMAL is a DOUBLE; a DECIMAL big enough for
+/// both with a DECIMAL; and otherwise the smallest integer that holds the values of both.
+fn mysql_merge_numbers(a: &DfType, b: &DfType) -> DfType {
+    use DfType::*;
+    match (a, b) {
+        (Double, _) | (_, Double) => Double,
+        (Float, other) | (other, Float) => match other {
+            Int | UnsignedInt | Numeric { .. } => Double,
+            _ => Float,
+        },
+        (Numeric { .. }, _) | (_, Numeric { .. }) => {
+            mysql_numerical_type_cvt(a, b).unwrap_or(DfType::DEFAULT_NUMERIC)
+        }
+        _ => {
+            // The width in bits of each integer type, and whether it's unsigned.
+            let width = |ty: &DfType| match ty {
+                TinyInt | UnsignedTinyInt => 8,
+                SmallInt | UnsignedSmallInt => 16,
+                MediumInt | UnsignedMediumInt => 24,
+                Int | UnsignedInt => 32,
+                _ => 64,
+            };
+            let signed = |width| match width {
+                8 => TinyInt,
+                16 => SmallInt,
+                24 => MediumInt,
+                32 => Int,
+                _ => BigInt,
+            };
+            match (a.is_any_unsigned_int(), b.is_any_unsigned_int()) {
+                (true, true) => {
+                    let wider = if width(a) >= width(b) { a } else { b };
+                    wider.clone()
+                }
+                (false, false) => signed(width(a).max(width(b))),
+                // A signed type holds an unsigned one's values only if it's wider.
+                (a_unsigned, _) => {
+                    let (unsigned, other) = if a_unsigned { (a, b) } else { (b, a) };
+                    let needed = match width(unsigned) {
+                        8 => 16,
+                        16 | 24 => width(unsigned) + 8,
+                        32 => 64,
+                        _ => return Numeric { prec: 20, scale: 0 },
+                    };
+                    signed(needed.max(width(other)))
+                }
+            }
+        }
+    }
+}
+
+/// Returns the type MySQL gives COALESCE, GREATEST and similar functions over numbers when one of
+/// them is a DECIMAL: a DOUBLE if any is a float, and otherwise a DECIMAL big enough for all of
+/// them. Returns `None` unless one is a DECIMAL and all are numbers.
+fn mysql_decimal_choice_type<'a>(types: impl IntoIterator<Item = &'a DfType>) -> Option<DfType> {
+    let known: Vec<&DfType> = types.into_iter().filter(|ty| ty.is_known()).collect();
+    let is_number = |ty: &&DfType| ty.is_any_int() || ty.is_numeric() || ty.is_any_float();
+    if !known.iter().any(|ty| ty.is_numeric()) || !known.iter().all(is_number) {
+        return None;
+    }
+    let (first, rest) = known.split_first()?;
+    rest.iter().try_fold((*first).clone(), |ty, next| {
+        mysql_numerical_type_cvt(&ty, next)
+    })
 }
 
 /// Returns a tuple of the inferred type to convert arguments to for comparison within a call to
@@ -192,6 +471,14 @@ fn mysql_least_greatest_compare_as(arg_types: Vec<&DfType>) -> DfType {
     // > values
     if arg_types.iter().any(|t| t.is_any_float()) {
         return DfType::Double;
+    }
+
+    // > Otherwise, if at least one argument is a DECIMAL value, they are compared as DECIMAL
+    // > values.
+    //
+    // A DECIMAL and a string are compared as strings, so this is for numbers only.
+    if let Some(ty) = mysql_decimal_choice_type(arg_types.iter().copied()) {
+        return ty;
     }
 
     // > * If the arguments comprise a mix of numbers and strings, they are compared as strings.
@@ -227,13 +514,31 @@ impl BuiltinFunction {
     where
         A: IntoIterator<Item = Expr>,
     {
-        fn type_for_round(expr: &Expr, _precision: &Expr) -> DfType {
+        fn type_for_round(expr: &Expr, precision: &Expr, dialect: Dialect) -> DfType {
             use DfType::*;
             match *expr.ty() {
                 Unknown => Unknown,
 
                 // When the first argument is a DECIMAL value, the return type is also DECIMAL.
-                Numeric { prec, scale } => Numeric { prec, scale },
+                // MySQL keeps as many digits after the point as a literal precision asks for, up
+                // to the argument's own (MySQL 5.7 keeps up to 30). When that drops digits, it
+                // adds one before the point, since rounding can carry into it, as 9.95 rounds to
+                // 10.0.
+                Numeric { prec, scale } => match precision {
+                    Expr::Literal { val, .. }
+                        if dialect.engine() == SqlEngine::MySQL && !val.is_none() =>
+                    {
+                        let kept = round_digits(val.clone())
+                            .map_or(scale, |digits| digits.clamp(0, i32::from(scale)) as u8);
+                        Numeric {
+                            prec: prec.saturating_sub(u16::from(scale))
+                                + u16::from(kept)
+                                + u16::from(kept < scale),
+                            scale: kept,
+                        }
+                    }
+                    _ => Numeric { prec, scale },
+                },
 
                 // When the first argument is of any integer type, the return type is always BIGINT.
                 ref ty if ty.is_any_int() => BigInt,
@@ -268,29 +573,67 @@ impl BuiltinFunction {
             null_on_failure: true,
             dialect,
         };
+        // Postgres renders a concat argument with its type's output function, which keeps a char's
+        // padding where a cast to text drops it.
+        let concat_arg = |expr: Expr, ty: &DfType| {
+            if dialect.engine() == SqlEngine::PostgreSQL && expr.ty().is_char() {
+                expr
+            } else {
+                cast(expr, ty.clone())
+            }
+        };
 
         let result = match name {
             "convert_tz" => {
                 antithesis_sdk::assert_reachable!(
                     r#"{"id":"Built-in function","sub":"convert_tz","tags":["exclude-nightly"]}"#
                 );
-                // Type is inferred from input argument
+                if dialect.engine() != SqlEngine::MySQL {
+                    unsupported!("Function {name} does not exist in {}", dialect.engine());
+                }
                 let input = next_arg()?;
-                let ty = input.ty().clone();
+                let (src, target) = (next_arg()?, next_arg()?);
+                // MySQL reads the hours and minutes of an offset into counters that wrap around, so
+                // a zone with a long run of digits goes to the upstream. So does a zone that isn't
+                // a literal, since it can't be checked here.
+                for zone in [&src, &target] {
+                    let readable = match zone {
+                        Expr::Literal {
+                            val: DfValue::None, ..
+                        } => true,
+                        Expr::Literal { val, .. } => {
+                            <&str>::try_from(val).is_ok_and(|zone| !convert_tz_zone_wraps(zone))
+                        }
+                        _ => false,
+                    };
+                    if !readable {
+                        unsupported!("CONVERT_TZ with a time zone that may have long digit runs");
+                    }
+                }
+                // MySQL returns a `datetime` whatever the type of the argument. It keeps the
+                // subsecond digits of a temporal argument or of a string literal, and gives any
+                // other string 6.
+                let subsecond_digits = match &input {
+                    Expr::Literal { val, ty } if ty.is_any_text() => {
+                        <&str>::try_from(val).map_or(0, literal_subsecond_digits)
+                    }
+                    _ if input.ty().is_any_text() => 6,
+                    _ => input
+                        .ty()
+                        .subsecond_digits()
+                        .unwrap_or_else(|| dialect.default_subsecond_digits()),
+                };
                 (
-                    Self::ConvertTZ([
-                        try_cast(
-                            input,
-                            DfType::Timestamp {
-                                subsecond_digits: ty
-                                    .subsecond_digits()
-                                    .unwrap_or_else(|| dialect.default_subsecond_digits()),
-                            },
-                        ),
-                        cast(next_arg()?, DfType::DEFAULT_TEXT),
-                        cast(next_arg()?, DfType::DEFAULT_TEXT),
-                    ]),
-                    ty,
+                    Self::ConvertTZ {
+                        args: [
+                            try_cast(input, DfType::Timestamp { subsecond_digits }),
+                            cast(src, DfType::DEFAULT_TEXT),
+                            cast(target, DfType::DEFAULT_TEXT),
+                        ],
+                        timestamp_reaches_3001: dialect.timestamp_reaches_3001(),
+                        utc_offsets_reach_14_hours: dialect.utc_offsets_reach_14_hours(),
+                    },
+                    DfType::DateTime { subsecond_digits },
                 )
             }
             "dayofweek" => {
@@ -308,9 +651,23 @@ impl BuiltinFunction {
                 );
                 let expr = next_arg()?;
                 let val = next_arg()?;
-                // Type is inferred from the value provided
-                let ty = val.ty().clone();
-                (Self::IfNull(expr, val), ty)
+                let unified = match dialect.engine() {
+                    SqlEngine::MySQL => mysql_decimal_choice_type([expr.ty(), val.ty()]),
+                    SqlEngine::PostgreSQL => None,
+                };
+                match unified {
+                    // MySQL converts both arguments to a type big enough for either, as for
+                    // COALESCE.
+                    Some(ty) => (
+                        Self::IfNull(cast(expr, ty.clone()), cast(val, ty.clone())),
+                        ty,
+                    ),
+                    // Type is inferred from the value provided
+                    None => {
+                        let ty = val.ty().clone();
+                        (Self::IfNull(expr, val), ty)
+                    }
+                }
             }
             "month" => {
                 antithesis_sdk::assert_reachable!(
@@ -326,7 +683,11 @@ impl BuiltinFunction {
                     r#"{"id":"Built-in function","sub":"timediff","tags":["exclude-nightly"]}"#
                 );
                 (
-                    Self::Timediff(next_arg()?, next_arg()?),
+                    Self::Timediff(
+                        next_arg()?,
+                        next_arg()?,
+                        dialect.timediff_reads_date_as_midnight(),
+                    ),
                     // type is always time
                     DfType::Time {
                         subsecond_digits: dialect.default_subsecond_digits(),
@@ -349,7 +710,9 @@ impl BuiltinFunction {
                     }
                 }
 
-                (Self::Addtime(base_time, next_arg()?), ty)
+                let null_past_range =
+                    matches!(ty, DfType::Time { .. }) && dialect.addtime_past_range_is_null();
+                (Self::Addtime(base_time, next_arg()?, null_past_range), ty)
             }
             "date_format" => {
                 antithesis_sdk::assert_reachable!(
@@ -364,12 +727,16 @@ impl BuiltinFunction {
                 antithesis_sdk::assert_reachable!(
                     r#"{"id":"Built-in function","sub":"round","tags":["exclude-nightly"]}"#
                 );
-                let expr = next_arg()?;
+                let mut expr = next_arg()?;
+                // MySQL reads a string as a double, by its leading digits.
+                if expr.ty().is_any_text() {
+                    expr = cast(expr, DfType::Double);
+                }
                 let prec = args.next().unwrap_or(Expr::Literal {
                     val: DfValue::Int(0),
                     ty: DfType::Int,
                 });
-                let ty = type_for_round(&expr, &prec);
+                let ty = type_for_round(&expr, &prec, dialect);
                 (Self::Round(expr, prec), ty)
             }
             "json_depth" => {
@@ -623,8 +990,26 @@ impl BuiltinFunction {
                     r#"{"id":"Built-in function","sub":"coalesce","tags":["exclude-nightly"]}"#
                 );
                 let arg1 = next_arg()?;
-                let ty = arg1.ty().clone();
-                (Self::Coalesce(arg1, args.by_ref().collect()), ty)
+                let rest: Vec<Expr> = args.by_ref().collect();
+                let arg_tys = iter::once(arg1.ty()).chain(rest.iter().map(|arg| arg.ty()));
+                let unified = match dialect.engine() {
+                    SqlEngine::MySQL => mysql_decimal_choice_type(arg_tys),
+                    SqlEngine::PostgreSQL => None,
+                };
+                match unified {
+                    // MySQL converts each argument to a type big enough for all of them.
+                    Some(ty) => (
+                        Self::Coalesce(
+                            cast(arg1, ty.clone()),
+                            rest.into_iter().map(|arg| cast(arg, ty.clone())).collect(),
+                        ),
+                        ty,
+                    ),
+                    None => {
+                        let ty = arg1.ty().clone();
+                        (Self::Coalesce(arg1, rest), ty)
+                    }
+                }
             }
             "concat" => {
                 antithesis_sdk::assert_reachable!(
@@ -637,10 +1022,10 @@ impl BuiltinFunction {
                 let ty = DfType::Text(collation);
                 (
                     Self::Concat(
-                        cast(arg1, ty.clone()),
+                        concat_arg(arg1, &ty),
                         rest_args
                             .into_iter()
-                            .map(|arg| cast(arg, ty.clone()))
+                            .map(|arg| concat_arg(arg, &ty))
                             .collect(),
                     ),
                     ty,
@@ -662,10 +1047,10 @@ impl BuiltinFunction {
                 (
                     Self::ConcatWs(
                         cast(arg1, ty.clone()),
-                        cast(arg2, ty.clone()),
+                        concat_arg(arg2, &ty),
                         rest_args
                             .into_iter()
-                            .map(|arg| cast(arg, ty.clone()))
+                            .map(|arg| concat_arg(arg, &ty))
                             .collect(),
                     ),
                     ty,
@@ -729,11 +1114,8 @@ impl BuiltinFunction {
                         // TODO(ENG-1911): What are the rules for MySQL's return type inference?
                         // The documentation just says "The return type of LEAST() is the aggregated
                         // type of the comparison argument types."
-                        let return_ty = arg_tys
-                            .iter()
-                            .find(|t| t.is_known())
-                            .copied()
-                            .cloned()
+                        let return_ty = mysql_decimal_choice_type(arg_tys.iter().copied())
+                            .or_else(|| arg_tys.iter().find(|t| t.is_known()).copied().cloned())
                             .unwrap_or(DfType::Binary(0));
                         let compare_as = mysql_least_greatest_compare_as(arg_tys);
                         (compare_as, return_ty)
@@ -750,9 +1132,17 @@ impl BuiltinFunction {
 
                 (
                     if name == "greatest" {
-                        Self::Greatest { args, compare_as }
+                        Self::Greatest {
+                            args,
+                            compare_as,
+                            dialect,
+                        }
                     } else {
-                        Self::Least { args, compare_as }
+                        Self::Least {
+                            args,
+                            compare_as,
+                            dialect,
+                        }
                     },
                     ty,
                 )
@@ -902,6 +1292,19 @@ impl BuiltinFunction {
     }
 }
 
+/// The subsecond digits MySQL reads in a datetime string literal: the digits after its last `.`,
+/// at most 6, if a time of day comes before that `.`.
+fn literal_subsecond_digits(literal: &str) -> u16 {
+    let Some((whole, fraction)) = literal.trim().rsplit_once('.') else {
+        return 0;
+    };
+    let has_time = whole.contains(':') || whole.bytes().all(|b| b.is_ascii_digit());
+    if !has_time || fraction.is_empty() || !fraction.bytes().all(|b| b.is_ascii_digit()) {
+        return 0;
+    }
+    fraction.len().min(6) as u16
+}
+
 fn max_subsecond_digits(left: &DfType, right: &DfType) -> Option<u16> {
     match (left, right) {
         (
@@ -1021,9 +1424,26 @@ fn mysql_numerical_type_cvt(left: &DfType, right: &DfType) -> Option<DfType> {
     } else {
         let left_is_decimal = left.is_numeric();
         let right_is_decimal = right.is_numeric();
-        if left_is_decimal && right_is_decimal {
-            // TODO: should return decimal, capable of storing max pres and scale
-            Some(left.clone())
+        if let (
+            DfType::Numeric {
+                prec: left_prec,
+                scale: left_scale,
+            },
+            DfType::Numeric {
+                prec: right_prec,
+                scale: right_scale,
+            },
+        ) = (left, right)
+        {
+            // A DECIMAL big enough for both: the most digits before the point and the most after it.
+            let scale = *left_scale.max(right_scale);
+            let int_digits = left_prec
+                .saturating_sub(u16::from(*left_scale))
+                .max(right_prec.saturating_sub(u16::from(*right_scale)));
+            Some(DfType::Numeric {
+                prec: int_digits + u16::from(scale),
+                scale,
+            })
         } else if left_is_decimal && right.is_any_exact_number() {
             Some(left.clone())
         } else if left.is_any_exact_number() && right_is_decimal {
@@ -1032,6 +1452,93 @@ fn mysql_numerical_type_cvt(left: &DfType, right: &DfType) -> Option<DfType> {
             None
         }
     }
+}
+
+/// Returns the type Postgres gives arithmetic on a numeric: double precision when the other side
+/// is a float, and numeric otherwise.
+fn psql_numeric_output_type(left: &DfType, op: &BinaryOperator, right: &DfType) -> Option<DfType> {
+    use BinaryOperator::*;
+    let (numeric, other) = match (left, right) {
+        (DfType::Numeric { .. }, _) => (left, right),
+        (_, DfType::Numeric { .. }) => (right, left),
+        _ => return None,
+    };
+    if !matches!(op, Add | Subtract | Multiply | Divide | Modulo) {
+        return None;
+    }
+    if other.is_any_float() {
+        Some(DfType::Double)
+    } else if other.is_any_int() || other.is_numeric() {
+        Some(numeric.clone())
+    } else {
+        None
+    }
+}
+
+/// The type MySQL gives a decimal literal. MySQL counts every digit written, except that a run of
+/// leading zeros counts as one, so `0.5` is DECIMAL(2,1) and `.5` is DECIMAL(1,1). It keeps at most
+/// 30 digits after the point.
+fn mysql_decimal_literal_type(literal: &str) -> DfType {
+    let literal = literal.trim_start_matches(['-', '+']);
+    let (int, frac) = literal.split_once('.').unwrap_or((literal, ""));
+    let int_digits = int.trim_start_matches('0').len() + usize::from(int.starts_with('0'));
+    let scale = frac.len().min(30);
+    DfType::Numeric {
+        prec: u16::try_from(int_digits + scale).unwrap_or(u16::MAX),
+        scale: scale as u8,
+    }
+}
+
+/// Returns the digits of a MySQL DECIMAL or integer type, and how many of them are after the point,
+/// or `None` for other types. MySQL treats an integer as a DECIMAL of its type's precision, such as
+/// 10 digits for an INT.
+fn mysql_decimal_digits(ty: &DfType) -> Option<(u16, u16)> {
+    match *ty {
+        DfType::Numeric { prec, scale } => Some((prec, u16::from(scale))),
+        _ => ty.mysql_decimal_precision().map(|prec| (prec, 0)),
+    }
+}
+
+/// Returns the type MySQL gives arithmetic that isn't in the promotion table. On a float or a
+/// string, the result is a DOUBLE. On a DECIMAL, MySQL sizes the result from the digits of both
+/// sides, up to 65 digits with at most 30 after the point.
+fn mysql_arithmetic_output_type(
+    left: &DfType,
+    op: &BinaryOperator,
+    right: &DfType,
+) -> Option<DfType> {
+    use BinaryOperator::*;
+    let is_arithmetic = matches!(op, Add | Subtract | Multiply | Divide | Modulo);
+    let is_double = |ty: &DfType| ty.is_any_float() || ty.is_any_text();
+    if is_arithmetic && (is_double(left) || is_double(right)) {
+        return Some(DfType::Double);
+    }
+    if !left.is_numeric() && !right.is_numeric() {
+        return None;
+    }
+    let (Some((left_prec, left_scale)), Some((right_prec, right_scale))) =
+        (mysql_decimal_digits(left), mysql_decimal_digits(right))
+    else {
+        return None;
+    };
+    let (prec, scale) = match op {
+        Add | Subtract => {
+            let scale = left_scale.max(right_scale);
+            let int_digits = left_prec
+                .saturating_sub(left_scale)
+                .max(right_prec.saturating_sub(right_scale));
+            (int_digits + 1 + scale, scale)
+        }
+        Multiply => (left_prec + right_prec, left_scale + right_scale),
+        // MySQL keeps div_precision_increment more digits after the point, 4 by default.
+        Divide => (left_prec + right_scale + 4, left_scale + 4),
+        Modulo => (left_prec.max(right_prec), left_scale.max(right_scale)),
+        _ => return None,
+    };
+    Some(DfType::Numeric {
+        prec: prec.min(65),
+        scale: scale.min(30) as u8,
+    })
 }
 
 /// Handle the case where one or the other type is unknown, which occurs when one is a null literal.
@@ -1248,17 +1755,53 @@ impl BinaryOperator {
                 }
             };
 
+        // The casts that make two PostgreSQL numbers compare by value. An integer or a NUMERIC is
+        // cast to a DOUBLE when the other side is a float, as PostgreSQL does. Every other pair of
+        // number types needs no cast. `None` unless both sides are numbers.
+        let pg_number_coercion = |left: &DfType, right: &DfType| {
+            let as_double = |ty: &DfType, other: &DfType| {
+                ((ty.is_any_int() || ty.is_numeric()) && other.is_any_float())
+                    .then_some(DfType::Double)
+            };
+            (left.is_any_number() && right.is_any_number())
+                .then(|| (as_double(left, right), as_double(right, left)))
+        };
+
         use BinaryOperator::*;
         let (left_coerce, right_coerce) = match self {
+            // Lowering turns a `Divide` into a `DecimalDivide` after computing its coercions.
+            DecimalDivide(..) => (None, None),
             Add | Subtract | Multiply | Divide | Modulo | And | Or => match dialect.engine() {
-                SqlEngine::PostgreSQL => (None, None),
+                // Postgres computes a numeric with an integer as two numerics, and with a float as
+                // two doubles. It computes a real with an integer as two doubles too.
+                SqlEngine::PostgreSQL => psql_numeric_output_type(left_type, self, right_type)
+                    .or_else(|| {
+                        crate::promotion::psql::output_type(left_type, self, right_type)
+                            .filter(DfType::is_any_float)
+                    })
+                    .map_or((None, None), |ty| (Some(ty.clone()), Some(ty))),
+                // MySQL computes arithmetic on a string as doubles.
+                SqlEngine::MySQL
+                    if !matches!(self, And | Or)
+                        && (left_type.is_any_text() || right_type.is_any_text()) =>
+                {
+                    (Some(DfType::Double), Some(DfType::Double))
+                }
+                // MySQL divides two integers as decimals.
+                SqlEngine::MySQL
+                    if matches!(self, Divide)
+                        && left_type.is_any_int()
+                        && right_type.is_any_int() =>
+                {
+                    let decimal = DfType::Numeric { prec: 65, scale: 0 };
+                    (Some(decimal.clone()), Some(decimal))
+                }
                 SqlEngine::MySQL => mysql_type_conversion(left_type, right_type)
                     .map_or((None, None), |ty| (Some(ty.clone()), Some(ty))),
             },
 
             // PostgreSQL resolves a row comparison one position at a time whichever comparison
-            // it is, so every operator that takes two rows shares the field-wise cast that turns
-            // an unknown-typed literal into the type standing opposite it.
+            // it is, so every operator that takes two rows shares the field-wise resolution.
             Equal | Is | Greater | GreaterOrEqual | Less | LessOrEqual
                 if let (SqlEngine::PostgreSQL, DfType::Row(left), DfType::Row(right)) =
                     (dialect.engine(), left_type, right_type) =>
@@ -1268,21 +1811,35 @@ impl BinaryOperator {
                 if left.len() != right.len() {
                     (None, None)
                 } else {
-                    let resolved: Box<[DfType]> = left
-                        .iter()
-                        .zip(right)
-                        .map(|(left, right)| if left.is_known() { left } else { right }.clone())
-                        .collect();
-                    let cast_to_resolved = |fields: &[DfType]| {
-                        (*fields != *resolved).then(|| DfType::Row(resolved.clone()))
+                    // A number position takes the casts that make its two numbers compare by
+                    // value, as a scalar comparison does. Any other position takes the type
+                    // standing opposite an unknown-typed literal.
+                    let mut left_types = Vec::with_capacity(left.len());
+                    let mut right_types = Vec::with_capacity(left.len());
+                    for (left, right) in left.iter().zip(right.iter()) {
+                        match pg_number_coercion(left, right) {
+                            Some((left_ty, right_ty)) => {
+                                left_types.push(left_ty.unwrap_or_else(|| left.clone()));
+                                right_types.push(right_ty.unwrap_or_else(|| right.clone()));
+                            }
+                            None => {
+                                let resolved = if left.is_known() { left } else { right };
+                                left_types.push(resolved.clone());
+                                right_types.push(resolved.clone());
+                            }
+                        }
+                    }
+                    let cast_to = |fields: &[DfType], types: Vec<DfType>| {
+                        (fields != types.as_slice()).then(|| DfType::Row(types.into()))
                     };
 
-                    (cast_to_resolved(left), cast_to_resolved(right))
+                    (cast_to(left, left_types), cast_to(right, right_types))
                 }
             }
 
             Greater | GreaterOrEqual | Less | LessOrEqual => match dialect.engine() {
-                SqlEngine::PostgreSQL => pg_array_coercion(left_type, right_type),
+                SqlEngine::PostgreSQL => pg_number_coercion(left_type, right_type)
+                    .unwrap_or_else(|| pg_array_coercion(left_type, right_type)),
                 SqlEngine::MySQL => mysql_type_conversion(left_type, right_type)
                     .map_or((None, None), |ty| (Some(ty.clone()), Some(ty))),
             },
@@ -1316,6 +1873,8 @@ impl BinaryOperator {
                     let (l, r) = pg_array_coercion(left_type, right_type);
                     if l.is_some() || r.is_some() {
                         (l, r)
+                    } else if let Some(coercions) = pg_number_coercion(left_type, right_type) {
+                        coercions
                     } else {
                         // Non-array Equal: coerce right to left's type to handle
                         // cases like Unknown vs concrete type. Not needed for
@@ -1419,6 +1978,26 @@ impl BinaryOperator {
         Ok(())
     }
 
+    /// Refuses a `tsvector` operand outside a NULL test: Readyset holds a `tsvector` as its
+    /// canonical text, which neither compares nor combines the way PostgreSQL's `tsvector` does.
+    fn check_tsvector_operands(&self, left: &Expr, right: &Expr) -> ReadySetResult<()> {
+        let is_null = |e: &Expr| {
+            matches!(
+                e,
+                Expr::Literal {
+                    val: DfValue::None,
+                    ..
+                }
+            )
+        };
+        if (left.ty().contains_tsvector() || right.ty().contains_tsvector())
+            && !(*self == Self::Is && (is_null(left) || is_null(right)))
+        {
+            unsupported!("'{self}' on tsvector is not supported");
+        }
+        Ok(())
+    }
+
     /// Returns this operator's output type given its input types, or
     /// [`ReadySetError::InvalidQuery`](readyset_errors::ReadySetError::InvalidQuery) if it could
     /// not be inferred.
@@ -1429,9 +2008,11 @@ impl BinaryOperator {
         right_type: &DfType,
     ) -> ReadySetResult<DfType> {
         if let Some(ty) = match dialect.engine() {
-            SqlEngine::MySQL => crate::promotion::mysql::output_type(left_type, self, right_type),
+            SqlEngine::MySQL => crate::promotion::mysql::output_type(left_type, self, right_type)
+                .or_else(|| mysql_arithmetic_output_type(left_type, self, right_type)),
             SqlEngine::PostgreSQL => {
                 crate::promotion::psql::output_type(left_type, self, right_type)
+                    .or_else(|| psql_numeric_output_type(left_type, self, right_type))
             }
         } {
             // DfType::Unknown is the sentinel value used by the promotion maps to indicate
@@ -1451,7 +2032,6 @@ impl BinaryOperator {
         }
 
         // TODO: Maybe consider `right_type` in some cases too.
-        // TODO: What is the correct return type for `And` and `Or`?
         match self {
             Self::Like
             | Self::ILike
@@ -1461,7 +2041,9 @@ impl BinaryOperator {
             | Self::Less
             | Self::LessOrEqual
             | Self::Is
-            | Self::JsonExists
+            | Self::And
+            | Self::Or => Ok(truth_type(dialect)),
+            Self::JsonExists
             | Self::JsonAnyExists
             | Self::JsonAllExists
             | Self::JsonContains
@@ -1677,6 +2259,12 @@ impl Expr {
                     .into_iter()
                     .map(|arg| Self::lower(arg, dialect, context))
                     .collect::<Result<Vec<_>, _>>()?;
+                if args.iter().any(|arg| arg.ty().contains_tsvector()) {
+                    if fname != "coalesce" {
+                        unsupported!("{fname} on tsvector is not supported");
+                    }
+                    check_tsvector_branches(&args)?;
+                }
                 let (func, ty) = BuiltinFunction::from_name_and_args(fname, args, dialect)?;
                 Ok(Self::Call {
                     func: Box::new(func),
@@ -1734,8 +2322,28 @@ impl Expr {
                 Ok(Self::Call { func, ty })
             }
             AstExpr::Call(FunctionExpr::Extract { field, expr }) => {
-                let expr = Self::lower(*expr, dialect, context)?;
-                let ty = DfType::Numeric { prec: 20, scale: 6 };
+                let mut expr = Self::lower(*expr, dialect, context)?;
+                let double = dialect.extract_gives_double();
+                let time_field = {
+                    use readyset_sql::ast::TimestampField::*;
+                    matches!(field, Hour | Minute | Second | Microseconds | Milliseconds)
+                };
+                // PostgreSQL 13 reads a date as midnight for a time field such as hour.
+                if double && time_field && *expr.ty() == DfType::Date {
+                    expr = Self::Cast {
+                        expr: Box::new(expr),
+                        ty: DfType::Timestamp {
+                            subsecond_digits: 6,
+                        },
+                        null_on_failure: false,
+                        dialect,
+                    };
+                }
+                let ty = if double {
+                    DfType::Double
+                } else {
+                    DfType::Numeric { prec: 20, scale: 6 }
+                };
                 let func = Box::new(BuiltinFunction::Extract(field, expr));
 
                 Ok(Self::Call { func, ty })
@@ -1780,30 +2388,19 @@ impl Expr {
                 Sensitive(&call)
             ),
             AstExpr::Literal(lit) => {
-                let is_string_literal = lit.is_string();
-                let val: DfValue = lit.try_into_dialect(dialect.into())?;
-                // TODO: Infer type from SQL
-                let ty = match (&val, dialect.engine()) {
-                    (_, SqlEngine::PostgreSQL) if is_string_literal => DfType::Unknown,
-                    // PostgreSQL treats unqualified integer literals as `integer` (INT4)
-                    // when the value fits in 32 bits, otherwise `bigint`. Without this,
-                    // all literals get BigInt (since DfValue::Int is i64), which causes
-                    // type promotion mismatches -- e.g. array_agg(int4_col + 5) produces
-                    // BigInt elements inside an Int4 array, breaking wire protocol
-                    // deserialization (REA-6243).
-                    (DfValue::Int(i), SqlEngine::PostgreSQL)
-                        if *i >= i64::from(i32::MIN) && *i <= i64::from(i32::MAX) =>
-                    {
-                        DfType::Int
-                    }
-                    _ => val.infer_dataflow_type(),
-                };
-
+                let val: DfValue = (&lit).try_into_dialect(dialect.into())?;
+                let ty = literal_type(&lit, &val, dialect);
                 Ok(Self::Literal { val, ty })
             }
             AstExpr::Column(col) => {
                 let (index, ty) = context.resolve_column(col)?;
-                Ok(Self::Column { index, ty })
+                let read = read_column(index, ty, dialect);
+                if matches!(read, Self::Cast { .. }) {
+                    antithesis_sdk::assert_reachable!(
+                        "lowering read a MySQL CHAR column without its padding"
+                    );
+                }
+                Ok(read)
             }
             AstExpr::BinaryOp { lhs, op, rhs } => {
                 let mut left = Box::new(Self::lower(*lhs, dialect, context)?);
@@ -1819,12 +2416,38 @@ impl Expr {
                 }
 
                 op.check_row_operands(left.ty(), right.ty())?;
+                op.check_tsvector_operands(&left, &right)?;
                 let out = op.output_type(dialect, left.ty(), right.ty())?;
                 let (left_coerce_target, right_coerce_target) =
                     op.argument_type_coercions(&left, &right, dialect)?;
+                // MySQL versions keep different digits after the point in a decimal quotient,
+                // counting the digits after the point in each operand's own type.
+                let op = match op {
+                    BinaryOperator::Divide
+                        if dialect.engine() == SqlEngine::MySQL
+                            && matches!(out, DfType::Numeric { .. }) =>
+                    {
+                        let scale = |ty: &DfType| match ty {
+                            DfType::Numeric { scale, .. } => *scale,
+                            _ => 0,
+                        };
+                        BinaryOperator::DecimalDivide(
+                            dialect.rounds_decimal_quotient(),
+                            [scale(left.ty()), scale(right.ty())],
+                        )
+                    }
+                    op => op,
+                };
 
+                // Cast each operand to the type the operator works in, unless both it and the result
+                // already have that type. An integer is never cast to another integer type: the
+                // operators handle a mix of signed and unsigned values, and a negative value
+                // doesn't fit an unsigned type.
+                let needs_cast = |ty: &DfType, operand: &DfType| {
+                    (*ty != out || ty != operand) && !(ty.is_any_int() && operand.is_any_int())
+                };
                 if let Some(ty) = left_coerce_target {
-                    if ty != out {
+                    if needs_cast(&ty, left.ty()) {
                         left = Box::new(Self::Cast {
                             expr: left,
                             ty,
@@ -1834,7 +2457,7 @@ impl Expr {
                     }
                 }
                 if let Some(ty) = right_coerce_target {
-                    if ty != out {
+                    if needs_cast(&ty, right.ty()) {
                         right = Box::new(Self::Cast {
                             expr: right,
                             ty,
@@ -1875,7 +2498,7 @@ impl Expr {
                 if negated {
                     Ok(Self::Not {
                         expr: Box::new(op_node),
-                        ty: DfType::Bool,
+                        ty: truth_type(dialect),
                     })
                 } else {
                     Ok(op_node)
@@ -1909,7 +2532,7 @@ impl Expr {
                 rhs,
             } => Ok(Self::Not {
                 expr: Box::new(Self::lower(*rhs, dialect, context)?),
-                ty: DfType::Bool, // type of NOT is always bool
+                ty: truth_type(dialect),
             }),
             AstExpr::Cast { array: true, .. } => {
                 unsupported!("CAST with ARRAY syntax is not supported")
@@ -1917,8 +2540,25 @@ impl Expr {
             AstExpr::Cast {
                 expr, ty: to_type, ..
             } => {
-                let ty =
-                    DfType::from_sql_type(&to_type, dialect, |t| context.resolve_type(t), None)?;
+                let ty = match (&to_type, dialect.engine()) {
+                    // A MySQL cast to CHAR gives a variable-length string, cut to the length only
+                    // when one is given.
+                    (SqlType::Char(len), SqlEngine::MySQL) => {
+                        let collation = Collation::default_for(dialect);
+                        len.map_or(DfType::Text(collation), |len| {
+                            DfType::VarChar(len, collation)
+                        })
+                    }
+                    (SqlType::Char(Some(0)), SqlEngine::PostgreSQL) => {
+                        invalid_query!("length for type char must be at least 1")
+                    }
+                    (SqlType::VarChar(Some(0)), SqlEngine::PostgreSQL) => {
+                        invalid_query!("length for type varchar must be at least 1")
+                    }
+                    _ => {
+                        DfType::from_sql_type(&to_type, dialect, |t| context.resolve_type(t), None)?
+                    }
+                };
                 if let Some(arr) = Self::try_lower_empty_array_cast(&expr, &ty) {
                     return Ok(arr);
                 }
@@ -1958,15 +2598,38 @@ impl Expr {
                 );
                 let mut arg_refs: Vec<&Expr> = branches.iter().map(|b| &b.body).collect();
                 arg_refs.push(&else_expr);
+                check_tsvector_branches(arg_refs.iter().copied())?;
                 let ty = ty.with_collation(resolve_collation(&arg_refs, dialect));
                 if let DfType::Unknown = ty {
                     Err(unsupported_err!(
                         "Can not infer result type for CASE expression"
                     ))
                 } else {
+                    // A branch of a CASE over numbers returns its value as the CASE's type, as an INT
+                    // branch of a CASE that's a DECIMAL returns a DECIMAL.
+                    let is_number = ty.is_any_exact_number() || ty.is_any_float();
+                    let cast = |expr: Expr| {
+                        if is_number && *expr.ty() != ty {
+                            Self::Cast {
+                                expr: Box::new(expr),
+                                ty: ty.clone(),
+                                null_on_failure: false,
+                                dialect,
+                            }
+                        } else {
+                            expr
+                        }
+                    };
+                    let branches = branches
+                        .into_iter()
+                        .map(|CaseWhenBranch { condition, body }| CaseWhenBranch {
+                            condition,
+                            body: cast(body),
+                        })
+                        .collect();
                     Ok(Self::CaseWhen {
                         branches,
-                        else_expr: Box::new(else_expr),
+                        else_expr: Box::new(cast(else_expr)),
                         ty,
                     })
                 }
@@ -1989,6 +2652,7 @@ impl Expr {
                         let mut left = Box::new(lhs.clone());
                         let mut right = Box::new(Self::lower(rhs, dialect, context)?);
                         BinaryOperator::Equal.check_row_operands(left.ty(), right.ty())?;
+                        BinaryOperator::Equal.check_tsvector_operands(&left, &right)?;
 
                         // Apply the same type coercions that BinaryOp uses for
                         // Equal, so that e.g. Int vs Numeric gets a Cast node
@@ -2017,12 +2681,12 @@ impl Expr {
                             left,
                             op: BinaryOperator::Equal,
                             right,
-                            ty: DfType::Bool, // type of = is always bool
+                            ty: truth_type(dialect),
                         };
                         if negated {
                             Ok(Self::Not {
                                 expr: Box::new(equal),
-                                ty: DfType::Bool,
+                                ty: truth_type(dialect),
                             })
                         } else {
                             Ok(equal)
@@ -2034,20 +2698,20 @@ impl Expr {
                             left: Box::new(acc),
                             op: logical_op,
                             right: Box::new(make_comparison(rhs)?),
-                            ty: DfType::Bool, // type of and/or is always bool
+                            ty: truth_type(dialect),
                         })
                     })
                 } else if negated {
                     // x IN () is always false
                     Ok(Self::Literal {
                         val: DfValue::None,
-                        ty: DfType::Bool,
+                        ty: truth_type(dialect),
                     })
                 } else {
                     // x NOT IN () is always false
                     Ok(Self::Literal {
                         val: DfValue::from(1),
-                        ty: DfType::Bool,
+                        ty: truth_type(dialect),
                     })
                 }
             }
@@ -2198,6 +2862,7 @@ impl Expr {
         };
 
         op.check_row_operands(left.ty(), right_member_ty)?;
+        op.check_tsvector_operands(&left, &right)?;
         let ty = op.output_type(dialect, left.ty(), right_member_ty)?;
         if !ty.is_bool() {
             // localhost/noria=# select 1 + any('{1,2}');
@@ -2440,6 +3105,68 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn mysql_cast_to_char_is_variable_length() {
+        for (cast, input, expected, ty) in [
+            (
+                "CAST(t.a AS CHAR(7))",
+                " ",
+                " ",
+                DfType::VarChar(7, Collation::Utf8AiCi),
+            ),
+            ("CAST(t.a AS CHAR)", "a ", "a ", MYSQL_TEXT),
+            (
+                "CAST(t.a AS CHAR(3))",
+                "abcdef",
+                "abc",
+                DfType::VarChar(3, Collation::Utf8AiCi),
+            ),
+        ] {
+            let expr = Expr::lower(
+                parse_expr(ParserDialect::MySQL, cast).unwrap(),
+                Dialect::DEFAULT_MYSQL,
+                &resolve_columns(|_| Ok((0, MYSQL_TEXT))),
+            )
+            .unwrap();
+            let result = expr.eval::<DfValue>(&[mysql_str(input)]).unwrap();
+            assert_eq!(<&str>::try_from(&result).unwrap(), expected, "{cast}");
+            assert_eq!(expr.ty(), &ty, "{cast}");
+        }
+    }
+
+    #[test]
+    fn postgresql_cast_to_zero_length_char_rejected() {
+        let lower = |parser, dialect, cast| {
+            Expr::lower(
+                parse_expr(parser, cast).unwrap(),
+                dialect,
+                &resolve_columns(|_| Ok((0, DfType::DEFAULT_TEXT))),
+            )
+        };
+        for (cast, message) in [
+            (
+                "CAST(t.a AS CHAR(0))",
+                "length for type char must be at least 1",
+            ),
+            (
+                "CAST(t.a AS VARCHAR(0))",
+                "length for type varchar must be at least 1",
+            ),
+        ] {
+            let result = lower(ParserDialect::PostgreSQL, Dialect::DEFAULT_POSTGRESQL, cast);
+            assert!(
+                matches!(&result, Err(ReadySetError::InvalidQuery(m)) if m.ends_with(message)),
+                "{cast}: {result:?}"
+            );
+        }
+        lower(
+            ParserDialect::MySQL,
+            Dialect::DEFAULT_MYSQL,
+            "CAST(t.a AS CHAR(0))",
+        )
+        .unwrap();
+    }
+
+    #[test]
     fn call_coalesce() {
         let input = AstExpr::Call(FunctionExpr::Coalesce(vec![
             AstExpr::Column("t.x".into()),
@@ -2477,6 +3204,81 @@ pub(crate) mod tests {
         );
     }
 
+    /// MySQL's CONVERT_TZ returns a DATETIME whatever the type of its argument, with the
+    /// argument's subsecond digits, or 6 for a string column.
+    #[test]
+    fn call_convert_tz_is_a_datetime() {
+        let datetime = |subsecond_digits| DfType::DateTime { subsecond_digits };
+        let timestamp = |subsecond_digits| DfType::Timestamp { subsecond_digits };
+        let time = |subsecond_digits| DfType::Time { subsecond_digits };
+        for (column, subsecond_digits) in [
+            (DfType::Date, 0),
+            (datetime(3), 3),
+            (timestamp(2), 2),
+            (time(0), 0),
+            (DfType::DEFAULT_TEXT, 6),
+            (DfType::Int, 0),
+        ] {
+            let input =
+                parse_expr(ParserDialect::MySQL, "convert_tz(t.x, '+00:00', '+05:30')").unwrap();
+            let expr = Expr::lower(
+                input,
+                Dialect::DEFAULT_MYSQL,
+                &resolve_columns(|_| Ok((0, column.clone()))),
+            )
+            .unwrap();
+            assert_eq!(expr.ty(), &datetime(subsecond_digits), "{column:?}");
+        }
+        // A string literal keeps the subsecond digits it spells out, at most 6, as in MySQL.
+        for (literal, subsecond_digits) in [
+            ("'2004-01-01 12:00:00'", 0),
+            ("'2004-01-01 12:00:00.123'", 3),
+            ("'2004-01-01 12:00:00.100'", 3),
+            ("'2004-01-01 12:00:00.1234567'", 6),
+            ("'2004-01-01T12:00:00.5'", 1),
+            ("'20040101120000.25'", 2),
+            ("'  2004-01-01 12:00:00.12  '", 2),
+            ("'2004.01.01 12:00:00'", 0),
+            ("'2004-01-01'", 0),
+            ("null", 0),
+        ] {
+            let input = parse_expr(
+                ParserDialect::MySQL,
+                format!("convert_tz({literal}, '+00:00', '+05:30')"),
+            )
+            .unwrap();
+            let expr = Expr::lower(input, Dialect::DEFAULT_MYSQL, &no_op_lower_context()).unwrap();
+            assert_eq!(expr.ty(), &datetime(subsecond_digits), "{literal}");
+        }
+    }
+
+    #[test]
+    fn mysql_expression_reads_a_char_without_its_padding() {
+        let context = resolve_columns(|_| Ok((0, DfType::Char(10, Collation::Utf8AiCi))));
+        for (sql, expected) in [
+            ("length(t.x)", DfValue::from(3)),
+            ("char_length(t.x)", DfValue::from(3)),
+            ("json_quote(t.x)", DfValue::from("\"abc\"")),
+            ("t.x = 'abc'", DfValue::from(true)),
+        ] {
+            let input = parse_expr(ParserDialect::MySQL, sql).unwrap();
+            let expr = Expr::lower(input, Dialect::DEFAULT_MYSQL, &context).unwrap();
+            assert_eq!(
+                expr.eval::<DfValue>(&["abc       ".into()]).unwrap(),
+                expected,
+                "{sql}"
+            );
+        }
+    }
+
+    #[test]
+    fn mysql_unpadded_char_column_keeps_its_collation_against_a_literal() {
+        let context = resolve_columns(|_| Ok((0, DfType::Char(3, Collation::Latin1SwedishCi))));
+        let input = parse_expr(ParserDialect::MySQL, "concat(t.x, 'a')").unwrap();
+        let expr = Expr::lower(input, Dialect::DEFAULT_MYSQL, &context).unwrap();
+        assert_eq!(*expr.ty(), DfType::Text(Collation::Latin1SwedishCi));
+    }
+
     #[test]
     fn call_concat_with_texts() {
         let input = parse_expr(ParserDialect::MySQL, "concat('My', 'SQ', 'L')").unwrap();
@@ -2503,6 +3305,26 @@ pub(crate) mod tests {
                 ty: MYSQL_TEXT,
             }
         );
+    }
+
+    #[test]
+    fn postgres_concat_keeps_a_char_arguments_padding() {
+        let context = resolve_columns(|_| Ok((0, DfType::Char(3, Collation::Utf8))));
+        for (sql, expected) in [
+            ("concat(t.x, '|')", "ch |"),
+            ("concat_ws(',', t.x, '|')", "ch ,|"),
+            ("concat(t.x::text, '|')", "ch|"),
+            // The separator is text, so a char separator loses its padding.
+            ("concat_ws(t.x, 'a', 'b')", "achb"),
+        ] {
+            let input = parse_expr(ParserDialect::PostgreSQL, sql).unwrap();
+            let expr = Expr::lower(input, Dialect::DEFAULT_POSTGRESQL, &context).unwrap();
+            assert_eq!(
+                expr.eval::<DfValue>(&["ch ".into()]).unwrap(),
+                DfValue::from(expected),
+                "{sql}"
+            );
+        }
     }
 
     #[test]
@@ -2602,6 +3424,27 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn mysql_decimal_arithmetic_sizes_an_integer_by_its_type() {
+        // The types MySQL 8.4 gives a DECIMAL(2,1) with a column of each integer type.
+        let decimal = DfType::Numeric { prec: 2, scale: 1 };
+        for (left, op, right, prec, scale) in [
+            (&decimal, BinaryOperator::Add, &DfType::TinyInt, 5, 1),
+            (&decimal, BinaryOperator::Add, &DfType::Int, 12, 1),
+            (&decimal, BinaryOperator::Subtract, &DfType::BigInt, 21, 1),
+            (&decimal, BinaryOperator::Multiply, &DfType::Int, 12, 1),
+            (&DfType::Int, BinaryOperator::Divide, &decimal, 15, 4),
+            (&decimal, BinaryOperator::Divide, &DfType::Int, 6, 5),
+            (&DfType::Int, BinaryOperator::Modulo, &decimal, 10, 1),
+        ] {
+            assert_eq!(
+                op.output_type(Dialect::DEFAULT_MYSQL, left, right).unwrap(),
+                DfType::Numeric { prec, scale },
+                "{left} {op:?} {right}"
+            );
+        }
+    }
+
+    #[test]
     fn case_when_then() {
         fn get_case_result_type(stmt: &str) -> ReadySetResult<Expr> {
             let input = parse_expr(ParserDialect::MySQL, stmt).unwrap();
@@ -2623,12 +3466,13 @@ pub(crate) mod tests {
             &MYSQL_TEXT
         );
         // The THEN(s) are not NULL and ELSE is missing
-        assert_eq!(
+        // MySQL types this as a DECIMAL.
+        assert!(matches!(
             get_case_result_type("case when 1=1 then 2 else 2.5 end")
                 .unwrap()
                 .ty(),
-            &DfType::Double
-        );
+            DfType::Numeric { .. }
+        ));
         // The THEN(s) are not NULL and ELSE is explicit NULL
         assert_eq!(
             get_case_result_type(
@@ -2829,21 +3673,89 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn eq_returns_bool() {
-        let input = parse_expr(ParserDialect::MySQL, "x = 1").unwrap();
-        let result = Expr::lower(
-            input,
-            Dialect::DEFAULT_MYSQL,
-            &resolve_columns(|c| {
-                if c.name == "x" {
-                    Ok((0, DfType::DEFAULT_TEXT))
-                } else {
-                    internal!("what's this column?")
-                }
-            }),
-        )
-        .unwrap();
-        assert_eq!(*result.ty(), DfType::Bool);
+    fn values_column_type_follows_the_database() {
+        use readyset_sql_parsing::{parse_expr_with_config, ParsingPreset};
+        let column_type = |parser: ParserDialect, dialect: Dialect, sql: &[&str]| {
+            let lits: Vec<Literal> = sql
+                .iter()
+                .map(|sql| {
+                    match parse_expr_with_config(ParsingPreset::OnlySqlparser, parser, sql) {
+                        Ok(AstExpr::Literal(lit)) => lit,
+                        expr => panic!("{sql} is not a literal: {expr:?}"),
+                    }
+                })
+                .collect();
+            let values: Vec<DfValue> = lits
+                .iter()
+                .map(|lit| lit.try_into_dialect(dialect.into()).unwrap())
+                .collect();
+            let types: Vec<DfType> = lits
+                .iter()
+                .zip(&values)
+                .map(|(lit, val)| literal_type(lit, val, dialect))
+                .collect();
+            values_column_type(&values.iter().collect::<Vec<_>>(), &types, dialect)
+        };
+        let mysql = |sql: &[&str]| column_type(ParserDialect::MySQL, Dialect::DEFAULT_MYSQL, sql);
+        let decimal = |prec, scale| DfType::Numeric { prec, scale };
+        let varchar = |len| DfType::VarChar(len, Collation::Utf8AiCi);
+        let long = format!("'{}'", "a".repeat(513));
+        // What MySQL 8.0, 8.4 and 9.7 give each column of `CREATE TABLE t AS SELECT * FROM
+        // (VALUES ...)`.
+        for (sql, ty) in [
+            (["30", "2.5"], decimal(3, 1)),
+            (["-30", "2.5"], decimal(3, 1)),
+            (["18446744073709551615", "1.5"], decimal(21, 1)),
+            (["18446744073709551615", "30"], decimal(20, 0)),
+            (["18446744073709551615", "NULL"], DfType::UnsignedBigInt),
+            (["TRUE", "30"], DfType::BigInt),
+            (["30", "1e0"], DfType::Double),
+            (["1", "'2'"], varchar(2)),
+            (["2.5", "'x'"], varchar(4)),
+            (["'x'", "'éé'"], varchar(2)),
+            ([long.as_str(), "'x'"], DfType::Text(Collation::Utf8AiCi)),
+            (["X'61'", "1"], DfType::VarBinary(2)),
+            (["X'61'", "'x'"], DfType::VarBinary(4)),
+            (["NULL", "NULL"], DfType::Unknown),
+        ] {
+            assert_eq!(mysql(&sql).unwrap(), ty, "{sql:?}");
+        }
+        mysql(&["b'1'", "NULL"]).unwrap_err();
+        mysql(&["X'61'", "1e0"]).unwrap_err();
+        mysql(&["1e0", "'y'"]).unwrap_err();
+        let postgres = |sql: &[&str]| {
+            column_type(ParserDialect::PostgreSQL, Dialect::DEFAULT_POSTGRESQL, sql).unwrap()
+        };
+        assert_eq!(postgres(&["30", "2.5"]), DfType::DEFAULT_NUMERIC);
+        assert_eq!(postgres(&["'2'", "30"]), DfType::Int);
+        assert_eq!(postgres(&["'a'", "'b'"]), DfType::DEFAULT_TEXT);
+    }
+
+    #[test]
+    fn eq_returns_a_bigint_in_mysql_and_a_bool_in_postgres() {
+        for (parser_dialect, dialect, ty) in [
+            (ParserDialect::MySQL, Dialect::DEFAULT_MYSQL, DfType::BigInt),
+            (
+                ParserDialect::PostgreSQL,
+                Dialect::DEFAULT_POSTGRESQL,
+                DfType::Bool,
+            ),
+        ] {
+            let input = parse_expr(parser_dialect, "x = 1").unwrap();
+            let result = Expr::lower(
+                input,
+                dialect,
+                &resolve_columns(|c| {
+                    if c.name == "x" {
+                        Ok((0, DfType::DEFAULT_TEXT))
+                    } else {
+                        internal!("what's this column?")
+                    }
+                }),
+            )
+            .unwrap();
+            assert_eq!(*result.ty(), ty);
+        }
     }
 
     #[test]
@@ -3438,6 +4350,74 @@ pub(crate) mod tests {
         }
     }
 
+    /// CONVERT_TZ is a MySQL function, so PostgreSQL has no built-in by that name.
+    #[test]
+    fn call_convert_tz_lowers_only_in_mysql() {
+        let sql = "convert_tz('2020-01-01 10:00:00', '+00:00', '+05:30')";
+        let lower = |parser, dialect| {
+            Expr::lower(
+                parse_expr(parser, sql).unwrap(),
+                dialect,
+                &no_op_lower_context(),
+            )
+        };
+        let error = lower(ParserDialect::PostgreSQL, Dialect::DEFAULT_POSTGRESQL).unwrap_err();
+        assert!(error.is_unsupported(), "{error}");
+        lower(ParserDialect::MySQL, Dialect::DEFAULT_MYSQL).unwrap();
+    }
+
+    /// CONVERT_TZ goes to the upstream when either zone is an offset with a long run of digits, or
+    /// isn't a literal.
+    #[test]
+    fn call_convert_tz_declines_zones_with_long_digit_runs() {
+        let lower = |sql: &str| {
+            Expr::lower(
+                parse_expr(ParserDialect::MySQL, sql).unwrap(),
+                Dialect::DEFAULT_MYSQL,
+                &resolve_columns(|_| Ok((0, DfType::DEFAULT_TEXT))),
+            )
+        };
+        let calls = |zone: &str| {
+            [
+                format!("convert_tz('2020-01-01 10:00:00', '+00:00', {zone})"),
+                format!("convert_tz('2020-01-01 10:00:00', {zone}, '+00:00')"),
+            ]
+        };
+        for zone in [
+            "'+100:00'",
+            "'+00000000000000000000123:00'",
+            "'+14:18446744073709551616'",
+            "'+18446744073709551616:30'",
+            "'+00:18446744073709551646'",
+            "'+00:100'",
+            "t.zone",
+        ] {
+            for sql in calls(zone) {
+                let error = lower(&sql).unwrap_err();
+                assert!(error.is_unsupported(), "{sql}: {error}");
+            }
+        }
+        for zone in [
+            "'-13:59'",
+            "'-13:00'",
+            "'+13:01'",
+            "'+14:00'",
+            "'-12:59'",
+            "'+13:00'",
+            "'-14:00'",
+            "'+14:01'",
+            "'+5:30'",
+            "'+005:30'",
+            "'+05:030'",
+            "'UTC'",
+            "NULL",
+        ] {
+            for sql in calls(zone) {
+                lower(&sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+            }
+        }
+    }
+
     mod row_comparison_coercions {
         use pretty_assertions::assert_eq;
 
@@ -3523,6 +4503,50 @@ pub(crate) mod tests {
                 .unwrap();
             assert_eq!(left, Some(row_ty(&COLUMNS)));
             assert_eq!(right, None);
+        }
+
+        #[test]
+        fn numeric_positions_need_no_cast_to_compare_by_value() {
+            // `(a, 1) = (b, 1)` with a INT and b NUMERIC: DfValue compares the two by value.
+            let (left, right) = BinaryOperator::Equal
+                .argument_type_coercions(
+                    &row_expr(&[DfType::Int, DfType::Int]),
+                    &row_expr(&[DfType::DEFAULT_NUMERIC, DfType::Int]),
+                    Dialect::DEFAULT_POSTGRESQL,
+                )
+                .unwrap();
+            assert_eq!(left, None);
+            assert_eq!(right, None);
+        }
+
+        #[test]
+        fn a_float_position_casts_the_other_side_to_double() {
+            // `(a, 1) = (b, 1)` with a INT and b REAL: the integer position casts to DOUBLE and
+            // compares with the REAL widened, as in PostgreSQL.
+            let (left, right) = BinaryOperator::Equal
+                .argument_type_coercions(
+                    &row_expr(&[DfType::Int, DfType::Int]),
+                    &row_expr(&[DfType::Float, DfType::Int]),
+                    Dialect::DEFAULT_POSTGRESQL,
+                )
+                .unwrap();
+            assert_eq!(left, Some(row_ty(&[DfType::Double, DfType::Int])));
+            assert_eq!(right, None);
+        }
+
+        #[test]
+        fn each_side_casts_to_its_own_position_types() {
+            // `(1, 2.5) = (3.5, 4)`: each position casts the side that is not the float, so the
+            // two rows resolve to different types.
+            let (left, right) = BinaryOperator::Equal
+                .argument_type_coercions(
+                    &row_expr(&[DfType::Int, DfType::Float]),
+                    &row_expr(&[DfType::Float, DfType::Int]),
+                    Dialect::DEFAULT_POSTGRESQL,
+                )
+                .unwrap();
+            assert_eq!(left, Some(row_ty(&[DfType::Double, DfType::Float])));
+            assert_eq!(right, Some(row_ty(&[DfType::Float, DfType::Double])));
         }
 
         #[test]
@@ -3728,9 +4752,7 @@ pub(crate) mod tests {
     // REA-5955: IN expression lowering must apply type coercions
     // ---------------------------------------------------------------
 
-    /// When an Int column is compared via IN against a Numeric column, the
-    /// lowered expression should contain Cast nodes to coerce types, just
-    /// like a plain `=` comparison would.
+    /// `IN` compares an Int column with a Numeric column by value, as a plain `=` does.
     #[test]
     fn in_list_applies_type_coercions_pg() {
         // `col_int IN (col_num)` where col_int is Int and col_num is Numeric
@@ -3748,13 +4770,20 @@ pub(crate) mod tests {
         });
         let lowered = Expr::lower(input, Dialect::DEFAULT_POSTGRESQL, &ctx).unwrap();
 
-        // The lowered tree should be an Equal with a Cast on the right-hand
-        // side (coercing Numeric to Int, since Equal coerces right to left's
-        // type in PG).
-        let repr = format!("{lowered:?}");
-        assert!(
-            repr.contains("Cast"),
-            "Expected a Cast node in the lowered IN expression, got: {lowered}"
+        let decimal = |m, s| DfValue::from(readyset_decimal::Decimal::new(m, s));
+        assert_eq!(
+            lowered
+                .eval::<DfValue>(&[2.into(), decimal(15, 1)])
+                .unwrap(),
+            DfValue::from(false),
+            "2 IN (1.5)"
+        );
+        assert_eq!(
+            lowered
+                .eval::<DfValue>(&[2.into(), decimal(200, 2)])
+                .unwrap(),
+            DfValue::from(true),
+            "2 IN (2.00)"
         );
     }
 
@@ -4079,5 +5108,26 @@ pub(crate) mod tests {
             MYSQL_TEXT,
             "no text args should fall back to dialect default"
         );
+    }
+
+    #[test]
+    fn postgres_13_extracts_a_double() {
+        let lower = |expr, version| {
+            let ast = parse_expr(ParserDialect::PostgreSQL, expr).unwrap();
+            let dialect = Dialect::DEFAULT_POSTGRESQL.with_version(version);
+            Expr::lower(ast, dialect, &no_op_lower_context()).unwrap()
+        };
+        let year = "extract(year from cast('2024-01-02' as date))";
+        assert_eq!(lower(year, "13.0").ty(), &DfType::Double);
+        assert_eq!(
+            lower(year, "14.0").ty(),
+            &DfType::Numeric { prec: 20, scale: 6 }
+        );
+        let hour = "extract(hour from cast('2024-01-02' as date))";
+        assert_eq!(
+            lower(hour, "13.0").eval::<DfValue>(&[]).unwrap(),
+            DfValue::Double(0.0)
+        );
+        assert!(lower(hour, "14.0").eval::<DfValue>(&[]).is_err());
     }
 }
