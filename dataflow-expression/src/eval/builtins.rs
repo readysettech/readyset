@@ -1556,11 +1556,14 @@ impl BuiltinFunction {
                 let start = match from.cmp(&0) {
                     Ordering::Equal => return Ok("".into()),
                     Ordering::Less => {
-                        let reverse_from = -from as usize;
-                        if reverse_from > s.len() {
+                        // A negative position counts back from the end in
+                        // characters, the same unit `skip` uses below.
+                        let reverse_from = from.unsigned_abs();
+                        let char_count = s.chars().count() as u64;
+                        if reverse_from > char_count {
                             return Ok("".into());
                         }
-                        s.len() - reverse_from
+                        (char_count - reverse_from) as usize
                     }
                     Ordering::Greater => (from - 1) as usize,
                 };
@@ -3162,6 +3165,20 @@ mod tests {
         assert_eq!(call_with(0, 3), "".into());
         assert_eq!(call_with(0, 0), "".into());
         assert_eq!(call_with(-7, 2), "".into());
+    }
+
+    #[test]
+    fn substring_negative_from_counts_characters() {
+        let expr = parse_and_lower("substring(c0, c1)", MySQL);
+        let call_with =
+            |s: &str, from: i64| expr.eval::<DfValue>(&[s.into(), from.into()]).unwrap();
+
+        assert_eq!(call_with("héllo", -3), "llo".into());
+        assert_eq!(call_with("héllo", -5), "héllo".into());
+        assert_eq!(call_with("héllo", -6), "".into());
+        assert_eq!(call_with("éé", -3), "".into());
+        assert_eq!(call_with("abcdef", -3), "def".into());
+        assert_eq!(call_with("abcdef", i64::MIN), "".into());
     }
 
     #[test]
