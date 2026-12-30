@@ -2106,7 +2106,7 @@ fn infer_collation(name_opt: Option<CollationName>, ty: &DfType) -> ReadySetResu
         }
         None => match ty {
             DfType::Text(c) | DfType::Char(.., c) | DfType::VarChar(.., c) => *c,
-            _ => unreachable!("Cannot infer collation for type {ty}"),
+            _ => unsupported!("Cannot infer collation for type {ty}"),
         },
     };
     Ok(collation)

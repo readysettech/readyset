@@ -381,3 +381,22 @@ async fn example_exprs_eval_same_as_mysql8() {
         compare_eval(expr, &mut conn).await;
     }
 }
+
+#[test]
+fn lower_and_upper_invalid_types_return_errors_instead_of_panicking() {
+    for expr in [
+        "lower('C')",
+        "upper('C')",
+        "lower(NULL)",
+        "upper(NULL)",
+        "lower('hello'::bytea)",
+        "upper('hello'::bytea)",
+    ] {
+        let result = try_parse_lower(
+            expr,
+            readyset_sql::Dialect::PostgreSQL,
+            dataflow_expression::Dialect::DEFAULT_POSTGRESQL,
+        );
+        assert!(result.is_err(), "{expr} unexpectedly lowered successfully");
+    }
+}
